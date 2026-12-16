@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <fstream>
 #include <iomanip>
@@ -556,21 +557,27 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
             {"request_id", out.request_id},
             {"model", out.model},
             {"backend", out.backend_name},
+            {"template_used", out.template_used},
+            {"template_selection_reason", out.template_selection_reason},
             {"text", out.text},
             {"finish_reason", finish_reason_openai(out.finish_reason)},
             {"usage", {
                 {"prompt_tokens", out.usage.prompt_tokens},
                 {"completion_tokens", out.usage.completion_tokens},
-                {"total_tokens", out.usage.total_tokens}
+                {"total_tokens", out.usage.total_tokens},
+                {"cached_tokens", out.usage.cached_tokens}
             }},
             {"metrics", {
                 {"model_load_ms", out.metrics.model_load_ms},
+                {"queue_wait_ms", out.metrics.queue_wait_ms},
                 {"ttft_ms", out.metrics.ttft_ms},
                 {"prompt_eval_ms", out.metrics.prompt_eval_ms},
                 {"generation_ms", out.metrics.generation_ms},
                 {"total_ms", out.metrics.total_ms},
                 {"prompt_tok_per_sec", out.metrics.prompt_tok_per_sec},
                 {"gen_tok_per_sec", out.metrics.gen_tok_per_sec},
+                {"prefix_cache_reused", out.metrics.prefix_cache_reused},
+                {"full_prefill_reason", out.metrics.full_prefill_reason},
                 {"rss_bytes", out.metrics.rss_bytes}
             }}
         };
@@ -804,7 +811,49 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
     return 0;
 }
 
-int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_len, uint32_t gen_len, uint32_t warmup, uint32_t repeats) {
+struct MetricStats {
+    double min = 0.0;
+    double max = 0.0;
+    double mean = 0.0;
+    double median = 0.0;
+    double stddev = 0.0;
+    double p95 = 0.0;
+};
+
+MetricStats compute_stats(std::vector<double> vals) {
+    MetricStats s;
+    if (vals.empty()) return s;
+    std::sort(vals.begin(), vals.end());
+    s.min = vals.front();
+    s.max = vals.back();
+    double sum = 0.0;
+    for (double v : vals) sum += v;
+    s.mean = sum / static_cast<double>(vals.size());
+    const size_t n = vals.size();
+    s.median = (n % 2 == 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    double var = 0.0;
+    for (double v : vals) {
+        const double d = v - s.mean;
+        var += d * d;
+    }
+    s.stddev = (n > 1) ? std::sqrt(var / static_cast<double>(n - 1)) : 0.0;
+    const size_t p95_idx = std::min(n - 1, static_cast<size_t>(std::ceil(0.95 * static_cast<double>(n))) - 1);
+    s.p95 = vals[p95_idx];
+    return s;
+}
+
+nlohmann::json stats_to_json(const MetricStats& s) {
+    return {
+        {"min", s.min},
+        {"max", s.max},
+        {"mean", s.mean},
+        {"median", s.median},
+        {"stddev", s.stddev},
+        {"p95", s.p95}
+    };
+}
+
+int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_len, uint32_t gen_len, uint32_t warmup, uint32_t repeats, bool cached_prefix_bench) {
     if (cfg.model.path.empty()) {
         std::cerr << "Error: --model is required\n";
         return 2;
@@ -825,7 +874,6 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
     while (prompt.size() < static_cast<size_t>(prompt_len) * 4) {
         prompt += seed_phrase;
     }
-    // Trim until tokenized length is close to requested prompt_len
     auto cur_toks = rt.count_raw_tokens(prompt);
     if (cur_toks.ok() && cur_toks.value() > prompt_len && prompt_len > 4) {
         double ratio = static_cast<double>(prompt_len) / static_cast<double>(cur_toks.value());
@@ -851,7 +899,10 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
     }
 
     std::vector<GenerationResult> runs;
-    double sum_pp = 0.0, sum_tg = 0.0, sum_ttft = 0.0;
+    std::vector<double> pp_vals, tg_vals, ttft_vals, total_vals, queue_vals;
+    uint64_t peak_rss = current_process_rss_bytes();
+    uint64_t peak_vram = 0;
+
     for (uint32_t i = 0; i < repeats; ++i) {
         rt.reset_session_context();
         GenerationRequest req;
@@ -863,15 +914,41 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
             std::cerr << "Benchmark run " << (i + 1) << " failed: " << r.error().format() << "\n";
             return 1;
         }
-        sum_pp += r.value().metrics.prompt_tok_per_sec;
-        sum_tg += r.value().metrics.gen_tok_per_sec;
-        sum_ttft += r.value().metrics.ttft_ms;
+        pp_vals.push_back(r.value().metrics.prompt_tok_per_sec);
+        tg_vals.push_back(r.value().metrics.gen_tok_per_sec);
+        ttft_vals.push_back(r.value().metrics.ttft_ms);
+        total_vals.push_back(r.value().metrics.total_ms);
+        queue_vals.push_back(r.value().metrics.queue_wait_ms);
+        peak_rss = std::max(peak_rss, r.value().metrics.rss_bytes);
+        peak_vram = std::max(peak_vram, r.value().metrics.vram_bytes);
         runs.push_back(std::move(r.value()));
     }
 
-    const double avg_pp = repeats > 0 ? sum_pp / repeats : 0.0;
-    const double avg_tg = repeats > 0 ? sum_tg / repeats : 0.0;
-    const double avg_ttft = repeats > 0 ? sum_ttft / repeats : 0.0;
+    // Optional cached-prefix benchmark separating full prefill from warm KV reuse
+    std::optional<GenerationResult> cached_run;
+    if (cached_prefix_bench) {
+        rt.reset_session_context();
+        GenerationRequest seed_req;
+        seed_req.is_raw_completion = true;
+        seed_req.raw_prompt = prompt;
+        seed_req.sampling = sp;
+        seed_req.sampling.max_tokens = 4;
+        seed_req.session_boundary_id = "bench-cache-boundary";
+        if (auto r_seed = rt.generate(seed_req); r_seed.ok()) {
+            GenerationRequest follow_req = seed_req;
+            follow_req.raw_prompt = prompt + " Continuation benchmark suffix.";
+            follow_req.sampling = sp;
+            if (auto r_cached = rt.generate(follow_req); r_cached.ok()) {
+                cached_run = std::move(r_cached.value());
+            }
+        }
+    }
+
+    const MetricStats pp_stats = compute_stats(pp_vals);
+    const MetricStats tg_stats = compute_stats(tg_vals);
+    const MetricStats ttft_stats = compute_stats(ttft_vals);
+    const MetricStats total_stats = compute_stats(total_vals);
+    const MetricStats queue_stats = compute_stats(queue_vals);
 
     if (o.json_output) {
         nlohmann::json run_arr = nlohmann::json::array();
@@ -879,53 +956,100 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
             run_arr.push_back({
                 {"prompt_tokens", r.usage.prompt_tokens},
                 {"completion_tokens", r.usage.completion_tokens},
+                {"cached_tokens", r.usage.cached_tokens},
+                {"prefix_cache_reused", r.metrics.prefix_cache_reused},
+                {"queue_wait_ms", r.metrics.queue_wait_ms},
                 {"prompt_eval_ms", r.metrics.prompt_eval_ms},
                 {"generation_ms", r.metrics.generation_ms},
+                {"total_ms", r.metrics.total_ms},
                 {"ttft_ms", r.metrics.ttft_ms},
                 {"prompt_tok_per_sec", r.metrics.prompt_tok_per_sec},
                 {"gen_tok_per_sec", r.metrics.gen_tok_per_sec},
-                {"rss_bytes", r.metrics.rss_bytes}
+                {"rss_bytes", r.metrics.rss_bytes},
+                {"vram_bytes", r.metrics.vram_bytes}
             });
         }
         nlohmann::json j = {
+            {"schema_version", 2},
+            {"llminfer_version", std::string(kAppVersion)},
             {"model", st.active_model_alias},
             {"architecture", st.model_metadata.architecture},
             {"quantization", st.model_metadata.quantization},
             {"backend", st.active_backend},
+            {"backend_version", st.backend_capabilities.backend_version},
             {"context_capacity", st.context_capacity},
             {"model_load_ms", st.model_load_ms},
+            {"effective_config", {
+                {"gpu_layers", cfg.model.gpu_layers},
+                {"batch_size", cfg.model.batch_size},
+                {"microbatch_size", cfg.model.microbatch_size},
+                {"threads", cfg.model.threads},
+                {"kv_cache_type_k", cfg.model.kv_cache_type_k},
+                {"kv_cache_type_v", cfg.model.kv_cache_type_v},
+                {"use_mmap", cfg.model.use_mmap},
+                {"max_parallel_sessions", st.backend_capabilities.max_parallel_sessions}
+            }},
             {"hardware", {
                 {"os", hw.os_name + " " + hw.os_version},
+                {"arch", hw.cpu_arch},
                 {"cpu", hw.cpu_brand},
                 {"cores", hw.physical_cores},
                 {"ram_bytes", hw.total_ram_bytes},
                 {"unified_memory", hw.unified_memory}
             }},
+            {"memory", {
+                {"peak_rss_bytes", peak_rss},
+                {"peak_vram_bytes", peak_vram}
+            }},
             {"summary", {
+                {"warmup", warmup},
                 {"repeats", repeats},
-                {"avg_prompt_tok_per_sec", avg_pp},
-                {"avg_gen_tok_per_sec", avg_tg},
-                {"avg_ttft_ms", avg_ttft}
+                {"avg_prompt_tok_per_sec", pp_stats.mean},
+                {"avg_gen_tok_per_sec", tg_stats.mean},
+                {"avg_ttft_ms", ttft_stats.mean},
+                {"prompt_tok_per_sec", stats_to_json(pp_stats)},
+                {"gen_tok_per_sec", stats_to_json(tg_stats)},
+                {"ttft_ms", stats_to_json(ttft_stats)},
+                {"total_ms", stats_to_json(total_stats)},
+                {"queue_wait_ms", stats_to_json(queue_stats)}
             }},
             {"runs", run_arr}
         };
+        if (cached_run.has_value()) {
+            j["cached_prefix_run"] = {
+                {"prompt_tokens", cached_run->usage.prompt_tokens},
+                {"cached_tokens", cached_run->usage.cached_tokens},
+                {"prefix_cache_reused", cached_run->metrics.prefix_cache_reused},
+                {"ttft_ms", cached_run->metrics.ttft_ms},
+                {"prompt_eval_ms", cached_run->metrics.prompt_eval_ms},
+                {"gen_tok_per_sec", cached_run->metrics.gen_tok_per_sec}
+            };
+        }
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << std::fixed << std::setprecision(2)
-                  << "Benchmark Results\n"
+                  << "Benchmark Results (schema v2)\n"
                   << "====================================\n"
                   << "Model:           " << st.active_model_alias
                   << " (" << st.model_metadata.architecture << ", " << st.model_metadata.quantization << ")\n"
-                  << "Backend:         " << st.active_backend << "\n"
+                  << "Backend:         " << st.active_backend << " (" << st.backend_capabilities.backend_version << ")\n"
                   << "Hardware:        " << hw.cpu_brand << " (" << format_bytes(hw.total_ram_bytes) << ")\n"
                   << "Model Load:      " << st.model_load_ms << " ms\n"
                   << "Runs:            " << repeats << " (warmup: " << warmup << ")\n"
                   << "Prompt Tokens:   " << (runs.empty() ? 0 : runs[0].usage.prompt_tokens) << "\n"
                   << "Gen Tokens:      " << (runs.empty() ? 0 : runs[0].usage.completion_tokens) << "\n"
-                  << "Avg Prompt Speed:" << avg_pp << " tok/s\n"
-                  << "Avg Gen Speed:   " << avg_tg << " tok/s\n"
-                  << "Avg TTFT:        " << avg_ttft << " ms\n"
-                  << "Process RSS:     " << format_bytes(current_process_rss_bytes()) << "\n";
+                  << "Prompt Speed:    mean=" << pp_stats.mean << " median=" << pp_stats.median
+                  << " min=" << pp_stats.min << " max=" << pp_stats.max << " stddev=" << pp_stats.stddev << " tok/s\n"
+                  << "Gen Speed:       mean=" << tg_stats.mean << " median=" << tg_stats.median
+                  << " min=" << tg_stats.min << " max=" << tg_stats.max << " stddev=" << tg_stats.stddev << " tok/s\n"
+                  << "TTFT:            mean=" << ttft_stats.mean << " median=" << ttft_stats.median
+                  << " p95=" << ttft_stats.p95 << " ms\n"
+                  << "Peak RSS:        " << format_bytes(peak_rss) << "\n";
+        if (cached_run.has_value()) {
+            std::cout << "Cached Prefix:   reused=" << cached_run->usage.cached_tokens << "/"
+                      << cached_run->usage.prompt_tokens << " tokens | TTFT=" << cached_run->metrics.ttft_ms
+                      << " ms | Gen=" << cached_run->metrics.gen_tok_per_sec << " tok/s\n";
+        }
     }
     return 0;
 }
@@ -1044,10 +1168,12 @@ int main(int argc, char** argv) {
     uint32_t bench_gen_len = 64;
     uint32_t bench_warmup = 1;
     uint32_t bench_repeats = 3;
+    bool bench_cached_prefix = false;
     sub_bench->add_option("--prompt-len", bench_prompt_len, "Target prompt length in tokens");
     sub_bench->add_option("--gen-len", bench_gen_len, "Tokens to generate per run");
     sub_bench->add_option("--warmup", bench_warmup, "Warm-up iterations");
     sub_bench->add_option("--repeats", bench_repeats, "Measured benchmark iterations");
+    sub_bench->add_flag("--cached-prefix", bench_cached_prefix, "Also run a cached-prefix vs full-prefill comparison");
 
     // 8. serve
     auto* sub_serve = app.add_subcommand("serve", "Start the secure OpenAI/Anthropic-compatible REST API server");
@@ -1123,7 +1249,7 @@ int main(int argc, char** argv) {
 
     if (*sub_run) return cmd_run(cfg, opts, run_prompt, run_prompt_file);
     if (*sub_chat) return cmd_chat(cfg, opts);
-    if (*sub_bench) return cmd_benchmark(cfg, opts, bench_prompt_len, bench_gen_len, bench_warmup, bench_repeats);
+    if (*sub_bench) return cmd_benchmark(cfg, opts, bench_prompt_len, bench_gen_len, bench_warmup, bench_repeats, bench_cached_prefix);
     if (*sub_serve) {
         return cmd_serve(
             std::move(cfg),

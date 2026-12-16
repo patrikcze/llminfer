@@ -40,6 +40,9 @@ std::string find_test_gguf() {
 TEST_CASE("REST API server: Auth, OpenAI Chat/Responses/Models, Anthropic Messages/CountTokens, SSE streaming, security limits", "[integration][api]") {
     const std::string model_path = find_test_gguf();
     if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
         SKIP("No local GGUF test model found");
     }
 
@@ -251,6 +254,9 @@ TEST_CASE("REST API server: Auth, OpenAI Chat/Responses/Models, Anthropic Messag
 TEST_CASE("REST API server: HTTPS TLS 1.2/1.3 with OpenSSL certificate verification", "[integration][api][tls]") {
     const std::string model_path = find_test_gguf();
     if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
         SKIP("No local GGUF test model found");
     }
 

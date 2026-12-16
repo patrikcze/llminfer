@@ -90,6 +90,16 @@ std::vector<Message> prepare_messages_with_tools(
     const std::vector<ToolDefinition>& tools,
     const ToolChoice& choice) {
     std::vector<Message> out = messages;
+    // Materialize structured content blocks / tool_calls into m.content so native backend
+    // chat formatters (llama_chat_apply_template & MLX tokenizer.applyChatTemplate)
+    // never receive empty strings for Anthropic-style block-array messages.
+    for (auto& m : out) {
+        if (m.content.empty() && (!m.blocks.empty() || !m.tool_calls.empty())) {
+            m.content = format_message_body(m);
+        } else if (!m.content.empty() && !m.tool_calls.empty()) {
+            m.content = format_message_body(m);
+        }
+    }
     const std::string tool_instr = render_tools_instruction(tools, choice);
     if (!tool_instr.empty()) {
         if (!out.empty() && (out.front().role == Role::System || out.front().role == Role::Developer)) {

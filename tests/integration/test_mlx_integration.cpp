@@ -41,6 +41,9 @@ TEST_CASE("MLX real model: native Swift worker generation, streaming, tool call 
     }
     const std::string mlx_dir = find_test_mlx();
     if (mlx_dir.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no MLX test model was found");
+        }
         SKIP("No local MLX test model found (set LLMINFER_TEST_MLX_MODEL)");
     }
 

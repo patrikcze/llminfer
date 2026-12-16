@@ -39,6 +39,9 @@ std::string find_test_gguf() {
 TEST_CASE("GGUF real model: generation, streaming, GBNF JSON constraint, context overflow, cancellation recovery", "[integration][gguf]") {
     const std::string model_path = find_test_gguf();
     if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
         SKIP("No local GGUF test model found (set LLMINFER_TEST_GGUF_MODEL)");
     }
 

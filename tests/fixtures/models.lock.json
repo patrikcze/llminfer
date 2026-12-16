@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "description": "Pinned small, license-compatible test model fixtures for mandatory real-model CI verification (never auto-downloaded during routine builds).",
+  "fixtures": [
+    {
+      "id": "czech-gpt2-q8_0",
+      "backend": "gguf",
+      "source_repo": "https://huggingface.co/moravianai/CzechSpeech-Enterprise",
+      "revision": "1203ed4a54be5fda2d242e83a225477db54444bc",
+      "filename": "ggml-czech-gpt2-oscar-q8_0.gguf",
+      "sha256": "edc50ef42cd9497fb175533094bcce7253a698ad598da9181430651c27ae5701",
+      "size_bytes": 136688032,
+      "architecture": "gpt2",
+      "quantization": "Q8_0",
+      "license": "Apache-2.0 / OSCAR-derived (small reference fixture)"
+    },
+    {
+      "id": "tiny-stories-q8_0",
+      "backend": "gguf",
+      "source_repo": "https://huggingface.co/ggml-org/models",
+      "revision": "main-pin-required",
+      "filename": "tinyllamas/stories15M-q4_0.gguf",
+      "sha256": "verify-before-enabling-in-ci",
+      "size_bytes": 0,
+      "architecture": "llama",
+      "quantization": "Q4_0",
+      "license": "MIT",
+      "enabled_for_fetch": false
+    }
+  ]
+}
