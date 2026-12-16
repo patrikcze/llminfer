@@ -13,7 +13,7 @@ Key architectural layers:
 - **Canonical Internal Representation (`include/llminfer/types.hpp`, `error.hpp`)**: Protocol-independent representations for messages, content blocks, tool definitions/choices/calls, sampling parameters, context budgets, token usage, monotonic performance metrics, generation events, finish reasons, and lock-free `CancelToken`.
 - **Backend Abstraction (`include/llminfer/backend.hpp`)**: `InferenceBackend` and `InferenceSession` interfaces with RAII ownership and explicit capability reporting (`BackendCapabilities`).
 - **GGUF Backend (`src/backends/gguf/gguf_backend.cpp`)**: Directly links pinned `llama.cpp` `v1.1.1` using modern non-deprecated C APIs (`llama_model_load_from_file`, `llama_init_from_model`, `llama_batch_ext_*`, `llama_process`, `llama_memory_*`, `llama_sampler_*`, `gguf_init_from_file`).
-- **Native MLX Backend (`src/backends/mlx/mlx_backend.cpp` + `workers/mlx/Sources/llminfer-mlx-worker/main.swift`)**: Lazy-launched native Swift worker built on `mlx-swift-lm` `3.33.0` + `mlx-swift` `0.33.1` + `swift-transformers` `1.4.0` communicating over private inherited POSIX pipes using length-prefixed `[uint32_be][UTF-8 JSON]` IPC protocol v1 (zero Python, zero local TCP socket).
+- **Native MLX Backend (`src/backends/mlx/mlx_backend.cpp` + `workers/mlx/Sources/llminfer-mlx-worker/WorkerMain.swift`)**: Lazy-launched native Swift worker built on `mlx-swift-lm` `3.33.0` + `mlx-swift` `0.33.1` + `swift-transformers` `1.4.0` communicating over private inherited POSIX pipes using length-prefixed `[uint32_be][UTF-8 JSON]` IPC protocol v1 (zero Python, zero local TCP socket).
 - **Protocol Adapters (`src/api/openai/*`, `src/api/anthropic/*`)**: Strictly separated from the core runtime. OpenAI Responses API (`/v1/responses`) is implemented as a distinct semantic event adapter rather than an alias of Chat Completions.
 - **Security & Resource Control (`src/security/`, `src/scheduler/`, `src/runtime/context_manager.cpp`, `src/telemetry/logging.cpp`)**: Fail-closed listener policy, OpenSSL TLS 1.2/1.3, `CRYPTO_memcmp` constant-time auth, rate limiter, bounded scheduler queue, bounded 64-frame SSE queue with disconnect cancellation, checked context budget arithmetic, cross-client KV cache boundary isolation, and secret-redacted stderr logging.
 
@@ -83,7 +83,7 @@ llminfer/
 │   ├── unit/test_core.cpp
 │   ├── integration/{test_runtime_integration.cpp, test_api_server.cpp, test_mlx_integration.cpp}
 │   └── compatibility/test_sdk_interop.py
-└── workers/mlx/{Package.swift, Package.resolved, Sources/llminfer-mlx-worker/main.swift}
+└── workers/mlx/{Package.swift, Package.resolved, Sources/llminfer-mlx-worker/WorkerMain.swift}
 ```
 
 ---
