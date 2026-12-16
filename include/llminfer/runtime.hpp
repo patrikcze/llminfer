@@ -1,0 +1,111 @@
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "llminfer/backend.hpp"
+#include "llminfer/config.hpp"
+#include "llminfer/error.hpp"
+#include "llminfer/hardware.hpp"
+#include "llminfer/model_manager.hpp"
+#include "llminfer/scheduler.hpp"
+#include "llminfer/types.hpp"
+
+namespace llminfer {
+
+struct RuntimeStatus {
+    bool model_loaded = false;
+    std::string active_backend;
+    std::string active_model_id;
+    std::string active_model_alias;
+    std::string active_model_path;
+    ModelMetadata model_metadata;
+    uint32_t context_capacity = 0;
+    uint32_t context_used = 0;
+    double model_load_ms = 0.0;
+    uint64_t process_rss_bytes = 0;
+    SchedulerStats scheduler;
+};
+
+// Unified inference runtime shared by both CLI/REPL and REST API server.
+class InferenceRuntime {
+public:
+    explicit InferenceRuntime(const AppConfig& config);
+    ~InferenceRuntime();
+
+    // Non-copyable
+    InferenceRuntime(const InferenceRuntime&) = delete;
+    InferenceRuntime& operator=(const InferenceRuntime&) = delete;
+
+    // Initializes registered backends (GGUF eagerly; MLX lazily unless probe_mlx == true).
+    Result<void> initialize(bool probe_mlx = false);
+    void shutdown();
+
+    // Hardware & capability reporting.
+    HardwareInfo hardware_info() const;
+    std::vector<BackendCapabilities> backend_capabilities(bool probe_mlx = false);
+
+    // Model discovery & inspection.
+    ModelManager& model_manager() { return model_manager_; }
+    const ModelManager& model_manager() const { return model_manager_; }
+    Result<ModelMetadata> inspect_model(const std::string& identifier, bool allow_filesystem_path) const;
+
+    // Model lifecycle.
+    Result<ModelMetadata> load_model(
+        const std::string& identifier,
+        const ModelLoadOptions& opts,
+        bool allow_filesystem_path = true);
+    Result<void> unload_model();
+    bool is_ready() const;
+    RuntimeStatus status() const;
+
+    // Token counting (used by CLI, context checks, and Anthropic /v1/messages/count_tokens).
+    Result<uint32_t> count_tokens(
+        const std::vector<Message>& messages,
+        const std::vector<ToolDefinition>& tools = {},
+        const ToolChoice& tool_choice = {},
+        const std::string& template_override = {});
+
+    Result<uint32_t> count_raw_tokens(const std::string& text);
+
+    // Unified generation entry point for both CLI and REST APIs.
+    Result<GenerationResult> generate(
+        const GenerationRequest& req,
+        const StreamCallback& on_event = nullptr);
+
+    // Embeddings (only when loaded model & backend support embeddings).
+    Result<EmbeddingResult> embed(
+        const std::vector<std::string>& inputs,
+        const CancelToken& cancel = {});
+
+    // Explicit context reset (e.g., interactive /reset or /clear).
+    Result<void> reset_session_context();
+
+    // Metrics summary in Prometheus text format.
+    std::string prometheus_metrics() const;
+
+private:
+    Result<InferenceBackend*> select_backend(BackendType requested, ModelFormat format);
+
+    AppConfig config_;
+    ModelManager model_manager_;
+    std::unique_ptr<InferenceBackend> gguf_backend_;
+    std::unique_ptr<InferenceBackend> mlx_backend_;
+    bool gguf_initialized_ = false;
+    bool mlx_initialized_ = false;
+
+    mutable std::mutex state_mu_;
+    InferenceBackend* active_backend_ = nullptr;
+    std::unique_ptr<InferenceSession> active_session_;
+    ModelMetadata active_metadata_;
+    ModelLoadOptions active_load_opts_;
+    std::string active_model_alias_;
+
+    std::unique_ptr<RequestScheduler> scheduler_;
+    std::atomic<uint64_t> total_prompt_tokens_{0};
+    std::atomic<uint64_t> total_completion_tokens_{0};
+};
+
+} // namespace llminfer

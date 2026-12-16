@@ -1,0 +1,240 @@
+#include "llminfer/security.hpp"
+#include "llminfer/logging.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+
+#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+#include <openssl/crypto.h>
+#endif
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace llminfer {
+
+bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        // Still perform dummy work proportional to b.size() to avoid trivial timing leak
+        volatile unsigned char acc = 1;
+        for (size_t i = 0; i < b.size(); ++i) {
+            acc = static_cast<unsigned char>(acc ^ static_cast<unsigned char>(b[i]));
+        }
+        (void)acc;
+        return false;
+    }
+    if (a.empty()) return true;
+#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+#else
+    volatile unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff = static_cast<unsigned char>(diff | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
+    }
+    return diff == 0;
+#endif
+}
+
+bool is_loopback_host(std::string_view host) noexcept {
+    if (host == "127.0.0.1" || host == "::1" || host == "[::1]" || host == "localhost") {
+        return true;
+    }
+    // Check 127.x.y.z loopback subnet
+    if (host.rfind("127.", 0) == 0) {
+        return true;
+    }
+    return false;
+}
+
+Result<std::vector<std::string>> load_api_keys(const SecurityConfig& sec) {
+    std::vector<std::string> keys;
+
+    if (!sec.api_key_file.empty()) {
+        std::error_code ec;
+        if (!fs::exists(sec.api_key_file, ec) || !fs::is_regular_file(sec.api_key_file, ec)) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "API key file does not exist or is not a regular file: " + sec.api_key_file);
+        }
+#if !defined(_WIN32)
+        struct stat st{};
+        if (stat(sec.api_key_file.c_str(), &st) == 0) {
+            if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+                log_warn("API key file has overly permissive group/other permissions; recommend chmod 0600");
+            }
+        }
+#endif
+        std::ifstream ifs(sec.api_key_file);
+        if (!ifs.is_open()) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "Unable to read API key file: " + sec.api_key_file);
+        }
+        std::string line;
+        while (std::getline(ifs, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+            size_t start = 0;
+            while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+            line = line.substr(start);
+            if (line.empty() || line[0] == '#') continue;
+            if (line.size() < 16) {
+                return Error::make(ErrorCode::SecurityPolicyViolation,
+                                   "API key in key file is too short (minimum 16 characters required)");
+            }
+            register_redacted_secret(line);
+            keys.push_back(std::move(line));
+        }
+    }
+
+    if (!sec.api_key_env.empty()) {
+        if (const char* env_val = std::getenv(sec.api_key_env.c_str())) {
+            std::string key(env_val);
+            if (!key.empty()) {
+                if (key.size() < 16) {
+                    return Error::make(ErrorCode::SecurityPolicyViolation,
+                                       "API key from environment variable " + sec.api_key_env +
+                                       " is too short (minimum 16 characters required)");
+                }
+                register_redacted_secret(key);
+                keys.push_back(std::move(key));
+            }
+        }
+    }
+
+    return keys;
+}
+
+Result<void> validate_server_security_policy(
+    const ServerConfig& server,
+    const SecurityConfig& security,
+    const TlsConfig& tls,
+    const std::vector<std::string>& loaded_keys) {
+
+    const bool loopback = is_loopback_host(server.host);
+    const bool auth_required = (security.authentication == "required");
+
+    // 1. Reject non-loopback listener without authentication
+    if (!loopback && !auth_required) {
+        return Error::make(
+            ErrorCode::SecurityPolicyViolation,
+            "Refusing to bind to non-loopback address '" + server.host + "' without authentication",
+            "Set security.authentication = \"required\" and provide an API key via api_key_file or LLMINFER_API_KEY");
+    }
+
+    // 2. If authentication is required, at least one valid API key must be configured
+    if (auth_required && loaded_keys.empty()) {
+        return Error::make(
+            ErrorCode::SecurityPolicyViolation,
+            "Authentication is required, but no API key was configured",
+            "Provide an API key (>= 16 chars) via security.api_key_file or environment variable " +
+            security.api_key_env + " (or explicitly set authentication=\"none\" for loopback-only local use)");
+    }
+
+    // 3. Reject cleartext remote HTTP by default
+    if (!loopback && !tls.enabled) {
+        if (!server.allow_cleartext_behind_trusted_proxy || server.trusted_proxies.empty()) {
+            return Error::make(
+                ErrorCode::SecurityPolicyViolation,
+                "Refusing cleartext HTTP on non-loopback interface '" + server.host + "'",
+                "Enable [tls] with a valid certificate and private key, or explicitly configure "
+                "server.allow_cleartext_behind_trusted_proxy = true together with server.trusted_proxies");
+        }
+    }
+
+    // 4. Validate TLS configuration when enabled
+    if (tls.enabled) {
+        if (tls.certificate_file.empty() || tls.private_key_file.empty()) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "TLS is enabled, but certificate_file or private_key_file is empty");
+        }
+        std::error_code ec;
+        if (!fs::exists(tls.certificate_file, ec) || !fs::is_regular_file(tls.certificate_file, ec)) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "TLS certificate file not found: " + tls.certificate_file);
+        }
+        if (!fs::exists(tls.private_key_file, ec) || !fs::is_regular_file(tls.private_key_file, ec)) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "TLS private key file not found: " + tls.private_key_file);
+        }
+        if (!tls.ca_chain_file.empty() && !fs::exists(tls.ca_chain_file, ec)) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "TLS CA chain file not found: " + tls.ca_chain_file);
+        }
+        if (tls.min_version != "1.2" && tls.min_version != "1.3") {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "Unsupported TLS min_version (must be 1.2 or 1.3): " + tls.min_version);
+        }
+    }
+
+    return Result<void>::success();
+}
+
+bool is_origin_allowed(const ServerConfig& server, std::string_view origin) noexcept {
+    if (!server.cors_enabled || origin.empty()) return false;
+    for (const auto& allowed : server.cors_allowed_origins) {
+        if (allowed == origin) return true;
+    }
+    return false;
+}
+
+bool is_trusted_proxy(const ServerConfig& server, std::string_view remote_addr) noexcept {
+    for (const auto& p : server.trusted_proxies) {
+        if (p == remote_addr) return true;
+    }
+    return false;
+}
+
+RateLimiter::RateLimiter(uint32_t requests_per_minute, uint32_t burst)
+    : rpm_(requests_per_minute), burst_(std::max<uint32_t>(1, burst)) {}
+
+bool RateLimiter::allow(const std::string& client_key) {
+    if (rpm_ == 0) return true; // disabled
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto now = std::chrono::steady_clock::now();
+
+    // Prevent unbounded growth of client map under spoofing/DoS
+    if (buckets_.size() > 16384 && buckets_.find(client_key) == buckets_.end()) {
+        for (auto it = buckets_.begin(); it != buckets_.end();) {
+            if (now - it->second.last_refill > std::chrono::minutes(5)) {
+                it = buckets_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    auto& b = buckets_[client_key];
+    if (b.last_refill.time_since_epoch().count() == 0) {
+        b.tokens = static_cast<double>(burst_);
+        b.last_refill = now;
+    } else {
+        const double elapsed_sec = std::chrono::duration<double>(now - b.last_refill).count();
+        const double refill = elapsed_sec * (static_cast<double>(rpm_) / 60.0);
+        b.tokens = std::min(static_cast<double>(burst_), b.tokens + refill);
+        b.last_refill = now;
+    }
+
+    if (b.tokens >= 1.0) {
+        b.tokens -= 1.0;
+        return true;
+    }
+    return false;
+}
+
+Result<void> set_owner_only_permissions(const std::string& path) {
+#if !defined(_WIN32)
+    if (chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0) {
+        return Error::make(ErrorCode::InternalError,
+                           "Failed to set 0600 permissions on file: " + path);
+    }
+#endif
+    return Result<void>::success();
+}
+
+} // namespace llminfer
