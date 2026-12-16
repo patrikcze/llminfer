@@ -6,8 +6,6 @@ project(llminfer
     LANGUAGES C CXX
 )
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(LLMINFER_ENABLE_MLX "Enable native Apple Silicon MLX backend worker integration" OFF)
@@ -20,7 +18,12 @@ if(LLMINFER_ENABLE_MLX AND NOT APPLE)
     set(LLMINFER_ENABLE_MLX OFF)
 endif()
 
+# Fetch/configure upstream dependencies before requiring C++20 globally so llama.cpp
+# builds under its upstream C++17 standard (avoids MSVC C++20 char8_t literal errors).
 include(cmake/Dependencies.cmake)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Core runtime library (shared by CLI, REST API server, and tests)
 add_library(llminfer_core STATIC
