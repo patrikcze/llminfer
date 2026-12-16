@@ -26,8 +26,12 @@ enum class ErrorCode {
     OutOfMemory,
     InferenceFailed,
     Cancelled,
+    ClientDisconnected,
     Timeout,
+    QueueTimeout,
+    InferenceTimeout,
     QueueFull,
+    ServerShuttingDown,
     RateLimited,
     Unauthorized,
     Forbidden,
@@ -68,14 +72,18 @@ struct Error {
             case ErrorCode::ModelNotFound:
                 return 404;
             case ErrorCode::Timeout:
+            case ErrorCode::QueueTimeout:
+            case ErrorCode::InferenceTimeout:
                 return 408;
             case ErrorCode::PayloadTooLarge:
                 return 413;
             case ErrorCode::RateLimited:
                 return 429;
             case ErrorCode::Cancelled:
+            case ErrorCode::ClientDisconnected:
                 return 499;
             case ErrorCode::QueueFull:
+            case ErrorCode::ServerShuttingDown:
             case ErrorCode::OutOfMemory:
                 return 503;
             default:
@@ -103,8 +111,12 @@ struct Error {
             case ErrorCode::OutOfMemory: return "out_of_memory";
             case ErrorCode::InferenceFailed: return "inference_failed";
             case ErrorCode::Cancelled: return "request_cancelled";
+            case ErrorCode::ClientDisconnected: return "client_disconnected";
             case ErrorCode::Timeout: return "request_timeout";
+            case ErrorCode::QueueTimeout: return "queue_timeout";
+            case ErrorCode::InferenceTimeout: return "inference_timeout";
             case ErrorCode::QueueFull: return "server_overloaded";
+            case ErrorCode::ServerShuttingDown: return "server_shutting_down";
             case ErrorCode::RateLimited: return "rate_limit_exceeded";
             case ErrorCode::Unauthorized: return "authentication_error";
             case ErrorCode::Forbidden: return "permission_error";
@@ -126,11 +138,15 @@ struct Error {
             case ErrorCode::NotFound:
             case ErrorCode::ModelNotFound: return "not_found_error";
             case ErrorCode::QueueFull:
+            case ErrorCode::ServerShuttingDown:
             case ErrorCode::OutOfMemory:
             case ErrorCode::InternalError:
             case ErrorCode::InferenceFailed:
             case ErrorCode::WorkerCrashed:
             case ErrorCode::IpcError:
+            case ErrorCode::QueueTimeout:
+            case ErrorCode::InferenceTimeout:
+            case ErrorCode::Timeout:
                 return "server_error";
             default:
                 return "invalid_request_error";
@@ -147,6 +163,7 @@ struct Error {
             case ErrorCode::PayloadTooLarge: return "request_too_large";
             case ErrorCode::RateLimited: return "rate_limit_error";
             case ErrorCode::QueueFull:
+            case ErrorCode::ServerShuttingDown:
             case ErrorCode::OutOfMemory: return "overloaded_error";
             case ErrorCode::InvalidArgument:
             case ErrorCode::InvalidConfig:
@@ -158,6 +175,28 @@ struct Error {
                 return "invalid_request_error";
             default:
                 return "api_error";
+        }
+    }
+
+    int cli_exit_code() const noexcept {
+        switch (code) {
+            case ErrorCode::Ok: return 0;
+            case ErrorCode::InvalidArgument:
+            case ErrorCode::InvalidConfig:
+                return 2;
+            case ErrorCode::Unauthorized:
+            case ErrorCode::Forbidden:
+            case ErrorCode::SecurityPolicyViolation:
+                return 77;
+            case ErrorCode::Timeout:
+            case ErrorCode::QueueTimeout:
+            case ErrorCode::InferenceTimeout:
+                return 124;
+            case ErrorCode::Cancelled:
+            case ErrorCode::ClientDisconnected:
+                return 130;
+            default:
+                return 1;
         }
     }
 

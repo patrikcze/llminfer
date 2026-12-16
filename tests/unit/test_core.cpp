@@ -136,12 +136,16 @@ TEST_CASE("ContextManager enforces reject policy, checked arithmetic, and bounda
     REQUIRE_FALSE(sr.ok());
     REQUIRE(sr.error().code == ErrorCode::UnsupportedFeature);
 
-    // Cache boundary isolation
-    CacheCompatibilityKey k1{"m", "v", "t", "client-A", 2048};
-    CacheCompatibilityKey k2{"m", "v", "t", "client-B", 2048};
+    // Cache boundary, template, and KV config isolation
+    CacheCompatibilityKey k1{"m", "v", "t", "client-A", 2048, "f16/f16", "s1"};
+    CacheCompatibilityKey k2{"m", "v", "t", "client-B", 2048, "f16/f16", "s1"};
+    CacheCompatibilityKey k3{"m", "v", "t", "client-A", 2048, "q8_0/q8_0", "s1"};
+    CacheCompatibilityKey k4{"m", "v", "t2", "client-A", 2048, "f16/f16", "s1"};
     std::vector<int32_t> toks = {1, 2, 3, 4};
     REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k1, toks) == 4);
     REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k2, toks) == 0);
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k3, toks) == 0);
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k4, toks) == 0);
 }
 
 TEST_CASE("ChatTemplateEngine formats distinct architectures and rejects unknown overrides", "[templates]") {
@@ -306,6 +310,76 @@ TEST_CASE("RequestScheduler enforces concurrency, bounded queue, and cancellatio
     hold.store(false);
     t1.join();
     t2.join();
+}
+
+TEST_CASE("RequestScheduler enforces backend concurrency cap, instant cancel wakeup, queue timeout, and shutdown", "[scheduler]") {
+    // Configured max_parallel=4 must be clamped when backend supports only 1 session
+    RequestScheduler sched(4, 2);
+    sched.set_backend_concurrency_limit(1);
+    {
+        auto st = sched.stats();
+        REQUIRE(st.configured_max_parallel == 4);
+        REQUIRE(st.backend_max_parallel == 1);
+        REQUIRE(st.max_parallel == 1);
+    }
+
+    std::atomic<bool> hold{true};
+    std::atomic<bool> started{false};
+    std::thread t1([&] {
+        CancelToken c;
+        auto r = sched.execute("r1", c, std::chrono::milliseconds(5000), [&](double) -> Result<void> {
+            started.store(true);
+            while (hold.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return Result<void>::success();
+        });
+        REQUIRE(r.ok());
+    });
+    while (!started.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+    // Queued cancellation must wake immediately (< 200 ms even with 10s deadline)
+    CancelToken c_cancel;
+    std::atomic<bool> cancel_done{false};
+    ErrorCode cancel_code = ErrorCode::Ok;
+    auto t_cancel_start = std::chrono::steady_clock::now();
+    std::thread t_cancel([&] {
+        auto r = sched.execute("r-cancel", c_cancel, std::chrono::milliseconds(10000), [&](double) -> Result<void> {
+            return Result<void>::success();
+        });
+        if (!r.ok()) cancel_code = r.error().code;
+        cancel_done.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    t_cancel_start = std::chrono::steady_clock::now();
+    c_cancel.cancel();
+    c_cancel.cancel(); // idempotent
+    t_cancel.join();
+    const auto cancel_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_cancel_start).count();
+    REQUIRE(cancel_done.load());
+    REQUIRE(cancel_code == ErrorCode::Cancelled);
+    REQUIRE(cancel_elapsed_ms < 250);
+
+    // Queue timeout returns distinct QueueTimeout error
+    CancelToken c_to;
+    auto r_to = sched.execute("r-to", c_to, std::chrono::milliseconds(40), [&](double) -> Result<void> {
+        return Result<void>::success();
+    });
+    REQUIRE_FALSE(r_to.ok());
+    REQUIRE(r_to.error().code == ErrorCode::QueueTimeout);
+    REQUIRE(sched.stats().total_timed_out >= 1);
+
+    hold.store(false);
+    t1.join();
+    REQUIRE(sched.wait_idle(std::chrono::milliseconds(500)));
+
+    // Shutdown rejects new submissions with ServerShuttingDown
+    sched.shutdown();
+    CancelToken c_sd;
+    auto r_sd = sched.execute("r-sd", c_sd, std::chrono::milliseconds(100), [&](double) -> Result<void> {
+        return Result<void>::success();
+    });
+    REQUIRE_FALSE(r_sd.ok());
+    REQUIRE(r_sd.error().code == ErrorCode::ServerShuttingDown);
 }
 
 TEST_CASE("Hardware discovery reports sensible host values", "[hardware]") {

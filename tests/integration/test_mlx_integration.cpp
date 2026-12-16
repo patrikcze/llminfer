@@ -106,7 +106,41 @@ TEST_CASE("MLX real model: native Swift worker generation, streaming, tool call 
         REQUIRE(args.contains("city"));
     }
 
-    // 3. Clean unload + worker teardown
+    // 3. Repeated 2x generate -> cancel -> generate recovery cycle on native MLX worker
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        GenerationRequest creq;
+        creq.model = "qwen3-4b-mlx";
+        creq.messages = {
+            {Role::User, "Count slowly from 1 to 100 separated by commas.", {}, {}, {}, {}}
+        };
+        creq.sampling.temperature = 0.0f;
+        creq.sampling.max_tokens = 128;
+        creq.stream = true;
+
+        int chunks = 0;
+        auto cr = rt.generate(creq, [&](const GenerationEvent& ev) {
+            if (ev.type == GenerationEventType::TextDelta && ++chunks >= 3) {
+                creq.cancel.cancel();
+                return false;
+            }
+            return true;
+        });
+        REQUIRE_FALSE(cr.ok());
+        REQUIRE(cr.error().code == ErrorCode::Cancelled);
+
+        // Immediately verify worker stays healthy and serves subsequent request
+        REQUIRE(rt.is_ready());
+        GenerationRequest follow;
+        follow.model = "qwen3-4b-mlx";
+        follow.messages = {{Role::User, "Say OK.", {}, {}, {}, {}}};
+        follow.sampling.temperature = 0.0f;
+        follow.sampling.max_tokens = 8;
+        auto fr = rt.generate(follow);
+        REQUIRE(fr.ok());
+        REQUIRE_FALSE(fr.value().text.empty());
+    }
+
+    // 4. Clean unload + worker teardown
     REQUIRE(rt.unload_model().ok());
     rt.shutdown();
 }

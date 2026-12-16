@@ -399,14 +399,14 @@ Result<void> ApiServer::start() {
                     return false;
                 }
                 if (!sink.write(chunk.data(), chunk.size())) {
-                    cancel_tok.cancel();
+                    cancel_tok.cancel(true);
                     queue->abort_consumer();
                     return false;
                 }
                 return true;
             },
-            [queue, cancel_tok, worker](bool) {
-                cancel_tok.cancel();
+            [queue, cancel_tok, worker](bool ok) {
+                cancel_tok.cancel(!ok);
                 queue->abort_consumer();
                 if (worker->joinable()) worker->join();
             });
@@ -539,14 +539,14 @@ Result<void> ApiServer::start() {
                     return false;
                 }
                 if (!sink.write(chunk.data(), chunk.size())) {
-                    cancel_tok.cancel();
+                    cancel_tok.cancel(true);
                     queue->abort_consumer();
                     return false;
                 }
                 return true;
             },
-            [queue, cancel_tok, worker](bool) {
-                cancel_tok.cancel();
+            [queue, cancel_tok, worker](bool ok) {
+                cancel_tok.cancel(!ok);
                 queue->abort_consumer();
                 if (worker->joinable()) worker->join();
             });
@@ -797,14 +797,14 @@ Result<void> ApiServer::start() {
                     return false;
                 }
                 if (!sink.write(chunk.data(), chunk.size())) {
-                    cancel_tok.cancel();
+                    cancel_tok.cancel(true);
                     queue->abort_consumer();
                     return false;
                 }
                 return true;
             },
-            [queue, cancel_tok, worker](bool) {
-                cancel_tok.cancel();
+            [queue, cancel_tok, worker](bool ok) {
+                cancel_tok.cancel(!ok);
                 queue->abort_consumer();
                 if (worker->joinable()) worker->join();
             });

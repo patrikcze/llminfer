@@ -26,13 +26,17 @@ struct CacheCompatibilityKey {
     std::string chat_template;
     std::string boundary_id;
     uint32_t context_size = 0;
+    std::string kv_cache_config;
+    std::string session_id;
 
     bool operator==(const CacheCompatibilityKey& o) const noexcept {
         return model_id == o.model_id &&
                tokenizer_id == o.tokenizer_id &&
                chat_template == o.chat_template &&
                boundary_id == o.boundary_id &&
-               context_size == o.context_size;
+               context_size == o.context_size &&
+               kv_cache_config == o.kv_cache_config &&
+               session_id == o.session_id;
     }
 };
 

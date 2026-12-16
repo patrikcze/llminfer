@@ -32,17 +32,23 @@ InferenceRuntime::~InferenceRuntime() {
     shutdown();
 }
 
+std::shared_ptr<InferenceRuntime::LoadedModelState> InferenceRuntime::snapshot_active_state() const {
+    std::shared_lock<std::shared_mutex> lk(meta_mu_);
+    return active_state_;
+}
+
 Result<void> InferenceRuntime::initialize(bool probe_mlx) {
-    if (!gguf_initialized_ && gguf_backend_) {
+    std::lock_guard<std::mutex> lk(lifecycle_mu_);
+    if (!gguf_initialized_.load(std::memory_order_acquire) && gguf_backend_) {
         auto r = gguf_backend_->initialize();
         if (!r.ok()) return r;
-        gguf_initialized_ = true;
+        gguf_initialized_.store(true, std::memory_order_release);
     }
     // MLX worker starts LAZILY — only probed here if explicitly requested (e.g. `doctor --probe-mlx`).
-    if (probe_mlx && !mlx_initialized_ && mlx_backend_) {
+    if (probe_mlx && !mlx_initialized_.load(std::memory_order_acquire) && mlx_backend_) {
         auto r = mlx_backend_->initialize();
         if (r.ok()) {
-            mlx_initialized_ = true;
+            mlx_initialized_.store(true, std::memory_order_release);
         } else {
             log_warn("MLX probe reported unavailable: " + r.error().format());
         }
@@ -51,30 +57,44 @@ Result<void> InferenceRuntime::initialize(bool probe_mlx) {
 }
 
 void InferenceRuntime::shutdown() {
-    if (scheduler_) scheduler_->shutdown();
-    std::lock_guard<std::mutex> lock(state_mu_);
-    active_session_.reset();
-    if (active_backend_) {
-        active_backend_->unload_model();
-        active_backend_ = nullptr;
+    if (scheduler_) {
+        scheduler_->shutdown();
+        scheduler_->wait_idle(std::chrono::milliseconds(15000));
+    }
+
+    std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
+    std::shared_ptr<LoadedModelState> old_state;
+    {
+        std::unique_lock<std::shared_mutex> mlk(meta_mu_);
+        old_state = std::move(active_state_);
+    }
+
+    if (old_state) {
+        // Wait for any in-flight session execution to finish before freeing backend resources
+        std::lock_guard<std::mutex> exec_lk(old_state->session_exec_mu);
+        old_state->session.reset();
+        if (old_state->backend) {
+            old_state->backend->unload_model();
+            old_state->backend = nullptr;
+        }
     }
     if (mlx_backend_) {
         mlx_backend_->shutdown();
-        mlx_initialized_ = false;
+        mlx_initialized_.store(false, std::memory_order_release);
     }
     if (gguf_backend_) {
         gguf_backend_->shutdown();
-        gguf_initialized_ = false;
+        gguf_initialized_.store(false, std::memory_order_release);
     }
 }
 
 HardwareInfo InferenceRuntime::hardware_info() const {
     std::vector<DeviceInfo> devs;
-    if (gguf_backend_ && gguf_initialized_) {
+    if (gguf_backend_ && gguf_initialized_.load(std::memory_order_acquire)) {
         auto gdevs = gguf_backend_->discover_devices();
         devs.insert(devs.end(), gdevs.begin(), gdevs.end());
     }
-    if (mlx_backend_ && mlx_initialized_) {
+    if (mlx_backend_ && mlx_initialized_.load(std::memory_order_acquire)) {
         auto mdevs = mlx_backend_->discover_devices();
         devs.insert(devs.end(), mdevs.begin(), mdevs.end());
     }
@@ -84,13 +104,18 @@ HardwareInfo InferenceRuntime::hardware_info() const {
 std::vector<BackendCapabilities> InferenceRuntime::backend_capabilities(bool probe_mlx) {
     std::vector<BackendCapabilities> caps;
     if (gguf_backend_) {
-        if (!gguf_initialized_) initialize(false);
+        if (!gguf_initialized_.load(std::memory_order_acquire)) {
+            initialize(false);
+        }
         caps.push_back(gguf_backend_->capabilities());
     }
     if (mlx_backend_) {
-        if (probe_mlx && !mlx_initialized_) {
-            auto r = mlx_backend_->initialize();
-            if (r.ok()) mlx_initialized_ = true;
+        if (probe_mlx && !mlx_initialized_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(lifecycle_mu_);
+            if (!mlx_initialized_.load(std::memory_order_acquire)) {
+                auto r = mlx_backend_->initialize();
+                if (r.ok()) mlx_initialized_.store(true, std::memory_order_release);
+            }
         }
         caps.push_back(mlx_backend_->capabilities());
     }
@@ -102,16 +127,16 @@ Result<ModelMetadata> InferenceRuntime::inspect_model(
     return model_manager_.inspect(identifier, allow_filesystem_path);
 }
 
-Result<InferenceBackend*> InferenceRuntime::select_backend(BackendType requested, ModelFormat format) {
+Result<InferenceBackend*> InferenceRuntime::select_backend_locked(BackendType requested, ModelFormat format) {
     if (requested == BackendType::GGUF) {
         if (format != ModelFormat::GGUF) {
             return Error::make(ErrorCode::UnsupportedBackend,
                                "GGUF backend cannot load model format '" + std::string(model_format_name(format)) + "'");
         }
-        if (!gguf_initialized_) {
+        if (!gguf_initialized_.load(std::memory_order_acquire)) {
             auto r = gguf_backend_->initialize();
             if (!r.ok()) return r.error();
-            gguf_initialized_ = true;
+            gguf_initialized_.store(true, std::memory_order_release);
         }
         return gguf_backend_.get();
     }
@@ -124,20 +149,20 @@ Result<InferenceBackend*> InferenceRuntime::select_backend(BackendType requested
         if (!mlx_backend_) {
             return Error::make(ErrorCode::UnsupportedBackend, "MLX backend is not built into this binary");
         }
-        if (!mlx_initialized_) {
+        if (!mlx_initialized_.load(std::memory_order_acquire)) {
             auto r = mlx_backend_->initialize();
             if (!r.ok()) return r.error();
-            mlx_initialized_ = true;
+            mlx_initialized_.store(true, std::memory_order_release);
         }
         return mlx_backend_.get();
     }
 
     // BackendType::Auto — pick strictly by validated model format
     if (format == ModelFormat::GGUF) {
-        return select_backend(BackendType::GGUF, format);
+        return select_backend_locked(BackendType::GGUF, format);
     }
     if (format == ModelFormat::MLX) {
-        return select_backend(BackendType::MLX, format);
+        return select_backend_locked(BackendType::MLX, format);
     }
     return Error::make(ErrorCode::UnsupportedBackend, "Unable to determine backend for unknown model format");
 }
@@ -150,16 +175,24 @@ Result<ModelMetadata> InferenceRuntime::load_model(
     auto resolved = model_manager_.resolve_model(identifier, allow_filesystem_path);
     if (!resolved.ok()) return resolved.error();
 
-    std::lock_guard<std::mutex> lock(state_mu_);
+    std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
 
-    auto backend_res = select_backend(opts.backend, resolved.value().format);
+    auto backend_res = select_backend_locked(opts.backend, resolved.value().format);
     if (!backend_res.ok()) return backend_res.error();
     InferenceBackend* backend = backend_res.value();
 
-    // Unload previous active session/model cleanly
-    active_session_.reset();
-    if (active_backend_ && active_backend_ != backend) {
-        active_backend_->unload_model();
+    // Detach any previous active state and wait for in-flight execution before unloading
+    std::shared_ptr<LoadedModelState> prev_state;
+    {
+        std::unique_lock<std::shared_mutex> mlk(meta_mu_);
+        prev_state = std::move(active_state_);
+    }
+    if (prev_state) {
+        std::lock_guard<std::mutex> exec_lk(prev_state->session_exec_mu);
+        prev_state->session.reset();
+        if (prev_state->backend && prev_state->backend != backend) {
+            prev_state->backend->unload_model();
+        }
     }
 
     auto meta_res = backend->load_model(resolved.value().path, opts);
@@ -171,50 +204,76 @@ Result<ModelMetadata> InferenceRuntime::load_model(
         return sess_res.error();
     }
 
-    active_backend_ = backend;
-    active_session_ = std::move(sess_res.value());
-    active_metadata_ = meta_res.value();
+    auto new_state = std::make_shared<LoadedModelState>();
+    new_state->backend = backend;
+    new_state->session = std::move(sess_res.value());
+    new_state->metadata = meta_res.value();
+    new_state->load_opts = opts;
+    new_state->backend_caps = backend->capabilities();
+    new_state->backend_name = backend->name();
+    new_state->context_capacity = new_state->session->context_capacity();
+    new_state->model_load_ms = backend->last_model_load_ms();
     if (!resolved.value().alias.empty()) {
-        active_metadata_.alias = resolved.value().alias;
-        active_model_alias_ = resolved.value().alias;
+        new_state->metadata.alias = resolved.value().alias;
+        new_state->model_alias = resolved.value().alias;
     } else {
-        active_model_alias_ = active_metadata_.id;
+        new_state->model_alias = new_state->metadata.id;
     }
-    active_load_opts_ = opts;
-    return active_metadata_;
+
+    // Clamp scheduler concurrency to the backend's actual verified session capacity
+    // so we never advertise parallel execution when requests would only serialize on a mutex.
+    if (scheduler_) {
+        scheduler_->set_backend_concurrency_limit(new_state->backend_caps.max_parallel_sessions);
+    }
+
+    ModelMetadata out_meta = new_state->metadata;
+    {
+        std::unique_lock<std::shared_mutex> mlk(meta_mu_);
+        active_state_ = std::move(new_state);
+    }
+    return out_meta;
 }
 
 Result<void> InferenceRuntime::unload_model() {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    active_session_.reset();
-    if (active_backend_) {
-        auto r = active_backend_->unload_model();
-        active_backend_ = nullptr;
-        active_metadata_ = {};
-        active_model_alias_.clear();
-        return r;
+    std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
+    std::shared_ptr<LoadedModelState> old_state;
+    {
+        std::unique_lock<std::shared_mutex> mlk(meta_mu_);
+        old_state = std::move(active_state_);
+    }
+    if (old_state) {
+        std::lock_guard<std::mutex> exec_lk(old_state->session_exec_mu);
+        old_state->session.reset();
+        if (old_state->backend) {
+            return old_state->backend->unload_model();
+        }
     }
     return Result<void>::success();
 }
 
 bool InferenceRuntime::is_ready() const {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    return active_backend_ != nullptr && active_session_ != nullptr && active_backend_->is_model_loaded();
+    auto st = snapshot_active_state();
+    return st != nullptr && st->session != nullptr && !st->unhealthy.load(std::memory_order_acquire) &&
+           st->session->is_healthy();
 }
 
 RuntimeStatus InferenceRuntime::status() const {
-    std::lock_guard<std::mutex> lock(state_mu_);
+    // Non-blocking snapshot: NEVER waits on generation mutex!
+    auto state = snapshot_active_state();
     RuntimeStatus st;
-    st.model_loaded = (active_backend_ != nullptr && active_session_ != nullptr);
+    st.model_loaded = (state != nullptr && state->session != nullptr);
     if (st.model_loaded) {
-        st.active_backend = active_backend_->name();
-        st.active_model_id = active_metadata_.id;
-        st.active_model_alias = active_model_alias_;
-        st.active_model_path = active_metadata_.path;
-        st.model_metadata = active_metadata_;
-        st.context_capacity = active_session_->context_capacity();
-        st.context_used = active_session_->context_used();
-        st.model_load_ms = active_backend_->last_model_load_ms();
+        st.session_healthy = !state->unhealthy.load(std::memory_order_acquire) && state->session->is_healthy();
+        st.active_backend = state->backend_name;
+        st.active_model_id = state->metadata.id;
+        st.active_model_alias = state->model_alias;
+        st.active_model_path = state->metadata.path;
+        st.model_metadata = state->metadata;
+        st.backend_capabilities = state->backend_caps;
+        st.context_capacity = state->context_capacity;
+        st.context_used = state->context_used.load(std::memory_order_relaxed);
+        st.active_sessions = state->active_executions.load(std::memory_order_relaxed);
+        st.model_load_ms = state->model_load_ms;
     }
     st.process_rss_bytes = current_process_rss_bytes();
     if (scheduler_) st.scheduler = scheduler_->stats();
@@ -226,29 +285,37 @@ Result<uint32_t> InferenceRuntime::count_tokens(
     const std::vector<ToolDefinition>& tools,
     const ToolChoice& tool_choice,
     const std::string& template_override) {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    if (!active_session_) {
+    auto state = snapshot_active_state();
+    if (!state || !state->session) {
         return Error::make(ErrorCode::ModelNotFound, "No model loaded");
     }
+    std::lock_guard<std::mutex> exec_lk(state->session_exec_mu);
+    if (!state->session) {
+        return Error::make(ErrorCode::ModelNotFound, "Model was unloaded");
+    }
     auto rendered = ChatTemplateEngine::render(
-        active_metadata_, messages, tools, tool_choice,
-        template_override.empty() ? active_load_opts_.chat_template_override : template_override,
+        state->metadata, messages, tools, tool_choice,
+        template_override.empty() ? state->load_opts.chat_template_override : template_override,
         true,
         [&](const std::vector<Message>& msgs, bool add_gen, const std::string& ov) {
-            return active_session_->apply_chat_template(msgs, add_gen, ov);
+            return state->session->apply_chat_template(msgs, add_gen, ov);
         });
     if (!rendered.ok()) return rendered.error();
-    auto toks = active_session_->tokenize(rendered.value().prompt, rendered.value().add_bos, true);
+    auto toks = state->session->tokenize(rendered.value().prompt, rendered.value().add_bos, true);
     if (!toks.ok()) return toks.error();
     return static_cast<uint32_t>(toks.value().size());
 }
 
 Result<uint32_t> InferenceRuntime::count_raw_tokens(const std::string& text) {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    if (!active_session_) {
+    auto state = snapshot_active_state();
+    if (!state || !state->session) {
         return Error::make(ErrorCode::ModelNotFound, "No model loaded");
     }
-    auto toks = active_session_->tokenize(text, true, true);
+    std::lock_guard<std::mutex> exec_lk(state->session_exec_mu);
+    if (!state->session) {
+        return Error::make(ErrorCode::ModelNotFound, "Model was unloaded");
+    }
+    auto toks = state->session->tokenize(text, true, true);
     if (!toks.ok()) return toks.error();
     return static_cast<uint32_t>(toks.value().size());
 }
@@ -261,18 +328,54 @@ Result<GenerationResult> InferenceRuntime::generate(
     if (!sp_check.ok()) return sp_check.error();
 
     const std::string req_id = req.request_id.empty() ? RequestScheduler::generate_request_id() : req.request_id;
-    const auto timeout = std::chrono::seconds(std::max<uint32_t>(1, config_.server.request_timeout_seconds));
+    const auto now = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point deadline;
+    if (req.deadline.has_value()) {
+        deadline = *req.deadline;
+    } else if (req.timeout_ms.has_value()) {
+        deadline = now + std::chrono::milliseconds(std::max<uint32_t>(1, *req.timeout_ms));
+    } else {
+        deadline = now + std::chrono::seconds(std::max<uint32_t>(1, config_.server.request_timeout_seconds));
+    }
 
     Result<GenerationResult> final_result = Error::make(ErrorCode::InternalError, "Not executed");
 
     auto sched_res = scheduler_->execute(
         req_id,
         req.cancel,
-        std::chrono::duration_cast<std::chrono::milliseconds>(timeout),
-        [&](double queue_wait_ms) -> Result<void> {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            if (!active_session_ || !active_backend_) {
+        deadline,
+        [&](double queue_wait_ms, std::chrono::steady_clock::time_point unified_deadline) -> Result<void> {
+            auto state = snapshot_active_state();
+            if (!state || !state->session || !state->backend) {
                 final_result = Error::make(ErrorCode::ModelNotFound, "No model is currently loaded");
+                return final_result.error();
+            }
+
+            std::lock_guard<std::mutex> exec_lk(state->session_exec_mu);
+            if (!state->session) {
+                final_result = Error::make(ErrorCode::ModelNotFound, "Model was unloaded before execution began");
+                return final_result.error();
+            }
+            if (!state->session->is_healthy() || state->unhealthy.load(std::memory_order_acquire)) {
+                state->unhealthy.store(true, std::memory_order_release);
+                final_result = Error::make(ErrorCode::WorkerCrashed,
+                                           "Active inference session is unhealthy (worker terminated); reload model to recover");
+                return final_result.error();
+            }
+
+            state->active_executions.fetch_add(1, std::memory_order_relaxed);
+            struct ActiveExecGuard {
+                std::atomic<uint32_t>& counter;
+                ~ActiveExecGuard() { counter.fetch_sub(1, std::memory_order_relaxed); }
+            } active_guard{state->active_executions};
+
+            if (req.cancel.is_cancelled()) {
+                const auto code = req.cancel.is_client_disconnected() ? ErrorCode::ClientDisconnected : ErrorCode::Cancelled;
+                final_result = Error::make(code, "Request cancelled before prompt preparation");
+                return final_result.error();
+            }
+            if (std::chrono::steady_clock::now() >= unified_deadline) {
+                final_result = Error::make(ErrorCode::InferenceTimeout, "Unified request deadline expired before prompt preparation");
                 return final_result.error();
             }
 
@@ -280,11 +383,11 @@ Result<GenerationResult> InferenceRuntime::generate(
 
             // Compile JSON Schema / JSON object constraint into GBNF when backend supports grammar
             if (!eff_sampling.json_schema.empty()) {
-                if (!active_backend_->capabilities().supports_grammar) {
+                if (!state->backend_caps.supports_grammar) {
                     final_result = Error::make(
                         ErrorCode::UnsupportedFeature,
                         "JSON Schema grammar-constrained generation is not supported by backend '" +
-                        active_backend_->name() + "'");
+                        state->backend_name + "'");
                     return final_result.error();
                 }
                 auto gbnf = ToolCallParser::json_schema_to_gbnf(eff_sampling.json_schema);
@@ -294,29 +397,32 @@ Result<GenerationResult> InferenceRuntime::generate(
                 }
                 eff_sampling.gbnf_grammar = gbnf.value();
             } else if (eff_sampling.response_format_json && eff_sampling.gbnf_grammar.empty()) {
-                if (active_backend_->capabilities().supports_grammar) {
+                if (state->backend_caps.supports_grammar) {
                     eff_sampling.gbnf_grammar = ToolCallParser::generic_json_gbnf();
                 }
             }
 
             std::string formatted_prompt;
+            std::string template_used = "raw";
+            std::string template_reason = "raw_completion_mode";
+            bool add_bos = true;
+
             if (req.is_raw_completion) {
                 formatted_prompt = req.raw_prompt;
             } else {
-                // Apply explicit context overflow policy (default: Reject; never silently truncate)
-                const auto ctx_cap = active_session_->context_capacity();
+                const auto ctx_cap = state->context_capacity;
                 ContextManager ctx_mgr(
-                    active_metadata_.context_length,
+                    state->metadata.context_length,
                     ctx_cap,
-                    active_load_opts_.overflow_policy,
-                    active_load_opts_.allow_context_shift && active_backend_->capabilities().supports_context_shift);
+                    state->load_opts.overflow_policy,
+                    state->load_opts.allow_context_shift && state->backend_caps.supports_context_shift);
 
                 auto render_msgs = [&](const std::vector<Message>& msgs) -> Result<RenderedPrompt> {
                     return ChatTemplateEngine::render(
-                        active_metadata_, msgs, req.tools, req.tool_choice,
-                        active_load_opts_.chat_template_override, true,
+                        state->metadata, msgs, req.tools, req.tool_choice,
+                        state->load_opts.chat_template_override, true,
                         [&](const std::vector<Message>& m, bool add_gen, const std::string& ov) {
-                            return active_session_->apply_chat_template(m, add_gen, ov);
+                            return state->session->apply_chat_template(m, add_gen, ov);
                         });
                 };
 
@@ -325,7 +431,7 @@ Result<GenerationResult> InferenceRuntime::generate(
                     [&](const std::vector<Message>& m) -> Result<uint32_t> {
                         auto rp = render_msgs(m);
                         if (!rp.ok()) return rp.error();
-                        auto toks = active_session_->tokenize(rp.value().prompt, rp.value().add_bos, true);
+                        auto toks = state->session->tokenize(rp.value().prompt, rp.value().add_bos, true);
                         if (!toks.ok()) return toks.error();
                         return static_cast<uint32_t>(toks.value().size());
                     },
@@ -341,12 +447,20 @@ Result<GenerationResult> InferenceRuntime::generate(
                     return rendered.error();
                 }
                 formatted_prompt = rendered.value().prompt;
+                template_used = rendered.value().template_used;
+                add_bos = rendered.value().add_bos;
                 for (const auto& s : rendered.value().default_stop_sequences) {
                     if (std::find(eff_sampling.stop_sequences.begin(), eff_sampling.stop_sequences.end(), s) ==
                         eff_sampling.stop_sequences.end()) {
                         eff_sampling.stop_sequences.push_back(s);
                     }
                 }
+            }
+
+            if (std::chrono::steady_clock::now() >= unified_deadline) {
+                final_result = Error::make(ErrorCode::InferenceTimeout,
+                                           "Unified request deadline expired during chat template / tokenization");
+                return final_result.error();
             }
 
             // Wrap stream callback in a zero-latency <think>/<thought> delimiter filter
@@ -477,20 +591,46 @@ Result<GenerationResult> InferenceRuntime::generate(
                 effective_cb = [&filter](const GenerationEvent& ev) { return filter.push(ev); };
             }
 
-            auto gen_res = active_session_->generate_prompt(
-                formatted_prompt, eff_sampling, req.cancel, effective_cb, req.session_boundary_id);
+            SessionGenerateOptions s_opts;
+            s_opts.boundary_id = req.session_boundary_id;
+            s_opts.template_id = template_used;
+            s_opts.add_bos = add_bos;
+            s_opts.deadline = unified_deadline;
+
+            auto gen_res = state->session->generate_prompt(
+                formatted_prompt, eff_sampling, req.cancel, effective_cb, s_opts);
             filter.flush();
+            state->context_used.store(state->session->context_used(), std::memory_order_relaxed);
+
             if (!gen_res.ok()) {
+                if (gen_res.error().code == ErrorCode::WorkerCrashed || !state->session->is_healthy()) {
+                    state->unhealthy.store(true, std::memory_order_release);
+                }
+                if (on_event) {
+                    GenerationEvent term_ev;
+                    if (gen_res.error().code == ErrorCode::Cancelled ||
+                        gen_res.error().code == ErrorCode::ClientDisconnected) {
+                        term_ev.type = GenerationEventType::Cancelled;
+                        term_ev.finish_reason = FinishReason::Cancelled;
+                    } else {
+                        term_ev.type = GenerationEventType::Error;
+                        term_ev.finish_reason = FinishReason::Error;
+                    }
+                    term_ev.error = gen_res.error();
+                    on_event(term_ev);
+                }
                 final_result = gen_res.error();
                 return gen_res.error();
             }
 
             auto out = std::move(gen_res.value());
             out.request_id = req_id;
+            out.template_used = template_used;
+            out.template_selection_reason = template_reason;
             out.metrics.queue_wait_ms = queue_wait_ms;
-            out.metrics.model_load_ms = active_backend_->last_model_load_ms();
+            out.metrics.model_load_ms = state->model_load_ms;
 
-            // Always separate reasoning blocks in chat mode & preserve all valid tool calls
+            // Separate reasoning blocks in chat mode & preserve all valid tool calls
             if (!req.is_raw_completion) {
                 auto parsed = ToolCallParser::parse(out.text, req.tools, true);
                 if (!req.tools.empty() && (parsed.has_valid_tool_calls || !parsed.tool_calls.empty())) {
@@ -510,7 +650,36 @@ Result<GenerationResult> InferenceRuntime::generate(
             total_prompt_tokens_.fetch_add(out.usage.prompt_tokens, std::memory_order_relaxed);
             total_completion_tokens_.fetch_add(out.usage.completion_tokens, std::memory_order_relaxed);
 
+            // Emit structured canonical tool-call events (Start -> Delta -> Complete) before Completed
             if (on_event) {
+                uint32_t tc_idx = 0;
+                for (const auto& tc : out.tool_calls) {
+                    if (tc.status != ToolCallStatus::Valid) continue;
+                    GenerationEvent start_ev;
+                    start_ev.type = GenerationEventType::ToolCallStart;
+                    start_ev.tool_call_index = tc_idx;
+                    start_ev.tool_call_id = tc.id;
+                    start_ev.tool_call_name = tc.name;
+                    on_event(start_ev);
+
+                    GenerationEvent delta_ev;
+                    delta_ev.type = GenerationEventType::ToolCallDelta;
+                    delta_ev.tool_call_index = tc_idx;
+                    delta_ev.tool_call_id = tc.id;
+                    delta_ev.tool_call_name = tc.name;
+                    delta_ev.arguments_delta = tc.arguments_json;
+                    on_event(delta_ev);
+
+                    GenerationEvent comp_ev;
+                    comp_ev.type = GenerationEventType::ToolCallComplete;
+                    comp_ev.tool_call_index = tc_idx;
+                    comp_ev.tool_call_id = tc.id;
+                    comp_ev.tool_call_name = tc.name;
+                    comp_ev.tool_call = tc;
+                    on_event(comp_ev);
+                    ++tc_idx;
+                }
+
                 GenerationEvent done_ev;
                 done_ev.type = GenerationEventType::Completed;
                 done_ev.finish_reason = out.finish_reason;
@@ -524,10 +693,18 @@ Result<GenerationResult> InferenceRuntime::generate(
             return Result<void>::success();
         });
 
-    if (!sched_res.ok() && final_result.ok()) {
-        return sched_res.error();
-    }
     if (!sched_res.ok()) {
+        if (sched_res.error().code == ErrorCode::Cancelled ||
+            sched_res.error().code == ErrorCode::ClientDisconnected) {
+            total_cancelled_requests_.fetch_add(1, std::memory_order_relaxed);
+        } else if (sched_res.error().code == ErrorCode::Timeout ||
+                   sched_res.error().code == ErrorCode::QueueTimeout ||
+                   sched_res.error().code == ErrorCode::InferenceTimeout) {
+            total_timed_out_requests_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (final_result.ok()) {
+            return sched_res.error();
+        }
         return final_result.error().code == ErrorCode::InternalError ? sched_res.error() : final_result.error();
     }
     return final_result;
@@ -537,16 +714,23 @@ Result<EmbeddingResult> InferenceRuntime::embed(
     const std::vector<std::string>& inputs,
     const CancelToken& cancel) {
     const std::string req_id = RequestScheduler::generate_request_id();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(std::max<uint32_t>(1, config_.server.request_timeout_seconds));
     Result<EmbeddingResult> out = Error::make(ErrorCode::InternalError, "Not executed");
     auto r = scheduler_->execute(
-        req_id, cancel, std::chrono::seconds(std::max<uint32_t>(1, config_.server.request_timeout_seconds)),
-        [&](double) -> Result<void> {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            if (!active_session_) {
+        req_id, cancel, deadline,
+        [&](double, std::chrono::steady_clock::time_point unified_deadline) -> Result<void> {
+            auto state = snapshot_active_state();
+            if (!state || !state->session) {
                 out = Error::make(ErrorCode::ModelNotFound, "No model is currently loaded");
                 return out.error();
             }
-            out = active_session_->embed(inputs, cancel);
+            std::lock_guard<std::mutex> exec_lk(state->session_exec_mu);
+            if (!state->session) {
+                out = Error::make(ErrorCode::ModelNotFound, "Model was unloaded");
+                return out.error();
+            }
+            out = state->session->embed(inputs, cancel, unified_deadline);
             return out.ok() ? Result<void>::success() : out.error();
         });
     if (!r.ok()) return r.error();
@@ -554,9 +738,13 @@ Result<EmbeddingResult> InferenceRuntime::embed(
 }
 
 Result<void> InferenceRuntime::reset_session_context() {
-    std::lock_guard<std::mutex> lock(state_mu_);
-    if (!active_session_) return Result<void>::success();
-    return active_session_->reset_context();
+    auto state = snapshot_active_state();
+    if (!state || !state->session) return Result<void>::success();
+    std::lock_guard<std::mutex> exec_lk(state->session_exec_mu);
+    if (!state->session) return Result<void>::success();
+    auto r = state->session->reset_context();
+    state->context_used.store(state->session->context_used(), std::memory_order_relaxed);
+    return r;
 }
 
 std::string InferenceRuntime::prometheus_metrics() const {
@@ -565,11 +753,15 @@ std::string InferenceRuntime::prometheus_metrics() const {
     oss << "# HELP llminfer_model_loaded Whether a model is currently loaded (1 or 0)\n"
         << "# TYPE llminfer_model_loaded gauge\n"
         << "llminfer_model_loaded " << (st.model_loaded ? 1 : 0) << "\n"
+        << "# HELP llminfer_session_healthy Whether the active inference session is healthy (1 or 0)\n"
+        << "# TYPE llminfer_session_healthy gauge\n"
+        << "llminfer_session_healthy " << (st.session_healthy ? 1 : 0) << "\n"
         << "# HELP llminfer_requests_total Total inference requests by outcome\n"
         << "# TYPE llminfer_requests_total counter\n"
         << "llminfer_requests_total{outcome=\"completed\"} " << st.scheduler.total_completed << "\n"
         << "llminfer_requests_total{outcome=\"failed\"} " << st.scheduler.total_failed << "\n"
         << "llminfer_requests_total{outcome=\"cancelled\"} " << st.scheduler.total_cancelled << "\n"
+        << "llminfer_requests_total{outcome=\"timed_out\"} " << st.scheduler.total_timed_out << "\n"
         << "llminfer_requests_total{outcome=\"rejected\"} " << st.scheduler.total_rejected << "\n"
         << "# HELP llminfer_active_requests Currently executing inference requests\n"
         << "# TYPE llminfer_active_requests gauge\n"
@@ -577,6 +769,9 @@ std::string InferenceRuntime::prometheus_metrics() const {
         << "# HELP llminfer_queued_requests Currently queued inference requests\n"
         << "# TYPE llminfer_queued_requests gauge\n"
         << "llminfer_queued_requests " << st.scheduler.queued_requests << "\n"
+        << "# HELP llminfer_effective_max_parallel Effective backend-clamped execution concurrency\n"
+        << "# TYPE llminfer_effective_max_parallel gauge\n"
+        << "llminfer_effective_max_parallel " << st.scheduler.max_parallel << "\n"
         << "# HELP llminfer_tokens_total Total tokens processed\n"
         << "# TYPE llminfer_tokens_total counter\n"
         << "llminfer_tokens_total{direction=\"prompt\"} " << total_prompt_tokens_.load() << "\n"

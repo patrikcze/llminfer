@@ -544,10 +544,10 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
     if (!res.ok()) {
         if (res.error().code == ErrorCode::Cancelled) {
             std::cerr << "\n[Interrupted]\n";
-            return 130;
+            return res.error().cli_exit_code();
         }
         std::cerr << "Error: " << res.error().format() << "\n";
-        return 1;
+        return res.error().cli_exit_code();
     }
 
     const auto& out = res.value();

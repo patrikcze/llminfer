@@ -1,10 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -216,10 +218,13 @@ struct PerformanceMetrics {
     double prompt_eval_ms = 0.0;
     double generation_ms = 0.0;
     double total_ms = 0.0;
+    double cancel_latency_ms = 0.0;
     double prompt_tok_per_sec = 0.0;
     double gen_tok_per_sec = 0.0;
     uint64_t rss_bytes = 0;
     uint64_t vram_bytes = 0;
+    bool prefix_cache_reused = false;
+    std::string full_prefill_reason;
 };
 
 struct BackendCapabilities {
@@ -238,7 +243,13 @@ struct BackendCapabilities {
     bool supports_tool_calling = true;
     bool supports_embeddings = false;
     bool supports_cancellation = true;
+    // Explicit concurrency & session capabilities (never conflated with HTTP connection count)
     uint32_t max_parallel_sessions = 1;
+    bool supports_simultaneous_generation = false;
+    bool supports_multiple_contexts = false;
+    bool supports_continuous_batching = false;
+    uint32_t continuous_batching_capacity = 1;
+    bool requires_serialized_execution = true;
     std::vector<std::string> supported_devices;
 };
 
@@ -277,18 +288,87 @@ struct MemoryEstimate {
 
 class CancelToken {
 public:
-    CancelToken() : flag_(std::make_shared<std::atomic<bool>>(false)) {}
-    void cancel() const noexcept { flag_->store(true, std::memory_order_release); }
-    bool is_cancelled() const noexcept { return flag_->load(std::memory_order_acquire); }
-    std::atomic<bool>* raw() const noexcept { return flag_.get(); }
+    using SteadyClock = std::chrono::steady_clock;
+
+    CancelToken() : state_(std::make_shared<State>()) {}
+
+    // Idempotent, thread-safe cancellation with immediate listener notification.
+    void cancel(bool client_disconnected = false) const {
+        if (client_disconnected) {
+            state_->client_disconnected.store(true, std::memory_order_release);
+        }
+        bool expected = false;
+        if (!state_->cancelled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        std::vector<std::function<void()>> cbs;
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            state_->cancelled_at = SteadyClock::now();
+            cbs.reserve(state_->listeners.size());
+            for (auto& kv : state_->listeners) {
+                cbs.push_back(kv.second);
+            }
+            state_->listeners.clear();
+        }
+        for (auto& cb : cbs) {
+            if (cb) cb();
+        }
+    }
+
+    bool is_cancelled() const noexcept {
+        return state_->cancelled.load(std::memory_order_acquire);
+    }
+
+    bool is_client_disconnected() const noexcept {
+        return state_->client_disconnected.load(std::memory_order_acquire);
+    }
+
+    std::optional<SteadyClock::time_point> cancelled_at() const {
+        std::lock_guard<std::mutex> lk(state_->mu);
+        return state_->cancelled_at;
+    }
+
+    uint64_t add_listener(std::function<void()> cb) const {
+        if (!cb) return 0;
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            if (!state_->cancelled.load(std::memory_order_acquire)) {
+                const uint64_t id = ++state_->next_listener_id;
+                state_->listeners.emplace(id, std::move(cb));
+                return id;
+            }
+        }
+        cb();
+        return 0;
+    }
+
+    void remove_listener(uint64_t id) const {
+        if (id == 0) return;
+        std::lock_guard<std::mutex> lk(state_->mu);
+        state_->listeners.erase(id);
+    }
+
+    std::atomic<bool>* raw() const noexcept { return &state_->cancelled; }
 
 private:
-    std::shared_ptr<std::atomic<bool>> flag_;
+    struct State {
+        std::atomic<bool> cancelled{false};
+        std::atomic<bool> client_disconnected{false};
+        mutable std::mutex mu;
+        std::optional<SteadyClock::time_point> cancelled_at;
+        uint64_t next_listener_id = 0;
+        std::map<uint64_t, std::function<void()>> listeners;
+    };
+
+    std::shared_ptr<State> state_;
 };
 
 enum class GenerationEventType {
     TextDelta,
     ReasoningDelta,
+    ToolCallStart,
+    ToolCallDelta,
     ToolCallComplete,
     Completed,
     Cancelled,
@@ -298,6 +378,10 @@ enum class GenerationEventType {
 struct GenerationEvent {
     GenerationEventType type = GenerationEventType::TextDelta;
     std::string text;
+    uint32_t tool_call_index = 0;
+    std::string tool_call_id;
+    std::string tool_call_name;
+    std::string arguments_delta;
     std::optional<ToolCall> tool_call;
     FinishReason finish_reason = FinishReason::Stop;
     std::string stop_sequence_matched;
@@ -320,6 +404,9 @@ struct GenerationRequest {
     bool stream = false;
     bool expose_reasoning = false;
     std::string session_boundary_id; // prevents cross-client KV cache reuse
+    std::optional<std::chrono::steady_clock::time_point> deadline; // unified monotonic end-to-end deadline
+    std::optional<uint32_t> timeout_ms; // optional per-request timeout override
+    bool diagnostic_trace = false; // explicit opt-in diagnostic trace (disabled by default)
     CancelToken cancel;
 };
 
@@ -327,6 +414,8 @@ struct GenerationResult {
     std::string request_id;
     std::string model;
     std::string backend_name;
+    std::string template_used;
+    std::string template_selection_reason;
     std::string text;
     std::string reasoning;
     std::vector<ToolCall> tool_calls;

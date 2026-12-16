@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,13 @@ struct SessionMemoryStats {
     uint32_t context_capacity_tokens = 0;
 };
 
+struct SessionGenerateOptions {
+    std::string boundary_id;
+    std::string template_id;
+    bool add_bos = true;
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+};
+
 // Thread-safety: Each InferenceSession instance is owned by a single active request
 // at a time. Callers MUST NOT invoke generate()/reset() concurrently on the same session;
 // cancel() via CancelToken IS thread-safe from any thread.
@@ -49,13 +58,15 @@ public:
         const SamplingParams& sampling,
         const CancelToken& cancel,
         const StreamCallback& on_event,
-        const std::string& boundary_id) = 0;
+        const SessionGenerateOptions& gen_opts) = 0;
 
     virtual Result<EmbeddingResult> embed(
         const std::vector<std::string>& inputs,
-        const CancelToken& cancel) = 0;
+        const CancelToken& cancel,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) = 0;
 
     virtual Result<void> reset_context() = 0;
+    virtual bool is_healthy() const { return true; }
     virtual uint32_t context_capacity() const = 0;
     virtual uint32_t context_used() const = 0;
     virtual SessionMemoryStats memory_stats() const = 0;

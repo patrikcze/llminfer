@@ -295,6 +295,7 @@ struct LLminferMlxWorker {
                     continue
                 }
                 let rawMsgs = (req["messages"] as? [[String: Any]]) ?? []
+                let addGenPrompt = (req["add_generation_prompt"] as? Bool) ?? true
                 var msgs: [[String: any Sendable]] = []
                 for m in rawMsgs {
                     var clean: [String: any Sendable] = [:]
@@ -304,7 +305,9 @@ struct LLminferMlxWorker {
                 }
                 do {
                     let prompt = try await container.perform { context in
-                        let ids = try context.tokenizer.applyChatTemplate(messages: msgs)
+                        let extra: [String: any Sendable] = ["add_generation_prompt": addGenPrompt]
+                        let ids = try context.tokenizer.applyChatTemplate(
+                            messages: msgs, tools: nil, additionalContext: extra)
                         return context.tokenizer.decode(tokenIds: ids, skipSpecialTokens: false)
                     }
                     channel.sendFrame([

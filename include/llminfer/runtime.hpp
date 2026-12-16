@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -17,13 +18,16 @@ namespace llminfer {
 
 struct RuntimeStatus {
     bool model_loaded = false;
+    bool session_healthy = false;
     std::string active_backend;
     std::string active_model_id;
     std::string active_model_alias;
     std::string active_model_path;
     ModelMetadata model_metadata;
+    BackendCapabilities backend_capabilities;
     uint32_t context_capacity = 0;
     uint32_t context_used = 0;
+    uint32_t active_sessions = 0;
     double model_load_ms = 0.0;
     uint64_t process_rss_bytes = 0;
     SchedulerStats scheduler;
@@ -87,25 +91,47 @@ public:
     std::string prometheus_metrics() const;
 
 private:
-    Result<InferenceBackend*> select_backend(BackendType requested, ModelFormat format);
+    struct LoadedModelState {
+        InferenceBackend* backend = nullptr;
+        std::unique_ptr<InferenceSession> session;
+        ModelMetadata metadata;
+        ModelLoadOptions load_opts;
+        BackendCapabilities backend_caps;
+        std::string backend_name;
+        std::string model_alias;
+        uint32_t context_capacity = 0;
+        double model_load_ms = 0.0;
+        std::atomic<uint32_t> context_used{0};
+        std::atomic<uint32_t> active_executions{0};
+        std::atomic<bool> unhealthy{false};
+        // Serializes access to the underlying single InferenceSession without
+        // blocking read-only status()/is_ready()/metrics queries.
+        std::mutex session_exec_mu;
+    };
+
+    Result<InferenceBackend*> select_backend_locked(BackendType requested, ModelFormat format);
+    std::shared_ptr<LoadedModelState> snapshot_active_state() const;
 
     AppConfig config_;
     ModelManager model_manager_;
     std::unique_ptr<InferenceBackend> gguf_backend_;
     std::unique_ptr<InferenceBackend> mlx_backend_;
-    bool gguf_initialized_ = false;
-    bool mlx_initialized_ = false;
+    std::atomic<bool> gguf_initialized_{false};
+    std::atomic<bool> mlx_initialized_{false};
 
-    mutable std::mutex state_mu_;
-    InferenceBackend* active_backend_ = nullptr;
-    std::unique_ptr<InferenceSession> active_session_;
-    ModelMetadata active_metadata_;
-    ModelLoadOptions active_load_opts_;
-    std::string active_model_alias_;
+    // Lock hierarchy (strictly ordered to prevent deadlocks):
+    //   1. lifecycle_mu_ (load_model / unload_model / shutdown / initialize)
+    //   2. meta_mu_ (short shared_mutex guarding active_state_ pointer swap/read)
+    //   3. LoadedModelState::session_exec_mu (per-session execution)
+    std::mutex lifecycle_mu_;
+    mutable std::shared_mutex meta_mu_;
+    std::shared_ptr<LoadedModelState> active_state_;
 
     std::unique_ptr<RequestScheduler> scheduler_;
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_completion_tokens_{0};
+    std::atomic<uint64_t> total_cancelled_requests_{0};
+    std::atomic<uint64_t> total_timed_out_requests_{0};
 };
 
 } // namespace llminfer

@@ -35,10 +35,24 @@ void llama_log_bridge(enum ggml_log_level level, const char* text, void* /*user_
     }
 }
 
+struct GgufAbortContext {
+    const std::atomic<bool>* cancel_flag = nullptr;
+    bool has_deadline = false;
+    Clock::time_point deadline{};
+    std::atomic<bool> timed_out{false};
+};
+
 bool abort_callback_fn(void* data) {
     if (!data) return false;
-    const auto* flag = static_cast<const std::atomic<bool>*>(data);
-    return flag->load(std::memory_order_acquire);
+    auto* ctx = static_cast<GgufAbortContext*>(data);
+    if (ctx->cancel_flag && ctx->cancel_flag->load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (ctx->has_deadline && Clock::now() >= ctx->deadline) {
+        ctx->timed_out.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 
 ggml_type parse_kv_ggml_type(const std::string& s) {
@@ -197,12 +211,41 @@ public:
         const SamplingParams& sampling,
         const CancelToken& cancel,
         const StreamCallback& on_event,
-        const std::string& boundary_id) override {
+        const SessionGenerateOptions& gen_opts) override {
 
         const auto t_req_start = Clock::now();
+        auto deadline_exceeded = [&]() -> bool {
+            return gen_opts.deadline.has_value() && Clock::now() >= *gen_opts.deadline;
+        };
+        auto cancel_err = [&]() -> Error {
+            const auto code = cancel.is_client_disconnected() ? ErrorCode::ClientDisconnected : ErrorCode::Cancelled;
+            return Error::make(code, "Generation cancelled");
+        };
 
-        // 1. Tokenize prompt
-        auto tok_res = tokenize(formatted_prompt, true, true);
+        if (cancel.is_cancelled()) {
+            return cancel_err();
+        }
+        if (deadline_exceeded()) {
+            return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired before tokenization");
+        }
+
+        // 1. Tokenize prompt respecting RenderedPrompt::add_bos (prevent double BOS!)
+        bool effective_add_bos = gen_opts.add_bos;
+        if (effective_add_bos && vocab_) {
+            const llama_token bos_tok = llama_vocab_bos(vocab_);
+            if (bos_tok != LLAMA_TOKEN_NULL) {
+                char bos_buf[64];
+                int32_t blen = llama_token_to_piece(vocab_, bos_tok, bos_buf, sizeof(bos_buf), 0, true);
+                if (blen > 0 && blen < static_cast<int32_t>(sizeof(bos_buf))) {
+                    std::string_view bos_sv(bos_buf, static_cast<size_t>(blen));
+                    if (formatted_prompt.size() >= bos_sv.size() &&
+                        formatted_prompt.compare(0, bos_sv.size(), bos_sv) == 0) {
+                        effective_add_bos = false;
+                    }
+                }
+            }
+        }
+        auto tok_res = tokenize(formatted_prompt, effective_add_bos, true);
         if (!tok_res.ok()) return tok_res.error();
         const auto& prompt_tokens = tok_res.value();
         if (prompt_tokens.empty()) {
@@ -228,17 +271,36 @@ public:
         if (!budget_res.ok()) return budget_res.error();
         const uint32_t effective_max_tokens = budget_res.value().available_output_tokens;
 
-        // 3. Safe KV cache prefix reuse ONLY within same security boundary
+        // 3. Safe KV cache prefix reuse ONLY within same security boundary, template, and KV config
+        const std::string effective_tmpl = gen_opts.template_id.empty() ? metadata_.chat_template : gen_opts.template_id;
+        const std::string kv_cfg = opts_.kv_cache_type_k + "/" + opts_.kv_cache_type_v;
         CacheCompatibilityKey cur_key{
             metadata_.id,
             std::to_string(metadata_.vocab_size),
-            metadata_.chat_template,
-            boundary_id,
-            n_ctx
+            effective_tmpl,
+            gen_opts.boundary_id,
+            n_ctx,
+            kv_cfg,
+            session_id_
         };
 
-        size_t common_prefix = ContextManager::compatible_prefix_length(
-            last_cache_key_, last_tokens_, cur_key, prompt_tokens);
+        std::string full_prefill_reason;
+        size_t common_prefix = 0;
+        if (gen_opts.boundary_id.empty()) {
+            full_prefill_reason = "no_session_boundary";
+        } else if (last_tokens_.empty()) {
+            full_prefill_reason = "cold_kv_cache";
+        } else if (!(last_cache_key_ == cur_key)) {
+            full_prefill_reason = (last_cache_key_.boundary_id != cur_key.boundary_id)
+                                      ? "security_boundary_changed"
+                                      : "cache_key_mismatch";
+        } else {
+            common_prefix = ContextManager::compatible_prefix_length(
+                last_cache_key_, last_tokens_, cur_key, prompt_tokens);
+            if (common_prefix == 0) {
+                full_prefill_reason = "no_common_token_prefix";
+            }
+        }
 
         // Keep at least 1 token to evaluate so logits for the last prompt token are always produced
         if (common_prefix >= prompt_tokens.size()) {
@@ -250,14 +312,20 @@ public:
                 if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_prefix), -1)) {
                     llama_memory_clear(mem, false);
                     common_prefix = 0;
+                    full_prefill_reason = "kv_partial_eviction_unsupported";
                 }
             } else {
                 llama_memory_clear(mem, false);
             }
         }
 
-        // Attach cooperative abort callback
-        llama_set_abort_callback(ctx_.get(), abort_callback_fn, cancel.raw());
+        // Attach unified cooperative abort callback (cancellation + monotonic deadline)
+        GgufAbortContext abort_ctx;
+        abort_ctx.cancel_flag = cancel.raw();
+        abort_ctx.has_deadline = gen_opts.deadline.has_value();
+        if (abort_ctx.has_deadline) abort_ctx.deadline = *gen_opts.deadline;
+
+        llama_set_abort_callback(ctx_.get(), abort_callback_fn, &abort_ctx);
         struct AbortCleanup {
             llama_context* ctx;
             ~AbortCleanup() { llama_set_abort_callback(ctx, nullptr, nullptr); }
@@ -269,7 +337,11 @@ public:
         for (size_t offset = common_prefix; offset < prompt_tokens.size(); offset += n_batch) {
             if (cancel.is_cancelled()) {
                 reset_context();
-                return Error::make(ErrorCode::Cancelled, "Generation cancelled during prompt prefill");
+                return cancel_err();
+            }
+            if (deadline_exceeded()) {
+                reset_context();
+                return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during prompt prefill");
             }
             const size_t chunk_end = std::min(prompt_tokens.size(), offset + static_cast<size_t>(n_batch));
             llama_batch_ext_clear(batch_.get());
@@ -285,9 +357,13 @@ public:
                 llama_batch_ext_set_output_logits(batch_.get(), idx, need_logits);
             }
             const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+            if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                reset_context();
+                return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during prompt prefill");
+            }
             if (rc == 2 || cancel.is_cancelled()) {
                 reset_context();
-                return Error::make(ErrorCode::Cancelled, "Generation aborted during prefill");
+                return cancel_err();
             }
             if (rc != 0) {
                 reset_context();
@@ -359,6 +435,8 @@ public:
         generated_tokens.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
 
         FinishReason finish_reason = FinishReason::Length;
+        bool timed_out = false;
+        bool kv_shifted = false;
         std::string matched_stop;
         double ttft_ms = 0.0;
         bool got_first_token = false;
@@ -368,6 +446,11 @@ public:
         for (uint32_t step = 0; step < effective_max_tokens; ++step) {
             if (cancel.is_cancelled()) {
                 finish_reason = FinishReason::Cancelled;
+                break;
+            }
+            if (deadline_exceeded()) {
+                timed_out = true;
+                finish_reason = FinishReason::Error;
                 break;
             }
 
@@ -477,6 +560,7 @@ public:
                     llama_memory_seq_rm(mem, 0, n_keep, n_keep + n_discard);
                     llama_memory_seq_add(mem, 0, n_keep + n_discard, cur_pos, -n_discard);
                     cur_pos -= n_discard;
+                    kv_shifted = true;
                 } else {
                     finish_reason = FinishReason::Length;
                     break;
@@ -495,6 +579,11 @@ public:
             ++cur_pos;
 
             const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+            if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                timed_out = true;
+                finish_reason = FinishReason::Error;
+                break;
+            }
             if (rc == 2 || cancel.is_cancelled()) {
                 finish_reason = FinishReason::Cancelled;
                 break;
@@ -508,7 +597,7 @@ public:
 
         // Flush remaining UTF-8 & stop-sequence holdback buffer
         pending_emit += utf8.flush();
-        if (!pending_emit.empty() && finish_reason != FinishReason::Cancelled) {
+        if (!pending_emit.empty() && finish_reason != FinishReason::Cancelled && !timed_out) {
             full_output += pending_emit;
             if (on_event) {
                 GenerationEvent ev;
@@ -522,15 +611,27 @@ public:
         const double gen_ms = std::chrono::duration<double, std::milli>(t_end - t_gen_start).count();
         const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_req_start).count();
 
-        // Update KV cache tracking state
-        if (finish_reason == FinishReason::Cancelled) {
-            // Ensure cancelled request does not leave partial KV cache state behind
+        // Update KV cache tracking state (never retain shifted, cancelled, or timed-out KV state)
+        if (finish_reason == FinishReason::Cancelled || timed_out) {
             reset_context();
+        } else if (kv_shifted) {
+            // Shifted KV cache positions no longer correspond to raw prompt_tokens indices;
+            // invalidate prefix tracking so next turn performs clean reconstruction.
+            last_tokens_.clear();
+            last_cache_key_ = {};
+            context_used_ = static_cast<uint32_t>(cur_pos);
         } else {
             last_cache_key_ = cur_key;
             last_tokens_ = prompt_tokens;
             last_tokens_.insert(last_tokens_.end(), generated_tokens.begin(), generated_tokens.end());
             context_used_ = static_cast<uint32_t>(cur_pos);
+        }
+
+        if (timed_out) {
+            return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during token generation");
+        }
+        if (finish_reason == FinishReason::Cancelled) {
+            return cancel_err();
         }
 
         GenerationResult result;
@@ -548,6 +649,8 @@ public:
         result.metrics.prompt_eval_ms = prompt_eval_ms;
         result.metrics.generation_ms = gen_ms;
         result.metrics.total_ms = total_ms;
+        result.metrics.prefix_cache_reused = (common_prefix > 0);
+        result.metrics.full_prefill_reason = (common_prefix > 0) ? "" : full_prefill_reason;
         result.metrics.prompt_tok_per_sec =
             (prompt_eval_ms > 0.0 && tokens_to_eval > 0)
                 ? (static_cast<double>(tokens_to_eval) / (prompt_eval_ms / 1000.0))
@@ -557,16 +660,13 @@ public:
                 ? (static_cast<double>(generated_tokens.size()) / (gen_ms / 1000.0))
                 : 0.0;
         result.metrics.rss_bytes = current_process_rss_bytes();
-
-        if (finish_reason == FinishReason::Cancelled) {
-            return Error::make(ErrorCode::Cancelled, "Generation cancelled");
-        }
         return result;
     }
 
     Result<EmbeddingResult> embed(
         const std::vector<std::string>& inputs,
-        const CancelToken& cancel) override {
+        const CancelToken& cancel,
+        std::optional<std::chrono::steady_clock::time_point> deadline) override {
         if (!opts_.embeddings) {
             return Error::make(ErrorCode::UnsupportedFeature,
                                "Model session was not loaded with embeddings enabled (--embeddings)");
@@ -581,6 +681,9 @@ public:
 
         for (const auto& text : inputs) {
             if (cancel.is_cancelled()) return Error::make(ErrorCode::Cancelled, "Embedding cancelled");
+            if (deadline.has_value() && Clock::now() >= *deadline) {
+                return Error::make(ErrorCode::InferenceTimeout, "Embedding deadline expired");
+            }
             auto toks = tokenize(text, true, true);
             if (!toks.ok()) return toks.error();
             if (toks.value().empty()) {
@@ -619,8 +722,13 @@ public:
     }
 
     Result<void> reset_context() override {
-        if (auto mem = llama_get_memory(ctx_.get())) {
-            llama_memory_clear(mem, false);
+        if (batch_) {
+            llama_batch_ext_clear(batch_.get());
+        }
+        if (ctx_) {
+            if (auto mem = llama_get_memory(ctx_.get())) {
+                llama_memory_clear(mem, false);
+            }
         }
         last_tokens_.clear();
         last_cache_key_ = {};
@@ -653,6 +761,7 @@ private:
     ModelLoadOptions opts_;
     std::unique_ptr<llama_context, ContextDeleter> ctx_;
     std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch_;
+    std::string session_id_ = "gguf-sess-0";
     CacheCompatibilityKey last_cache_key_;
     std::vector<int32_t> last_tokens_;
     uint32_t context_used_ = 0;
@@ -747,6 +856,11 @@ public:
         c.supports_embeddings = true;
         c.supports_cancellation = true;
         c.max_parallel_sessions = 1;
+        c.supports_simultaneous_generation = false;
+        c.supports_multiple_contexts = false;
+        c.supports_continuous_batching = false;
+        c.continuous_batching_capacity = 1;
+        c.requires_serialized_execution = true;
         for (const auto& d : discover_devices()) {
             c.supported_devices.push_back(d.id + " (" + d.name + ")");
         }

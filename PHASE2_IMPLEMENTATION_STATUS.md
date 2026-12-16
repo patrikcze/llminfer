@@ -1,0 +1,20 @@
+# LLMinfer — Phase II Implementation Status
+
+**Branch:** `phase2/hardening`  
+**Baseline Commit:** `2a081a7` (`v0.1.0`)  
+**Started:** 2026-12-16
+
+## Phase Progress Tracker
+
+| Phase | Scope | Status | Verification Summary |
+|---|---|---|---|
+| **Baseline Audit** | Inspect codebase, upstream APIs, CI, docs; classify P1/P2 findings | **Done** | [PHASE2_BASELINE_AUDIT.md](docs/reviews/PHASE2_BASELINE_AUDIT.md) created (10 P1 + 2 P2 items classified) |
+| **Phase A** | Scheduler concurrency semantics, runtime lock separation, unified monotonic end-to-end deadlines, cancellation & lifecycle recovery | **Done** | 17/17 Catch2 tests passing (4.77s), zero warnings; non-blocking status, backend cap clamp, instant queued cancel, unified deadline, 3x GGUF + 2x MLX cancel-recovery, concurrent unload safety |
+| **Phase B** | Chat template policy/BOS/golden tests, canonical tool-call streaming & multi-format parser, context/KV cache correctness & isolation, modern/sharded model validation | **In Progress** | Implementing chat template policies, multi-format tool parser, Responses streaming tool items, diagnostic trace, and modern/sharded model runs |
+| **Phase C** | Mandatory real-model CI mode, pinned fixture manifest, Go OpenAI/Anthropic SDK + curl + PowerShell interop, statistical benchmark v2, defensive security validation | **Pending** | — |
+| **Phase D** | Transport-independent `llminfer_core` separation (`llminfer_api`, `llminfer_server`, `llminfer_cli`) + core-only build verification | **Pending** | — |
+| **Phase E** | Experimental versioned C ABI (`c_api.h`, `libllminfer`), pure C test app, Go/CGO embedding example (gated on Phase D) | **Pending** | — |
+| **Phase F** | Standalone package validation, updated SBOM/release evidence, updated README & docs, `PHASE2_ENGINEERING_REPORT.md` | **Pending** | — |
+
+## Outstanding Blockers / Hardware-Dependent Items
+- Physical Windows 11 x64 (CUDA/Vulkan), Linux x64 (CUDA/Vulkan/Multi-GPU 4× NVIDIA A16), and Linux ARM64 execution cannot run on this macOS Apple M5 host; reproducible test plans, CI configs, and PowerShell/Linux scripts will be authored and clearly classified as `IMPLEMENTED` / `BLOCKED (hardware unavailable)` rather than `VERIFIED`.

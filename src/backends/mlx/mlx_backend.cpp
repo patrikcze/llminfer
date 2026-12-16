@@ -89,7 +89,8 @@ public:
     explicit PipeIpcClient(std::string worker_path) : worker_path_(std::move(worker_path)) {}
     ~PipeIpcClient() { stop(); }
 
-    bool is_alive() const noexcept { return pid_ > 0 && tx_fd_ >= 0 && rx_fd_ >= 0; }
+    bool is_alive() const noexcept { return pid_.load(std::memory_order_acquire) > 0 && tx_fd_ >= 0 && rx_fd_ >= 0; }
+    uint64_t epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
     const std::string& worker_path() const noexcept { return worker_path_; }
     const std::string& worker_version() const noexcept { return worker_version_; }
 
@@ -142,9 +143,10 @@ public:
         // Parent process
         close(parent_to_child[0]);
         close(child_to_parent[1]);
-        pid_ = pid;
+        pid_.store(pid, std::memory_order_release);
         tx_fd_ = parent_to_child[1];
         rx_fd_ = child_to_parent[0];
+        epoch_.fetch_add(1, std::memory_order_acq_rel);
 
         // Perform hello handshake with startup timeout
         nlohmann::json hello = {
@@ -184,6 +186,7 @@ public:
         if (!is_alive()) {
             return Error::make(ErrorCode::WorkerCrashed, "MLX worker is not running");
         }
+        const uint64_t req_id = req.value("request_id", 0ULL);
         auto sr = send_frame_locked(req);
         if (!sr.ok()) {
             stop_locked();
@@ -197,6 +200,10 @@ public:
             return rr.error();
         }
         const auto& resp = rr.value();
+        if (req_id != 0 && resp.contains("request_id") && resp.value("request_id", 0ULL) != req_id) {
+            stop_locked();
+            return Error::make(ErrorCode::IpcError, "MLX IPC response request_id correlation mismatch");
+        }
         if (resp.value("op", "") == "error") {
             return Error::make(
                 ErrorCode::InferenceFailed,
@@ -206,10 +213,11 @@ public:
         return resp;
     }
 
-    // Streaming RPC supporting cooperative cancel frame dispatch
+    // Streaming RPC supporting cooperative cancel frame dispatch, request correlation, and unified deadline
     Result<nlohmann::json> call_streaming(
         const nlohmann::json& req,
         const CancelToken& cancel,
+        std::optional<Clock::time_point> deadline,
         const std::function<bool(const nlohmann::json&)>& on_chunk) {
         std::lock_guard<std::mutex> lock(io_mu_);
         if (!is_alive()) {
@@ -223,17 +231,43 @@ public:
         }
 
         bool cancel_sent = false;
-        while (true) {
-            if (cancel.is_cancelled() && !cancel_sent) {
-                nlohmann::json cancel_msg = {
-                    {"op", "cancel"},
-                    {"request_id", req_id}
-                };
+        bool timed_out = false;
+        Clock::time_point cancel_grace_deadline{};
+
+        auto dispatch_cancel = [&]() {
+            if (!cancel_sent) {
+                nlohmann::json cancel_msg = {{"op", "cancel"}, {"request_id", req_id}};
                 send_frame_locked(cancel_msg);
                 cancel_sent = true;
+                cancel_grace_deadline = Clock::now() + std::chrono::milliseconds(3000);
+            }
+        };
+
+        while (true) {
+            const auto now = Clock::now();
+            if (deadline.has_value() && now >= *deadline) {
+                timed_out = true;
+                dispatch_cancel();
+            }
+            if (cancel.is_cancelled()) {
+                dispatch_cancel();
+            }
+            if (cancel_sent && now >= cancel_grace_deadline) {
+                // Worker failed to acknowledge cancellation within grace period — force clean restart
+                stop_locked();
+                return timed_out
+                           ? Error::make(ErrorCode::InferenceTimeout, "MLX inference deadline exceeded (worker unresponsive to cancel)")
+                           : Error::make(ErrorCode::Cancelled, "MLX generation cancelled (worker terminated after grace timeout)");
             }
 
-            auto rr = recv_frame_locked(250); // 250ms poll slices for prompt cancellation
+            int slice_ms = 100;
+            if (deadline.has_value() && !timed_out) {
+                auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
+                if (rem <= 0) rem = 1;
+                slice_ms = static_cast<int>(std::min<int64_t>(slice_ms, rem));
+            }
+
+            auto rr = recv_frame_locked(slice_ms);
             if (!rr.ok()) {
                 if (rr.error().code == ErrorCode::Timeout) {
                     continue;
@@ -242,18 +276,27 @@ public:
                 return rr.error();
             }
             const auto& msg = rr.value();
+            if (req_id != 0 && msg.contains("request_id") && msg.value("request_id", 0ULL) != req_id) {
+                stop_locked();
+                return Error::make(ErrorCode::IpcError, "MLX IPC streaming frame request_id correlation mismatch");
+            }
             const std::string op = msg.value("op", "");
             if (op == "token" || op == "delta") {
-                if (on_chunk && !on_chunk(msg)) {
-                    if (!cancel_sent) {
-                        nlohmann::json cancel_msg = {{"op", "cancel"}, {"request_id", req_id}};
-                        send_frame_locked(cancel_msg);
-                        cancel_sent = true;
-                    }
+                if (!cancel_sent && on_chunk && !on_chunk(msg)) {
+                    dispatch_cancel();
                 }
                 continue;
             }
-            if (op == "done" || op == "cancelled") {
+            if (op == "cancelled") {
+                if (timed_out) {
+                    return Error::make(ErrorCode::InferenceTimeout, "MLX generation aborted due to unified request deadline");
+                }
+                return msg;
+            }
+            if (op == "done") {
+                if (timed_out) {
+                    return Error::make(ErrorCode::InferenceTimeout, "MLX generation exceeded unified request deadline");
+                }
                 return msg;
             }
             if (op == "error") {
@@ -347,39 +390,42 @@ private:
     }
 
     void stop_locked() {
-        if (tx_fd_ >= 0 && pid_ > 0) {
+        const pid_t cur_pid = pid_.load(std::memory_order_acquire);
+        if (tx_fd_ >= 0 && cur_pid > 0) {
             nlohmann::json bye = {{"op", "shutdown"}, {"request_id", next_req_id()}};
             send_frame_locked(bye);
         }
         if (tx_fd_ >= 0) { close(tx_fd_); tx_fd_ = -1; }
         if (rx_fd_ >= 0) { close(rx_fd_); rx_fd_ = -1; }
-        if (pid_ > 0) {
+        if (cur_pid > 0) {
             int status = 0;
             bool exited = false;
             for (int i = 0; i < 20; ++i) {
-                pid_t r = waitpid(pid_, &status, WNOHANG);
-                if (r == pid_ || r < 0) { exited = true; break; }
+                pid_t r = waitpid(cur_pid, &status, WNOHANG);
+                if (r == cur_pid || r < 0) { exited = true; break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             if (!exited) {
-                kill(pid_, SIGTERM);
+                kill(cur_pid, SIGTERM);
                 for (int i = 0; i < 20; ++i) {
-                    pid_t r = waitpid(pid_, &status, WNOHANG);
-                    if (r == pid_ || r < 0) { exited = true; break; }
+                    pid_t r = waitpid(cur_pid, &status, WNOHANG);
+                    if (r == cur_pid || r < 0) { exited = true; break; }
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
             }
             if (!exited) {
-                kill(pid_, SIGKILL);
-                waitpid(pid_, &status, 0);
+                kill(cur_pid, SIGKILL);
+                waitpid(cur_pid, &status, 0);
             }
-            pid_ = -1;
+            pid_.store(-1, std::memory_order_release);
+            epoch_.fetch_add(1, std::memory_order_acq_rel);
         }
     }
 
     std::string worker_path_;
     std::string worker_version_;
-    pid_t pid_ = -1;
+    std::atomic<pid_t> pid_{-1};
+    std::atomic<uint64_t> epoch_{0};
     int tx_fd_ = -1;
     int rx_fd_ = -1;
     std::mutex io_mu_;
@@ -388,11 +434,15 @@ private:
 
 class MlxSession final : public InferenceSession {
 public:
-    MlxSession(PipeIpcClient* client, ModelMetadata meta, ModelLoadOptions opts)
-        : client_(client), meta_(std::move(meta)), opts_(std::move(opts)) {
+    MlxSession(PipeIpcClient* client, uint64_t expected_epoch, ModelMetadata meta, ModelLoadOptions opts)
+        : client_(client), expected_epoch_(expected_epoch), meta_(std::move(meta)), opts_(std::move(opts)) {
         ctx_capacity_ = (opts_.context_size > 0)
                             ? opts_.context_size
                             : (meta_.context_length > 0 ? std::min<uint32_t>(meta_.context_length, 32768) : 8192);
+    }
+
+    bool is_healthy() const override {
+        return client_ != nullptr && client_->is_alive() && client_->epoch() == expected_epoch_;
     }
 
     Result<std::vector<int32_t>> tokenize(
@@ -449,7 +499,19 @@ public:
         const SamplingParams& sampling,
         const CancelToken& cancel,
         const StreamCallback& on_event,
-        const std::string& /*boundary_id*/) override {
+        const SessionGenerateOptions& gen_opts) override {
+
+        if (!is_healthy()) {
+            return Error::make(ErrorCode::WorkerCrashed,
+                               "MLX session invalidated because worker restarted or exited; reload model");
+        }
+        if (cancel.is_cancelled()) {
+            const auto code = cancel.is_client_disconnected() ? ErrorCode::ClientDisconnected : ErrorCode::Cancelled;
+            return Error::make(code, "MLX generation cancelled before dispatch");
+        }
+        if (gen_opts.deadline.has_value() && Clock::now() >= *gen_opts.deadline) {
+            return Error::make(ErrorCode::InferenceTimeout, "MLX inference deadline expired before dispatch");
+        }
 
         const auto t_start = Clock::now();
         nlohmann::json req = {
@@ -471,7 +533,7 @@ public:
         double ttft_ms = 0.0;
         bool got_first = false;
 
-        auto r = client_->call_streaming(req, cancel, [&](const nlohmann::json& chunk) -> bool {
+        auto r = client_->call_streaming(req, cancel, gen_opts.deadline, [&](const nlohmann::json& chunk) -> bool {
             const std::string delta = chunk.value("text", "");
             if (!got_first) {
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -490,7 +552,8 @@ public:
 
         const auto& done = r.value();
         if (done.value("op", "") == "cancelled") {
-            return Error::make(ErrorCode::Cancelled, "MLX generation cancelled");
+            const auto code = cancel.is_client_disconnected() ? ErrorCode::ClientDisconnected : ErrorCode::Cancelled;
+            return Error::make(code, "MLX generation cancelled");
         }
 
         const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -514,6 +577,8 @@ public:
         out.metrics.prompt_eval_ms = done.value("prompt_eval_ms", 0.0);
         out.metrics.generation_ms = done.value("generation_ms", 0.0);
         out.metrics.total_ms = total_ms;
+        out.metrics.prefix_cache_reused = false;
+        out.metrics.full_prefill_reason = "mlx_stateless_prompt_eval";
         out.metrics.prompt_tok_per_sec = done.value("prompt_tok_per_sec", 0.0);
         out.metrics.gen_tok_per_sec = done.value("gen_tok_per_sec", 0.0);
         out.metrics.rss_bytes = current_process_rss_bytes();
@@ -521,7 +586,10 @@ public:
         return out;
     }
 
-    Result<EmbeddingResult> embed(const std::vector<std::string>&, const CancelToken&) override {
+    Result<EmbeddingResult> embed(
+        const std::vector<std::string>&,
+        const CancelToken&,
+        std::optional<std::chrono::steady_clock::time_point>) override {
         return Error::make(ErrorCode::UnsupportedFeature,
                            "Embeddings are not supported by the native MLX LLM backend");
     }
@@ -545,6 +613,7 @@ public:
 
 private:
     PipeIpcClient* client_;
+    uint64_t expected_epoch_ = 0;
     ModelMetadata meta_;
     ModelLoadOptions opts_;
     uint32_t ctx_capacity_ = 8192;
@@ -608,6 +677,11 @@ public:
         c.supports_embeddings = false;
         c.supports_cancellation = true;
         c.max_parallel_sessions = 1;
+        c.supports_simultaneous_generation = false;
+        c.supports_multiple_contexts = false;
+        c.supports_continuous_batching = false;
+        c.continuous_batching_capacity = 1;
+        c.requires_serialized_execution = true;
         if (c.available) {
             c.supported_devices.push_back("mlx-metal-0 (Apple Silicon Unified Memory)");
         }
@@ -672,7 +746,8 @@ public:
         if (!is_model_loaded() || !loaded_meta_) {
             return Error::make(ErrorCode::SessionCreateFailed, "No MLX model is currently loaded");
         }
-        return std::unique_ptr<InferenceSession>(new MlxSession(client_.get(), *loaded_meta_, opts));
+        return std::unique_ptr<InferenceSession>(
+            new MlxSession(client_.get(), client_->epoch(), *loaded_meta_, opts));
     }
 
 private:
