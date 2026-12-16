@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "dependencies": [
+    {
+      "name": "llama.cpp",
+      "repository": "https://github.com/ggml-org/llama.cpp",
+      "version": "v1.1.1",
+      "commit": "731c011799cf4944c5655e333ff055c5b6a29902",
+      "license": "MIT",
+      "purpose": "Native GGUF model loader and CPU/Metal/CUDA/Vulkan/HIP/SYCL inference engine"
+    },
+    {
+      "name": "mlx-swift",
+      "repository": "https://github.com/ml-explore/mlx-swift",
+      "version": "0.33.1",
+      "commit": "tag-0.33.1",
+      "license": "MIT",
+      "purpose": "Apple Silicon MLX tensor runtime and Metal kernels for native Swift MLX worker"
+    },
+    {
+      "name": "mlx-swift-lm",
+      "repository": "https://github.com/ml-explore/mlx-swift-lm",
+      "version": "3.33.0",
+      "commit": "ca661dc6885f8603e911746838b60d312439a368",
+      "license": "MIT",
+      "purpose": "Native Apple Silicon MLX LLM model architectures and generation loop"
+    },
+    {
+      "name": "swift-transformers",
+      "repository": "https://github.com/huggingface/swift-transformers",
+      "version": "1.4.0",
+      "commit": "402a8a1105f52038b0949d9596981fc9e32bed17",
+      "license": "Apache-2.0",
+      "purpose": "Offline local tokenizer and chat template support for MLX worker"
+    },
+    {
+      "name": "CLI11",
+      "repository": "https://github.com/CLIUtils/CLI11",
+      "version": "v2.7.2",
+      "commit": "919ce47dad39520a6e9a695d3e2d222c6920a445",
+      "license": "BSD-3-Clause",
+      "purpose": "Type-safe C++20 command-line parser"
+    },
+    {
+      "name": "nlohmann_json",
+      "repository": "https://github.com/nlohmann/json",
+      "version": "v3.12.0",
+      "commit": "65ee68451d8eb2b5f3a30b410476ab83deb3289b",
+      "license": "MIT",
+      "purpose": "JSON serialization/deserialization for IPC, CLI JSON output, tool schemas, and REST APIs"
+    },
+    {
+      "name": "spdlog",
+      "repository": "https://github.com/gabime/spdlog",
+      "version": "v1.17.0",
+      "commit": "79524ddd08a4ec981b7fea76afd08ee05f83755d",
+      "license": "MIT",
+      "purpose": "Structured logging with stderr sink and secret redaction wrapper"
+    },
+    {
+      "name": "tomlplusplus",
+      "repository": "https://github.com/marzer/tomlplusplus",
+      "version": "v3.5.1",
+      "commit": "efd80e03356af65c7d4e61c56ffb326b34f8d0f4",
+      "license": "MIT",
+      "purpose": "TOML configuration file parsing and validation"
+    },
+    {
+      "name": "cpp-httplib",
+      "repository": "https://github.com/yhirose/cpp-httplib",
+      "version": "v0.71.0",
+      "commit": "82d0e2ba0960a0dca6c419d5ca532247c0ce5c07",
+      "license": "MIT",
+      "purpose": "Embedded HTTP/HTTPS server with OpenSSL TLS and chunked SSE streaming"
+    },
+    {
+      "name": "Catch2",
+      "repository": "https://github.com/catchorg/Catch2",
+      "version": "v3.16.1",
+      "commit": "5010924c4d8e912e64fd64a11819eecacf572c06",
+      "license": "BSL-1.0",
+      "purpose": "C++20 unit, integration, security, and regression test framework"
+    },
+    {
+      "name": "OpenSSL",
+      "repository": "https://github.com/openssl/openssl",
+      "version": "3.x (system-provided, >= 3.0)",
+      "commit": "system-package",
+      "license": "Apache-2.0",
+      "purpose": "TLS 1.2/1.3 transport security and constant-time comparison primitives"
+    }
+  ]
+}

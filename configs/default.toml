@@ -1,0 +1,62 @@
+# llminfer default local configuration (secure-by-default)
+
+[runtime]
+backend = "auto"
+max_parallel_requests = 1
+max_queued_requests = 16
+log_level = "info"
+log_prompts = false
+model_search_dirs = []
+
+[model]
+alias = ""
+path = ""
+context_size = 8192
+gpu_layers = -1
+batch_size = 512
+microbatch_size = 256
+flash_attention = "auto"
+use_mmap = true
+use_mlock = false
+kv_cache_type_k = "f16"
+kv_cache_type_v = "f16"
+allow_context_shift = false
+overflow_policy = "reject"
+
+[sampling]
+temperature = 0.7
+top_k = 40
+top_p = 0.95
+min_p = 0.05
+repeat_penalty = 1.1
+max_tokens = 1024
+
+[server]
+enabled = false
+host = "127.0.0.1"
+port = 8080
+max_request_bytes = 1048576
+max_header_bytes = 16384
+max_connections = 64
+request_timeout_seconds = 300
+idle_timeout_seconds = 60
+rate_limit_rpm = 120
+rate_limit_burst = 20
+metrics_enabled = false
+cors_enabled = false
+cors_allowed_origins = []
+allow_cleartext_behind_trusted_proxy = false
+trusted_proxies = []
+
+[security]
+authentication = "required"
+api_key_file = ""
+api_key_env = "LLMINFER_API_KEY"
+allow_model_path_in_api = false
+
+[tls]
+enabled = false
+certificate_file = ""
+private_key_file = ""
+ca_chain_file = ""
+min_version = "1.2"

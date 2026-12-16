@@ -1,0 +1,56 @@
+# .gitignore for llminfer
+
+# Build outputs & CMake caches
+build/
+.build/
+cmake-build-*/
+_deps/
+compile_commands.json
+dist/
+workers/mlx/.build/
+workers/mlx/.swiftpm/
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.dSYM/
+
+# Model weights (never commit large weights to git)
+*.gguf
+*.safetensors
+*.bin
+
+# Secrets, keys, certificates, and environment files
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+*.secret
+!tests/fixtures/certs/*
+
+# Logs & Python test environments
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
