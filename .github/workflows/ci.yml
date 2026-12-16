@@ -18,7 +18,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build tools
         run: brew install ninja openssl@3
@@ -41,12 +41,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake libssl-dev clang-format cppcheck
+          sudo apt-get install -y ninja-build cmake libssl-dev
 
       - name: Configure & Build (Linux x64 CPU)
         run: |
@@ -66,15 +66,28 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup MSVC & Ninja
-        uses: ilammy/msvc-dev-cmd@0b58f2203121417d9d1c2e6f1e68f3c6a2736d7c # v1.13.0
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Ensure Ninja and OpenSSL are available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y ninja --no-progress
+          }
+          if (Test-Path "C:\Program Files\OpenSSL") {
+            echo "OPENSSL_ROOT_DIR=C:\Program Files\OpenSSL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            echo "C:\Program Files\OpenSSL\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
 
       - name: Configure & Build (Windows x64 CPU)
+        shell: pwsh
         run: |
           cmake --preset windows-x64-cpu-release
           cmake --build --preset windows-x64-cpu-release -j
 
       - name: Run Tests
+        shell: pwsh
         run: ctest --preset windows-x64-cpu-release --output-on-failure

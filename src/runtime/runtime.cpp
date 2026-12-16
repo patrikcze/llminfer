@@ -1,5 +1,6 @@
 #include "llminfer/runtime.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <sstream>
 

@@ -15,7 +15,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build tools
         run: brew install ninja openssl@3
@@ -26,15 +26,14 @@ jobs:
           cmake --build --preset macos-arm64-mlx-release -j
           cd workers/mlx && xcodebuild -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build && cd ../..
           ./scripts/package_macos.sh
-          python3 ./scripts/generate_sbom.py --output dist/llminfer-sbom.cdx.json
 
       - name: Generate Build Provenance Attestation
-        uses: actions/attest-build-provenance@1c608d11d69870c2092266b3f9a6f3abbf17002c # v2.2.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
 
       - name: Upload Release Artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llminfer-macos-arm64
           path: dist/*
@@ -43,10 +42,21 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup MSVC & Ninja
-        uses: ilammy/msvc-dev-cmd@0b58f2203121417d9d1c2e6f1e68f3c6a2736d7c # v1.13.0
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Ensure Ninja and OpenSSL are available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y ninja --no-progress
+          }
+          if (Test-Path "C:\Program Files\OpenSSL") {
+            echo "OPENSSL_ROOT_DIR=C:\Program Files\OpenSSL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            echo "C:\Program Files\OpenSSL\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
 
       - name: Build, Test & Package Windows x64 (CPU)
         shell: pwsh
@@ -57,7 +67,7 @@ jobs:
           .\scripts\package_windows.ps1 -Gpu cpu
 
       - name: Upload Windows Release Artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llminfer-windows-x64
           path: dist/*

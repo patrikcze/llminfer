@@ -21,9 +21,14 @@ if (-not (Test-Path $Exe)) {
 }
 Copy-Item $Exe "$StageDir\bin\llminfer.exe"
 
-# Copy any required runtime DLLs built alongside llminfer.exe (e.g., OpenSSL or GPU backend DLLs if dynamic)
+# Copy any required runtime DLLs built alongside llminfer.exe (and OpenSSL 3 DLLs if present)
 Get-ChildItem -Path $BuildDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
     Copy-Item $_.FullName "$StageDir\bin\"
+}
+if ($env:OPENSSL_ROOT_DIR -and (Test-Path "$env:OPENSSL_ROOT_DIR\bin")) {
+    Get-ChildItem -Path "$env:OPENSSL_ROOT_DIR\bin" -Filter "lib*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item $_.FullName "$StageDir\bin\"
+    }
 }
 
 Copy-Item (Join-Path $RootDir "LICENSE") $StageDir

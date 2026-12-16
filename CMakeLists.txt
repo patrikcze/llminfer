@@ -78,6 +78,15 @@ else()
     target_compile_definitions(llminfer_core PUBLIC LLMINFER_ENABLE_MLX=0)
 endif()
 
+if(WIN32)
+    target_compile_definitions(llminfer_core PUBLIC
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _CRT_SECURE_NO_WARNINGS
+    )
+    target_link_libraries(llminfer_core PUBLIC ws2_32 crypt32 psapi)
+endif()
+
 if(MSVC)
     target_compile_options(llminfer_core PRIVATE /W4 /utf-8)
 else()
