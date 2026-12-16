@@ -1,15 +1,23 @@
 param(
     [ValidateSet("cpu", "cuda", "vulkan")]
     [string]$Gpu = "cpu",
-    [string]$Version = "0.1.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = (Get-Content (Join-Path $RootDir "VERSION") -Raw).Trim()
+}
+
 $Preset = "windows-x64-$Gpu-release"
 $BuildDir = Join-Path $RootDir "build\$Preset"
 $DistDir = Join-Path $RootDir "dist"
-$StageName = "llminfer-$Version-windows-x64-$Gpu"
+$StageName = if ($Gpu -eq "cpu") {
+    "llminfer-$Version-windows-x86_64"
+} else {
+    "llminfer-$Version-windows-x86_64-$Gpu"
+}
 $StageDir = Join-Path $DistDir $StageName
 
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
@@ -40,15 +48,9 @@ $ZipPath = Join-Path $DistDir "$StageName.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath
 
-# Generate CycloneDX SBOM if python3/python is available
-$Py = Get-Command python -ErrorAction SilentlyContinue
-if ($Py) {
-    & $Py.Source (Join-Path $RootDir "scripts\generate_sbom.py") --output (Join-Path $DistDir "llminfer-$Version-sbom.cdx.json")
-}
-
-# Write SHA-256 checksums
+# Write SHA-256 checksum
 $Hash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLower()
-"$Hash  $StageName.zip" | Out-File -Encoding ascii (Join-Path $DistDir "SHA256SUMS-windows.txt")
+"$Hash  $StageName.zip" | Out-File -Encoding ascii (Join-Path $DistDir "SHA256SUMS-windows-x86_64.txt")
 
 Write-Host "Packaged Windows release: $ZipPath"
 Write-Host "SHA-256: $Hash"

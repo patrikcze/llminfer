@@ -8,12 +8,19 @@ import uuid
 from pathlib import Path
 
 
+def default_version() -> str:
+    vf = Path("VERSION")
+    return vf.read_text(encoding="utf-8").strip() if vf.exists() else "0.1.0"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate CycloneDX SBOM for llminfer")
     parser.add_argument("--lockfile", default="dependencies/deps.lock.json")
-    parser.add_argument("--output", default="dist/llminfer-0.1.0-sbom.cdx.json")
+    parser.add_argument("--version", default=default_version())
+    parser.add_argument("--output", default=None)
     args = parser.parse_args()
 
+    out_path = args.output or f"dist/llminfer-{args.version}-sbom.cdx.json"
     lock = json.loads(Path(args.lockfile).read_text(encoding="utf-8"))
     components = []
     for dep in lock.get("dependencies", []):
@@ -42,7 +49,7 @@ def main() -> int:
             "component": {
                 "type": "application",
                 "name": "llminfer",
-                "version": "0.1.0",
+                "version": args.version,
                 "licenses": [{"license": {"id": "MIT"}}],
                 "description": "Native Cross-Platform LLM Inference Runtime",
             },
@@ -50,7 +57,7 @@ def main() -> int:
         "components": components,
     }
 
-    out = Path(args.output)
+    out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote CycloneDX SBOM to {out} ({len(components)} components)")

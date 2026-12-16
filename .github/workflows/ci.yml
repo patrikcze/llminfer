@@ -14,19 +14,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  macos-arm64-metal-mlx:
-    runs-on: macos-15
+  darwin-arm64-metal-mlx:
+    name: macOS Darwin ARM64 (Metal + MLX)
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install build tools
-        run: brew install ninja openssl@3
+      - name: Select latest installed Xcode and install build tools
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+          brew install ninja openssl@3
 
       - name: Configure & Build (macOS ARM64 Metal + MLX)
         run: |
           cmake --preset macos-arm64-mlx-release
           cmake --build --preset macos-arm64-mlx-release -j
+
+      - name: Verify Self-Contained Linking (Zero Non-System Dylibs)
+        run: |
+          otool -L build/macos-arm64-mlx-release/llminfer
+          if otool -L build/macos-arm64-mlx-release/llminfer | grep -qE '/opt/homebrew|/usr/local'; then
+            echo "ERROR: non-system dylib dependency found!" >&2
+            exit 1
+          fi
 
       - name: Build Native Swift MLX Worker
         run: |
@@ -37,7 +53,8 @@ jobs:
       - name: Run Unit & Integration Tests
         run: ctest --preset macos-arm64-mlx-release --output-on-failure
 
-  linux-x64-cpu-and-sanitizers:
+  linux-x86_64-cpu-and-sanitizers:
+    name: Linux x86_64 (CPU + ASan/UBSan)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -48,7 +65,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake libssl-dev
 
-      - name: Configure & Build (Linux x64 CPU)
+      - name: Configure & Build (Linux x86_64 CPU)
         run: |
           cmake --preset linux-x64-cpu-release
           cmake --build --preset linux-x64-cpu-release -j
@@ -62,7 +79,28 @@ jobs:
           cmake --build build/linux-asan -j
           ctest --test-dir build/linux-asan --output-on-failure
 
-  windows-x64-cpu:
+  linux-arm64-cpu:
+    name: Linux ARM64 (CPU)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake libssl-dev
+
+      - name: Configure & Build (Linux ARM64 CPU)
+        run: |
+          cmake --preset linux-arm64-cpu-release
+          cmake --build --preset linux-arm64-cpu-release -j
+
+      - name: Run Tests
+        run: ctest --preset linux-arm64-cpu-release --output-on-failure
+
+  windows-x86_64-cpu:
+    name: Windows x86_64 (MSVC CPU)
     runs-on: windows-2022
     steps:
       - name: Checkout
@@ -82,7 +120,7 @@ jobs:
             echo "C:\Program Files\OpenSSL\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
 
-      - name: Configure & Build (Windows x64 CPU)
+      - name: Configure & Build (Windows x86_64 CPU)
         shell: pwsh
         run: |
           cmake --preset windows-x64-cpu-release

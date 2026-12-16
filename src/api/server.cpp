@@ -17,8 +17,8 @@
 
 #include "llminfer/logging.hpp"
 #include "llminfer/security.hpp"
-#include "src/api/anthropic/anthropic_adapter.hpp"
-#include "src/api/openai/openai_adapter.hpp"
+#include "api/anthropic/anthropic_adapter.hpp"
+#include "api/openai/openai_adapter.hpp"
 
 namespace llminfer {
 

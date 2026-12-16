@@ -2,10 +2,14 @@
 
 #include <string_view>
 
+#ifndef LLMINFER_VERSION_STR
+#define LLMINFER_VERSION_STR "0.1.0"
+#endif
+
 namespace llminfer {
 
 inline constexpr std::string_view kAppName = "llminfer";
-inline constexpr std::string_view kAppVersion = "0.1.0";
+inline constexpr std::string_view kAppVersion = LLMINFER_VERSION_STR;
 inline constexpr int kMlxIpcProtocolVersion = 1;
 
 #if defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX

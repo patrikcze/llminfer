@@ -9,8 +9,8 @@
 #include "llminfer/context_manager.hpp"
 #include "llminfer/logging.hpp"
 #include "llminfer/tool_parser.hpp"
-#include "src/backends/gguf/gguf_backend.hpp"
-#include "src/backends/mlx/mlx_backend.hpp"
+#include "backends/gguf/gguf_backend.hpp"
+#include "backends/mlx/mlx_backend.hpp"
 
 namespace llminfer {
 

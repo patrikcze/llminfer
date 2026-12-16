@@ -20,7 +20,7 @@ SHELL := /bin/bash
 export PATH := /opt/homebrew/bin:/usr/local/bin:$(PATH)
 
 APP_NAME    := llminfer
-VERSION     := 0.1.0
+VERSION     := $(shell tr -d '[:space:]' < VERSION)
 JOBS        ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
 # Windows GPU backend selector: cpu | cuda | vulkan
@@ -38,7 +38,14 @@ else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findst
     BIN_PATH := build/$(DEFAULT_PRESET)/llminfer.exe
 else
     HOST_OS := linux
-    DEFAULT_PRESET := linux-x64-cpu-release
+    UNAME_M := $(shell uname -m 2>/dev/null || echo x86_64)
+    ifeq ($(filter aarch64 arm64,$(UNAME_M)),$(UNAME_M))
+        LINUX_ARCH := arm64
+        DEFAULT_PRESET := linux-arm64-cpu-release
+    else
+        LINUX_ARCH := x86_64
+        DEFAULT_PRESET := linux-x64-cpu-release
+    endif
     BIN_PATH := build/$(DEFAULT_PRESET)/llminfer
 endif
 
@@ -129,8 +136,8 @@ ifneq ($(HOST_OS),windows)
 	@echo "         .\\scripts\\package_windows.ps1 -Gpu $(WIN_GPU)"
 	@echo ""
 	@echo "  Option B — Build automatically on GitHub Actions (zero Windows PC needed):"
-	@echo "    Push a tag (e.g. git tag v$(VERSION) && git push origin v$(VERSION))"
-	@echo "    and download 'llminfer-windows-x64' from GitHub Actions Artifacts!"
+	@echo "    Push a tag (e.g. git tag -a v$(VERSION) -m 'Release v$(VERSION)' && git push origin v$(VERSION))"
+	@echo "    and download 'llminfer-$(VERSION)-windows-x86_64.zip' from GitHub Releases!"
 	@echo ""
 	@exit 1
 else
@@ -140,10 +147,10 @@ else
 	@echo "==> Done! Binary ready at: build/windows-x64-$(WIN_GPU)-release/llminfer.exe"
 endif
 
-build-linux: check-tools ## Build Linux x64 app (GGUF CPU)
-	cmake --preset linux-x64-cpu-release
-	cmake --build --preset linux-x64-cpu-release -j $(JOBS)
-	@echo "==> Done! Binary ready at: build/linux-x64-cpu-release/llminfer"
+build-linux: check-tools ## Build Linux x86_64 or ARM64 app (GGUF CPU)
+	cmake --preset $(DEFAULT_PRESET)
+	cmake --build --preset $(DEFAULT_PRESET) -j $(JOBS)
+	@echo "==> Done! Binary ready at: build/$(DEFAULT_PRESET)/llminfer"
 
 ##@ Testing
 test: ## Run all automated C++ unit, integration, GGUF, MLX, and HTTPS TLS tests
@@ -178,28 +185,24 @@ ifeq ($(HOST_OS),macos)
 else ifeq ($(HOST_OS),windows)
 	@$(MAKE) release-windows WIN_GPU=$(WIN_GPU)
 else
-	@echo "==> Building, testing, and packaging Linux release..."
+	@echo "==> Building, testing, and packaging Linux ($(LINUX_ARCH)) release..."
 	@$(MAKE) build-linux
 	@$(MAKE) test
-	mkdir -p dist/llminfer-$(VERSION)-linux-x64/bin dist/llminfer-$(VERSION)-linux-x64/configs
-	cp build/linux-x64-cpu-release/llminfer dist/llminfer-$(VERSION)-linux-x64/bin/
-	cp LICENSE THIRD_PARTY_NOTICES.md README.md dist/llminfer-$(VERSION)-linux-x64/
-	cp configs/*.toml dist/llminfer-$(VERSION)-linux-x64/configs/
-	tar -C dist -czf dist/llminfer-$(VERSION)-linux-x64.tar.gz llminfer-$(VERSION)-linux-x64
-	python3 scripts/generate_sbom.py --output dist/llminfer-$(VERSION)-sbom.cdx.json
-	cd dist && sha256sum llminfer-$(VERSION)-linux-x64.tar.gz llminfer-$(VERSION)-sbom.cdx.json > SHA256SUMS.txt
-	@echo "==> Linux release created in dist/"
+	./scripts/package_linux.sh $(LINUX_ARCH)
+	python3 scripts/generate_sbom.py --version $(VERSION) --output dist/llminfer-$(VERSION)-sbom.cdx.json
+	@echo "==> Linux release created in dist/:"
+	@ls -lh dist/
 endif
 
-release-macos: build-macos verify-self-contained test ## Build, verify, test, and create dist/llminfer-*-macos-arm64.tar.gz
-	@echo "==> Creating macOS ARM64 release package + SBOM + SHA-256 checksums..."
+release-macos: build-macos verify-self-contained test ## Build, verify, test, and create dist/llminfer-*-darwin-arm64.tar.gz
+	@echo "==> Creating macOS Darwin ARM64 release package + SBOM + SHA-256 checksums..."
 	./scripts/package_macos.sh
 	@echo ""
 	@echo "==> RELEASE READY in dist/:"
 	@ls -lh dist/
 
-release-windows: build-windows test ## Build, test, and create dist/llminfer-*-windows-x64.zip (run on Windows)
-	powershell -ExecutionPolicy Bypass -File scripts/package_windows.ps1 -Gpu $(WIN_GPU)
+release-windows: build-windows test ## Build, test, and create dist/llminfer-*-windows-x86_64.zip (run on Windows)
+	powershell -ExecutionPolicy Bypass -File scripts/package_windows.ps1 -Gpu $(WIN_GPU) -Version $(VERSION)
 
 ##@ Diagnostics & Cleanup
 doctor: ## Run 'llminfer doctor --probe-mlx' on the compiled binary

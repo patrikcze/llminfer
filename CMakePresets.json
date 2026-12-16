@@ -115,6 +115,11 @@
       "cacheVariables": {
         "GGML_VULKAN": "ON"
       }
+    },
+    {
+      "name": "linux-arm64-cpu-release",
+      "displayName": "Linux ARM64 CPU Release",
+      "inherits": "linux-x64-cpu-release"
     }
   ],
   "buildPresets": [
@@ -126,7 +131,8 @@
     { "name": "windows-x64-vulkan-release", "configurePreset": "windows-x64-vulkan-release" },
     { "name": "linux-x64-cpu-release", "configurePreset": "linux-x64-cpu-release" },
     { "name": "linux-x64-cuda-release", "configurePreset": "linux-x64-cuda-release" },
-    { "name": "linux-x64-vulkan-release", "configurePreset": "linux-x64-vulkan-release" }
+    { "name": "linux-x64-vulkan-release", "configurePreset": "linux-x64-vulkan-release" },
+    { "name": "linux-arm64-cpu-release", "configurePreset": "linux-arm64-cpu-release" }
   ],
   "testPresets": [
     {
@@ -152,6 +158,11 @@
     {
       "name": "linux-x64-cpu-release",
       "configurePreset": "linux-x64-cpu-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-arm64-cpu-release",
+      "configurePreset": "linux-arm64-cpu-release",
       "output": { "outputOnFailure": true }
     }
   ]

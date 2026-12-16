@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
 
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" LLMINFER_VERSION_RAW)
+string(STRIP "${LLMINFER_VERSION_RAW}" LLMINFER_VERSION)
+
 project(llminfer
-    VERSION 0.1.0
+    VERSION ${LLMINFER_VERSION}
     DESCRIPTION "Native Cross-Platform LLM Inference Runtime"
     LANGUAGES C CXX
 )
@@ -49,7 +52,6 @@ target_include_directories(llminfer_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
@@ -60,6 +62,10 @@ target_link_libraries(llminfer_core
         tomlplusplus::tomlplusplus
         httplib::httplib
         llama
+)
+
+target_compile_definitions(llminfer_core PUBLIC
+    LLMINFER_VERSION_STR="${PROJECT_VERSION}"
 )
 
 if(LLMINFER_ENABLE_TLS)
