@@ -1,0 +1,648 @@
+#include "llminfer/c_api.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+#include "llminfer/config.hpp"
+#include "llminfer/error.hpp"
+#include "llminfer/logging.hpp"
+#include "llminfer/runtime.hpp"
+#include "llminfer/version.hpp"
+
+struct llminfer_runtime {
+    std::unique_ptr<llminfer::InferenceRuntime> impl;
+};
+
+struct llminfer_cancel_token {
+    llminfer::CancelToken token;
+};
+
+struct llminfer_error {
+    llminfer_status_t code = LLMINFER_STATUS_INTERNAL_ERROR;
+    std::string message;
+};
+
+struct llminfer_generation_result {
+    std::string text;
+    std::string json_repr;
+    uint32_t prompt_tokens = 0;
+    uint32_t completion_tokens = 0;
+    double gen_tok_per_sec = 0.0;
+};
+
+namespace {
+
+llminfer_status_t map_error_code(llminfer::ErrorCode c) noexcept {
+    switch (c) {
+        case llminfer::ErrorCode::Ok: return LLMINFER_STATUS_OK;
+        case llminfer::ErrorCode::InvalidArgument:
+        case llminfer::ErrorCode::InvalidConfig:
+            return LLMINFER_STATUS_INVALID_ARGUMENT;
+        case llminfer::ErrorCode::NotFound:
+        case llminfer::ErrorCode::ModelNotFound:
+            return LLMINFER_STATUS_MODEL_NOT_FOUND;
+        case llminfer::ErrorCode::ModelInvalid:
+        case llminfer::ErrorCode::ShardMissing:
+        case llminfer::ErrorCode::ShardCorrupted:
+        case llminfer::ErrorCode::ModelLoadFailed:
+        case llminfer::ErrorCode::BackendInitFailed:
+        case llminfer::ErrorCode::SessionCreateFailed:
+            return LLMINFER_STATUS_MODEL_LOAD_FAILED;
+        case llminfer::ErrorCode::ContextOverflow:
+            return LLMINFER_STATUS_CONTEXT_OVERFLOW;
+        case llminfer::ErrorCode::OutOfMemory:
+            return LLMINFER_STATUS_OUT_OF_MEMORY;
+        case llminfer::ErrorCode::Cancelled:
+        case llminfer::ErrorCode::ClientDisconnected:
+            return LLMINFER_STATUS_CANCELLED;
+        case llminfer::ErrorCode::Timeout:
+        case llminfer::ErrorCode::QueueTimeout:
+        case llminfer::ErrorCode::InferenceTimeout:
+            return LLMINFER_STATUS_TIMEOUT;
+        case llminfer::ErrorCode::QueueFull:
+        case llminfer::ErrorCode::ServerShuttingDown:
+        case llminfer::ErrorCode::RateLimited:
+            return LLMINFER_STATUS_QUEUE_FULL;
+        case llminfer::ErrorCode::UnsupportedBackend:
+        case llminfer::ErrorCode::UnsupportedFeature:
+        case llminfer::ErrorCode::UnsupportedModelArch:
+            return LLMINFER_STATUS_UNSUPPORTED;
+        case llminfer::ErrorCode::WorkerCrashed:
+        case llminfer::ErrorCode::IpcError:
+            return LLMINFER_STATUS_WORKER_CRASHED;
+        case llminfer::ErrorCode::InferenceFailed:
+            return LLMINFER_STATUS_INFERENCE_FAILED;
+        default:
+            return LLMINFER_STATUS_INTERNAL_ERROR;
+    }
+}
+
+llminfer_status_t set_err(llminfer_error_t** out_err, llminfer_status_t code, std::string msg) {
+    if (out_err) {
+        auto* e = new (std::nothrow) llminfer_error();
+        if (e) {
+            e->code = code;
+            e->message = std::move(msg);
+        }
+        *out_err = e;
+    }
+    return code;
+}
+
+llminfer_status_t set_err_from(llminfer_error_t** out_err, const llminfer::Error& err) {
+    return set_err(out_err, map_error_code(err.code), err.format());
+}
+
+char* dup_cstr(const std::string& s) {
+    char* p = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!p) return nullptr;
+    std::memcpy(p, s.data(), s.size());
+    p[s.size()] = '\0';
+    return p;
+}
+
+llminfer_event_type_t map_event_type(llminfer::GenerationEventType t) noexcept {
+    switch (t) {
+        case llminfer::GenerationEventType::TextDelta: return LLMINFER_EVENT_TEXT_DELTA;
+        case llminfer::GenerationEventType::ReasoningDelta: return LLMINFER_EVENT_REASONING_DELTA;
+        case llminfer::GenerationEventType::ToolCallStart: return LLMINFER_EVENT_TOOL_CALL_START;
+        case llminfer::GenerationEventType::ToolCallDelta: return LLMINFER_EVENT_TOOL_CALL_DELTA;
+        case llminfer::GenerationEventType::ToolCallComplete: return LLMINFER_EVENT_TOOL_CALL_COMPLETE;
+        case llminfer::GenerationEventType::Completed: return LLMINFER_EVENT_COMPLETED;
+        case llminfer::GenerationEventType::Cancelled: return LLMINFER_EVENT_CANCELLED;
+        case llminfer::GenerationEventType::Error: return LLMINFER_EVENT_ERROR;
+    }
+    return LLMINFER_EVENT_ERROR;
+}
+
+} // namespace
+
+extern "C" {
+
+uint32_t llminfer_abi_version(void) {
+    return LLMINFER_C_ABI_VERSION_PACKED;
+}
+
+const char* llminfer_library_version(void) {
+    return LLMINFER_VERSION_STR;
+}
+
+llminfer_status_t llminfer_error_code(const llminfer_error_t* err) {
+    return err ? err->code : LLMINFER_STATUS_OK;
+}
+
+const char* llminfer_error_message(const llminfer_error_t* err) {
+    return err ? err->message.c_str() : "";
+}
+
+void llminfer_error_free(llminfer_error_t* err) {
+    delete err;
+}
+
+void llminfer_string_free(char* str) {
+    std::free(str);
+}
+
+llminfer_runtime_options_t llminfer_runtime_options_default(void) {
+    llminfer_runtime_options_t o{};
+    o.struct_size = static_cast<uint32_t>(sizeof(llminfer_runtime_options_t));
+    o.abi_version = LLMINFER_C_ABI_VERSION_PACKED;
+    o.max_parallel_requests = 1;
+    o.max_queued_requests = 16;
+    o.default_timeout_seconds = 300;
+    o.log_level = "warn";
+    o.mlx_worker_path = nullptr;
+    return o;
+}
+
+llminfer_model_options_t llminfer_model_options_default(void) {
+    llminfer_model_options_t o{};
+    o.struct_size = static_cast<uint32_t>(sizeof(llminfer_model_options_t));
+    o.abi_version = LLMINFER_C_ABI_VERSION_PACKED;
+    o.backend = "auto";
+    o.device = nullptr;
+    o.chat_template_override = nullptr;
+    o.gpu_layers = -1;
+    o.context_size = 0;
+    o.batch_size = 512;
+    o.microbatch_size = 256;
+    o.threads = 0;
+    o.use_mmap = true;
+    o.use_mlock = false;
+    return o;
+}
+
+llminfer_generate_options_t llminfer_generate_options_default(void) {
+    llminfer_generate_options_t o{};
+    o.struct_size = static_cast<uint32_t>(sizeof(llminfer_generate_options_t));
+    o.abi_version = LLMINFER_C_ABI_VERSION_PACKED;
+    o.prompt_utf8 = nullptr;
+    o.prompt_len = 0;
+    o.system_prompt_utf8 = nullptr;
+    o.messages_json_utf8 = nullptr;
+    o.tools_json_utf8 = nullptr;
+    o.session_boundary_id = nullptr;
+    o.is_raw_completion = false;
+    o.expose_reasoning = false;
+    o.max_tokens = 256;
+    o.temperature = 0.7f;
+    o.top_p = 0.95f;
+    o.top_k = 40;
+    o.timeout_ms = 0;
+    o.has_seed = false;
+    o.seed = 0;
+    return o;
+}
+
+llminfer_status_t llminfer_runtime_create(
+    const llminfer_runtime_options_t* opts,
+    llminfer_runtime_t** out_rt,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!out_rt) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "out_rt must not be NULL");
+        *out_rt = nullptr;
+
+        llminfer_runtime_options_t eff = opts ? *opts : llminfer_runtime_options_default();
+        if (opts) {
+            if (opts->struct_size != sizeof(llminfer_runtime_options_t) ||
+                opts->abi_version != LLMINFER_C_ABI_VERSION_PACKED) {
+                return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH,
+                               "llminfer_runtime_options_t struct_size or abi_version mismatch");
+            }
+        }
+
+        llminfer::AppConfig cfg;
+        cfg.runtime.max_parallel_requests = eff.max_parallel_requests > 0 ? eff.max_parallel_requests : 1;
+        cfg.runtime.max_queued_requests = eff.max_queued_requests;
+        cfg.server.request_timeout_seconds = eff.default_timeout_seconds > 0 ? eff.default_timeout_seconds : 300;
+        if (eff.log_level && *eff.log_level) cfg.runtime.log_level = eff.log_level;
+        if (eff.mlx_worker_path && *eff.mlx_worker_path) cfg.runtime.mlx_worker_path = eff.mlx_worker_path;
+
+        llminfer::init_logging(cfg.runtime.log_level);
+
+        auto rt = std::make_unique<llminfer::InferenceRuntime>(cfg);
+        auto init_r = rt->initialize(false);
+        if (!init_r.ok()) return set_err_from(out_err, init_r.error());
+
+        auto* handle = new llminfer_runtime{std::move(rt)};
+        *out_rt = handle;
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception in llminfer_runtime_create");
+    }
+}
+
+void llminfer_runtime_destroy(llminfer_runtime_t* rt) {
+    try {
+        delete rt;
+    } catch (...) {
+    }
+}
+
+llminfer_status_t llminfer_runtime_capabilities_json(
+    llminfer_runtime_t* rt,
+    bool probe_mlx,
+    char** out_json,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!rt || !rt->impl || !out_json) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or out_json");
+        }
+        *out_json = nullptr;
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& c : rt->impl->backend_capabilities(probe_mlx)) {
+            arr.push_back({
+                {"backend_name", c.backend_name},
+                {"backend_version", c.backend_version},
+                {"available", c.available},
+                {"supports_streaming", c.supports_streaming},
+                {"supports_gpu_offload", c.supports_gpu_offload},
+                {"supports_multi_gpu", c.supports_multi_gpu},
+                {"supports_grammar", c.supports_grammar},
+                {"supports_tool_calling", c.supports_tool_calling},
+                {"supports_embeddings", c.supports_embeddings},
+                {"supports_cancellation", c.supports_cancellation},
+                {"max_parallel_sessions", c.max_parallel_sessions},
+                {"supports_simultaneous_generation", c.supports_simultaneous_generation},
+                {"supports_continuous_batching", c.supports_continuous_batching},
+                {"requires_serialized_execution", c.requires_serialized_execution}
+            });
+        }
+        *out_json = dup_cstr(arr.dump());
+        return *out_json ? LLMINFER_STATUS_OK : set_err(out_err, LLMINFER_STATUS_OUT_OF_MEMORY, "Out of memory");
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+llminfer_status_t llminfer_runtime_inspect_model_json(
+    llminfer_runtime_t* rt,
+    const char* model_path,
+    char** out_json,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!rt || !rt->impl || !model_path || !out_json) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid arguments");
+        }
+        *out_json = nullptr;
+        auto r = rt->impl->inspect_model(model_path, true);
+        if (!r.ok()) return set_err_from(out_err, r.error());
+        const auto& m = r.value();
+        nlohmann::json j = {
+            {"id", m.id},
+            {"format", llminfer::model_format_name(m.format)},
+            {"architecture", m.architecture},
+            {"quantization", m.quantization},
+            {"is_sharded", m.is_sharded},
+            {"shard_count", m.shard_count},
+            {"file_size_bytes", m.file_size_bytes},
+            {"context_length", m.context_length},
+            {"has_chat_template", m.has_chat_template}
+        };
+        *out_json = dup_cstr(j.dump());
+        return *out_json ? LLMINFER_STATUS_OK : set_err(out_err, LLMINFER_STATUS_OUT_OF_MEMORY, "Out of memory");
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+bool llminfer_runtime_is_ready(const llminfer_runtime_t* rt) {
+    try {
+        return (rt && rt->impl) ? rt->impl->is_ready() : false;
+    } catch (...) {
+        return false;
+    }
+}
+
+llminfer_status_t llminfer_runtime_status_json(
+    const llminfer_runtime_t* rt,
+    char** out_json,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!rt || !rt->impl || !out_json) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid arguments");
+        }
+        *out_json = nullptr;
+        const auto st = rt->impl->status();
+        nlohmann::json j = {
+            {"model_loaded", st.model_loaded},
+            {"session_healthy", st.session_healthy},
+            {"active_backend", st.active_backend},
+            {"active_model_alias", st.active_model_alias},
+            {"context_capacity", st.context_capacity},
+            {"context_used", st.context_used},
+            {"model_load_ms", st.model_load_ms},
+            {"active_requests", st.scheduler.active_requests},
+            {"queued_requests", st.scheduler.queued_requests},
+            {"effective_max_parallel", st.scheduler.max_parallel}
+        };
+        *out_json = dup_cstr(j.dump());
+        return *out_json ? LLMINFER_STATUS_OK : set_err(out_err, LLMINFER_STATUS_OUT_OF_MEMORY, "Out of memory");
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+llminfer_status_t llminfer_model_load(
+    llminfer_runtime_t* rt,
+    const char* model_path,
+    const llminfer_model_options_t* opts,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!rt || !rt->impl || !model_path || !*model_path) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or model_path");
+        }
+        llminfer_model_options_t eff = opts ? *opts : llminfer_model_options_default();
+        if (opts) {
+            if (opts->struct_size != sizeof(llminfer_model_options_t) ||
+                opts->abi_version != LLMINFER_C_ABI_VERSION_PACKED) {
+                return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH,
+                               "llminfer_model_options_t struct_size or abi_version mismatch");
+            }
+        }
+
+        llminfer::ModelLoadOptions lo;
+        if (eff.backend && *eff.backend) {
+            auto b = llminfer::parse_backend_type(eff.backend);
+            if (!b.ok()) return set_err_from(out_err, b.error());
+            lo.backend = b.value();
+        }
+        if (eff.device && *eff.device) lo.device = eff.device;
+        if (eff.chat_template_override && *eff.chat_template_override) {
+            lo.chat_template_override = eff.chat_template_override;
+        }
+        lo.gpu_layers = eff.gpu_layers;
+        lo.context_size = eff.context_size;
+        if (eff.batch_size > 0) lo.batch_size = eff.batch_size;
+        if (eff.microbatch_size > 0) lo.microbatch_size = eff.microbatch_size;
+        lo.threads = eff.threads;
+        lo.use_mmap = eff.use_mmap;
+        lo.use_mlock = eff.use_mlock;
+
+        auto r = rt->impl->load_model(model_path, lo, true);
+        if (!r.ok()) return set_err_from(out_err, r.error());
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+llminfer_status_t llminfer_model_unload(llminfer_runtime_t* rt, llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!rt || !rt->impl) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime");
+        auto r = rt->impl->unload_model();
+        return r.ok() ? LLMINFER_STATUS_OK : set_err_from(out_err, r.error());
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+llminfer_status_t llminfer_session_reset(llminfer_runtime_t* rt, llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (!rt || !rt->impl) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime");
+        auto r = rt->impl->reset_session_context();
+        return r.ok() ? LLMINFER_STATUS_OK : set_err_from(out_err, r.error());
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+llminfer_cancel_token_t* llminfer_cancel_token_create(void) {
+    try {
+        return new llminfer_cancel_token{};
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void llminfer_cancel_token_cancel(llminfer_cancel_token_t* tok) {
+    try {
+        if (tok) tok->token.cancel();
+    } catch (...) {
+    }
+}
+
+bool llminfer_cancel_token_is_cancelled(const llminfer_cancel_token_t* tok) {
+    try {
+        return tok ? tok->token.is_cancelled() : false;
+    } catch (...) {
+        return false;
+    }
+}
+
+void llminfer_cancel_token_destroy(llminfer_cancel_token_t* tok) {
+    try {
+        delete tok;
+    } catch (...) {
+    }
+}
+
+llminfer_status_t llminfer_generate(
+    llminfer_runtime_t* rt,
+    const llminfer_generate_options_t* opts,
+    llminfer_cancel_token_t* cancel,
+    llminfer_event_callback_t callback,
+    void* user_data,
+    llminfer_generation_result_t** out_result,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (out_result) *out_result = nullptr;
+        if (!rt || !rt->impl || !opts) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or opts");
+        }
+        if (opts->struct_size != sizeof(llminfer_generate_options_t) ||
+            opts->abi_version != LLMINFER_C_ABI_VERSION_PACKED) {
+            return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH,
+                           "llminfer_generate_options_t struct_size or abi_version mismatch");
+        }
+
+        llminfer::GenerationRequest req;
+        req.is_raw_completion = opts->is_raw_completion;
+        req.expose_reasoning = opts->expose_reasoning;
+        req.stream = (callback != nullptr);
+        if (opts->session_boundary_id && *opts->session_boundary_id) {
+            req.session_boundary_id = opts->session_boundary_id;
+        }
+        if (opts->timeout_ms > 0) {
+            req.timeout_ms = opts->timeout_ms;
+        }
+        if (cancel) {
+            req.cancel = cancel->token;
+        }
+
+        req.sampling.max_tokens = opts->max_tokens > 0 ? opts->max_tokens : 256;
+        req.sampling.temperature = opts->temperature;
+        req.sampling.top_p = opts->top_p;
+        req.sampling.top_k = opts->top_k;
+        if (opts->has_seed) req.sampling.seed = opts->seed;
+
+        if (opts->is_raw_completion) {
+            if (!opts->prompt_utf8) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "prompt_utf8 is required for raw completion");
+            }
+            const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
+            req.raw_prompt.assign(opts->prompt_utf8, len);
+        } else if (opts->messages_json_utf8 && *opts->messages_json_utf8) {
+            auto jmsgs = nlohmann::json::parse(opts->messages_json_utf8);
+            if (!jmsgs.is_array() || jmsgs.empty()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "messages_json_utf8 must be a non-empty JSON array");
+            }
+            for (const auto& jm : jmsgs) {
+                llminfer::Message m;
+                const std::string r = jm.value("role", "user");
+                if (r == "system") m.role = llminfer::Role::System;
+                else if (r == "developer") m.role = llminfer::Role::Developer;
+                else if (r == "assistant") m.role = llminfer::Role::Assistant;
+                else if (r == "tool") m.role = llminfer::Role::Tool;
+                else m.role = llminfer::Role::User;
+                m.content = jm.value("content", "");
+                req.messages.push_back(std::move(m));
+            }
+        } else {
+            if (opts->system_prompt_utf8 && *opts->system_prompt_utf8) {
+                req.messages.push_back(llminfer::Message{llminfer::Role::System, opts->system_prompt_utf8, {}, {}, {}, {}});
+            }
+            if (!opts->prompt_utf8) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Either prompt_utf8 or messages_json_utf8 is required");
+            }
+            const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
+            req.messages.push_back(llminfer::Message{llminfer::Role::User, std::string(opts->prompt_utf8, len), {}, {}, {}, {}});
+        }
+
+        if (opts->tools_json_utf8 && *opts->tools_json_utf8) {
+            auto jtools = nlohmann::json::parse(opts->tools_json_utf8);
+            if (!jtools.is_array()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "tools_json_utf8 must be a JSON array");
+            }
+            for (const auto& jt : jtools) {
+                llminfer::ToolDefinition td;
+                td.name = jt.value("name", "");
+                td.description = jt.value("description", "");
+                td.parameters_json = jt.contains("parameters") ? jt["parameters"].dump() : "{}";
+                req.tools.push_back(std::move(td));
+            }
+        }
+
+        llminfer::StreamCallback cb = nullptr;
+        if (callback) {
+            cb = [callback, user_data](const llminfer::GenerationEvent& ev) -> bool {
+                llminfer_event_t cev{};
+                cev.type = map_event_type(ev.type);
+                cev.text_utf8 = ev.text.c_str();
+                cev.text_len = ev.text.size();
+                cev.tool_call_index = ev.tool_call_index;
+                cev.tool_call_id = ev.tool_call_id.empty() ? nullptr : ev.tool_call_id.c_str();
+                cev.tool_call_name = ev.tool_call_name.empty() ? nullptr : ev.tool_call_name.c_str();
+                cev.arguments_delta_utf8 = ev.arguments_delta.empty() ? nullptr : ev.arguments_delta.c_str();
+                return callback(&cev, user_data);
+            };
+        }
+
+        auto res = rt->impl->generate(req, cb);
+        if (!res.ok()) {
+            return set_err_from(out_err, res.error());
+        }
+
+        if (out_result) {
+            const auto& out = res.value();
+            nlohmann::json tcs = nlohmann::json::array();
+            for (const auto& tc : out.tool_calls) {
+                tcs.push_back({
+                    {"id", tc.id},
+                    {"name", tc.name},
+                    {"arguments_json", tc.arguments_json},
+                    {"valid", tc.status == llminfer::ToolCallStatus::Valid}
+                });
+            }
+            nlohmann::json j = {
+                {"request_id", out.request_id},
+                {"model", out.model},
+                {"backend", out.backend_name},
+                {"template_used", out.template_used},
+                {"text", out.text},
+                {"reasoning", out.reasoning},
+                {"tool_calls", std::move(tcs)},
+                {"finish_reason", llminfer::finish_reason_openai(out.finish_reason)},
+                {"usage", {
+                    {"prompt_tokens", out.usage.prompt_tokens},
+                    {"completion_tokens", out.usage.completion_tokens},
+                    {"total_tokens", out.usage.total_tokens},
+                    {"cached_tokens", out.usage.cached_tokens}
+                }},
+                {"metrics", {
+                    {"ttft_ms", out.metrics.ttft_ms},
+                    {"prompt_eval_ms", out.metrics.prompt_eval_ms},
+                    {"generation_ms", out.metrics.generation_ms},
+                    {"total_ms", out.metrics.total_ms},
+                    {"gen_tok_per_sec", out.metrics.gen_tok_per_sec}
+                }}
+            };
+
+            auto* r = new llminfer_generation_result();
+            r->text = out.text;
+            r->json_repr = j.dump();
+            r->prompt_tokens = out.usage.prompt_tokens;
+            r->completion_tokens = out.usage.completion_tokens;
+            r->gen_tok_per_sec = out.metrics.gen_tok_per_sec;
+            *out_result = r;
+        }
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception in llminfer_generate");
+    }
+}
+
+const char* llminfer_result_text(const llminfer_generation_result_t* res) {
+    return res ? res->text.c_str() : "";
+}
+
+const char* llminfer_result_json(const llminfer_generation_result_t* res) {
+    return res ? res->json_repr.c_str() : "{}";
+}
+
+uint32_t llminfer_result_prompt_tokens(const llminfer_generation_result_t* res) {
+    return res ? res->prompt_tokens : 0;
+}
+
+uint32_t llminfer_result_completion_tokens(const llminfer_generation_result_t* res) {
+    return res ? res->completion_tokens : 0;
+}
+
+double llminfer_result_gen_tok_per_sec(const llminfer_generation_result_t* res) {
+    return res ? res->gen_tok_per_sec : 0.0;
+}
+
+void llminfer_result_free(llminfer_generation_result_t* res) {
+    delete res;
+}
+
+} /* extern "C" */
