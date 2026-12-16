@@ -1,0 +1,870 @@
+#include "llminfer/server.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+#include <openssl/ssl.h>
+#endif
+
+#include "llminfer/logging.hpp"
+#include "llminfer/security.hpp"
+#include "src/api/anthropic/anthropic_adapter.hpp"
+#include "src/api/openai/openai_adapter.hpp"
+
+namespace llminfer {
+
+namespace {
+
+int64_t unix_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+// Bounded thread-safe queue connecting the generation callback to cpp-httplib's chunked SSE writer.
+// Prevents unbounded memory growth when a streaming client stalls or disconnects.
+struct BoundedSseQueue {
+    static constexpr size_t kMaxBuffered = 64;
+    std::mutex mu;
+    std::condition_variable cv_not_empty;
+    std::condition_variable cv_not_full;
+    std::deque<std::string> items;
+    bool finished = false;
+    bool consumer_aborted = false;
+
+    bool push(std::string chunk) {
+        std::unique_lock<std::mutex> lock(mu);
+        cv_not_full.wait(lock, [&] { return items.size() < kMaxBuffered || consumer_aborted; });
+        if (consumer_aborted) return false;
+        items.push_back(std::move(chunk));
+        cv_not_empty.notify_one();
+        return true;
+    }
+
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            finished = true;
+        }
+        cv_not_empty.notify_all();
+    }
+
+    void abort_consumer() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            consumer_aborted = true;
+        }
+        cv_not_full.notify_all();
+        cv_not_empty.notify_all();
+    }
+
+    bool pop(std::string& out) {
+        std::unique_lock<std::mutex> lock(mu);
+        cv_not_empty.wait(lock, [&] { return !items.empty() || finished || consumer_aborted; });
+        if (items.empty()) return false;
+        out = std::move(items.front());
+        items.pop_front();
+        cv_not_full.notify_one();
+        return true;
+    }
+};
+
+bool is_anthropic_path(const std::string& path) {
+    return path.rfind("/v1/messages", 0) == 0;
+}
+
+void write_protocol_error(httplib::Response& res, const Error& err, bool anthropic_format) {
+    res.status = err.http_status();
+    const auto j = anthropic_format
+                       ? api::anthropic::format_error(err)
+                       : api::openai::format_error(err);
+    res.set_content(j.dump(), "application/json");
+}
+
+std::string extract_client_ip(const httplib::Request& req, const ServerConfig& scfg) {
+    std::string ip = req.remote_addr;
+    if (is_trusted_proxy(scfg, ip)) {
+        if (req.has_header("X-Forwarded-For")) {
+            std::string xff = req.get_header_value("X-Forwarded-For");
+            if (auto comma = xff.find(','); comma != std::string::npos) {
+                xff = xff.substr(0, comma);
+            }
+            while (!xff.empty() && xff.front() == ' ') xff.erase(xff.begin());
+            while (!xff.empty() && xff.back() == ' ') xff.pop_back();
+            if (!xff.empty()) ip = xff;
+        }
+    }
+    return ip;
+}
+
+std::string extract_auth_token(const httplib::Request& req) {
+    if (req.has_header("Authorization")) {
+        const std::string val = req.get_header_value("Authorization");
+        if (val.size() > 7 &&
+            (val.rfind("Bearer ", 0) == 0 || val.rfind("bearer ", 0) == 0)) {
+            return val.substr(7);
+        }
+    }
+    if (req.has_header("x-api-key")) {
+        return req.get_header_value("x-api-key");
+    }
+    if (req.has_header("X-Api-Key")) {
+        return req.get_header_value("X-Api-Key");
+    }
+    return {};
+}
+
+} // namespace
+
+struct ApiServer::Impl {
+    std::unique_ptr<httplib::Server> server;
+    std::thread server_thread;
+};
+
+ApiServer::ApiServer(InferenceRuntime& runtime, AppConfig config)
+    : runtime_(runtime),
+      config_(std::move(config)),
+      rate_limiter_(std::make_unique<RateLimiter>(config_.server.rate_limit_rpm, config_.server.rate_limit_burst)),
+      impl_(std::make_unique<Impl>()) {}
+
+ApiServer::~ApiServer() {
+    stop();
+}
+
+Result<void> ApiServer::start() {
+    auto keys_res = load_api_keys(config_.security);
+    if (!keys_res.ok()) return keys_res.error();
+    api_keys_ = std::move(keys_res.value());
+
+    auto policy_res = validate_server_security_policy(
+        config_.server, config_.security, config_.tls, api_keys_);
+    if (!policy_res.ok()) return policy_res.error();
+
+    if (config_.tls.enabled) {
+#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+        auto ssl_srv = std::make_unique<httplib::SSLServer>(
+            config_.tls.certificate_file.c_str(),
+            config_.tls.private_key_file.c_str(),
+            config_.tls.ca_chain_file.empty() ? nullptr : config_.tls.ca_chain_file.c_str());
+        if (!ssl_srv->is_valid()) {
+            return Error::make(ErrorCode::SecurityPolicyViolation,
+                               "Failed to initialize OpenSSL TLS server context (verify certificate and private key)");
+        }
+        // Enforce TLS 1.2 minimum (TLS 1.3 preferred by OpenSSL 3)
+        if (SSL_CTX* ctx = static_cast<SSL_CTX*>(ssl_srv->tls_context())) {
+            const int min_ver = (config_.tls.min_version == "1.3") ? TLS1_3_VERSION : TLS1_2_VERSION;
+            SSL_CTX_set_min_proto_version(ctx, min_ver);
+            SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE);
+        }
+        impl_->server = std::move(ssl_srv);
+#else
+        return Error::make(ErrorCode::UnsupportedFeature,
+                           "TLS requested, but this binary was compiled without OpenSSL TLS support");
+#endif
+    } else {
+        impl_->server = std::make_unique<httplib::Server>();
+    }
+
+    auto& srv = *impl_->server;
+    srv.set_payload_max_length(config_.server.max_request_bytes);
+    srv.set_read_timeout(static_cast<time_t>(config_.server.request_timeout_seconds), 0);
+    srv.set_write_timeout(static_cast<time_t>(config_.server.request_timeout_seconds), 0);
+    srv.set_idle_interval(0, 100000);
+    srv.set_keep_alive_timeout(static_cast<time_t>(config_.server.idle_timeout_seconds));
+    srv.set_default_headers({
+        {"X-Content-Type-Options", "nosniff"},
+        {"Cache-Control", "no-store"}
+    });
+
+    // Global pre-routing middleware: CORS, header bounds, auth, rate limiting
+    srv.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+        const bool anthropic = is_anthropic_path(req.path);
+
+        // Enforce header size budget
+        size_t total_hdr_bytes = 0;
+        for (const auto& [k, v] : req.headers) {
+            total_hdr_bytes += k.size() + v.size() + 4;
+        }
+        if (total_hdr_bytes > config_.server.max_header_bytes) {
+            write_protocol_error(res, Error::make(ErrorCode::PayloadTooLarge, "Request headers exceed size limit"), anthropic);
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        // Strict CORS (disabled by default)
+        if (req.has_header("Origin")) {
+            const std::string origin = req.get_header_value("Origin");
+            if (is_origin_allowed(config_.server, origin)) {
+                res.set_header("Access-Control-Allow-Origin", origin);
+                res.set_header("Vary", "Origin");
+                res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version");
+                res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            }
+            if (req.method == "OPTIONS") {
+                res.status = is_origin_allowed(config_.server, origin) ? 204 : 403;
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+
+        // Health probes stay unauthenticated (and leak zero sensitive information)
+        if (req.path == "/health/live" || req.path == "/health/ready") {
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+
+        // Authentication (constant-time comparison against loaded API keys)
+        if (config_.security.authentication == "required") {
+            const std::string token = extract_auth_token(req);
+            bool matched = false;
+            for (const auto& valid_key : api_keys_) {
+                if (constant_time_equals(token, valid_key)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                res.set_header("WWW-Authenticate", "Bearer");
+                write_protocol_error(
+                    res,
+                    Error::make(ErrorCode::Unauthorized, "Invalid or missing API key"),
+                    anthropic);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+
+        // Rate limiting per client IP
+        const std::string client_ip = extract_client_ip(req, config_.server);
+        if (!rate_limiter_->allow(client_ip)) {
+            write_protocol_error(
+                res,
+                Error::make(ErrorCode::RateLimited, "Rate limit exceeded; retry later"),
+                anthropic);
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+
+    // Operational endpoints
+    srv.Get("/health/live", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 200;
+        res.set_content(R"({"status":"live"})", "application/json");
+    });
+
+    srv.Get("/health/ready", [this](const httplib::Request&, httplib::Response& res) {
+        if (runtime_.is_ready()) {
+            const auto st = runtime_.status();
+            nlohmann::json j = {
+                {"status", "ready"},
+                {"model", st.active_model_alias},
+                {"backend", st.active_backend}
+            };
+            res.status = 200;
+            res.set_content(j.dump(), "application/json");
+        } else {
+            res.status = 503;
+            res.set_content(R"({"status":"not_ready"})", "application/json");
+        }
+    });
+
+    srv.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+        if (!config_.server.metrics_enabled) {
+            res.status = 404;
+            res.set_content(R"({"error":"metrics disabled"})", "application/json");
+            return;
+        }
+        res.status = 200;
+        res.set_content(runtime_.prometheus_metrics(), "text/plain; version=0.0.4; charset=utf-8");
+    });
+
+    // OpenAI: GET /v1/models
+    srv.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
+        res.status = 200;
+        res.set_content(api::openai::build_models_list(runtime_).dump(), "application/json");
+    });
+
+    // OpenAI: GET /v1/models/{model}
+    srv.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
+        const std::string model_id = req.matches[1];
+        auto r = api::openai::build_model_object(runtime_, model_id);
+        if (!r.ok()) {
+            write_protocol_error(res, r.error(), false);
+            return;
+        }
+        res.status = 200;
+        res.set_content(r.value().dump(), "application/json");
+    });
+
+    // OpenAI: POST /v1/chat/completions
+    srv.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON request body", e.what()), false);
+            return;
+        }
+
+        // Isolate KV cache per authenticated client / request boundary
+        const std::string boundary = "api-openai-" + extract_client_ip(req, config_.server) + "-" +
+                                     std::to_string(std::hash<std::string>{}(extract_auth_token(req)));
+        bool include_usage = false;
+        auto parsed_res = api::openai::parse_chat_completions_request(body, runtime_, boundary, &include_usage);
+        if (!parsed_res.ok()) {
+            write_protocol_error(res, parsed_res.error(), false);
+            return;
+        }
+        auto gen_req = std::move(parsed_res.value());
+        const int64_t created_ts = unix_now();
+
+        if (!gen_req.stream) {
+            auto r = runtime_.generate(gen_req);
+            if (!r.ok()) {
+                write_protocol_error(res, r.error(), false);
+                return;
+            }
+            res.status = 200;
+            res.set_content(api::openai::format_chat_completion_response(r.value(), created_ts).dump(), "application/json");
+            return;
+        }
+
+        // Streaming SSE (OpenAI Chat Completions format)
+        auto queue = std::make_shared<BoundedSseQueue>();
+        auto cancel_tok = gen_req.cancel;
+        const std::string cmpl_id = gen_req.request_id;
+        const std::string model_name = gen_req.model;
+        const bool has_tools = !gen_req.tools.empty();
+
+        auto worker = std::make_shared<std::thread>(
+            [this, gen_req = std::move(gen_req), queue, created_ts, cmpl_id, model_name, include_usage, has_tools]() mutable {
+                // Initial role chunk
+                auto first_chunk = api::openai::format_chat_completion_chunk(
+                    cmpl_id, model_name, created_ts, std::string("assistant"), std::string(""), std::nullopt, std::nullopt);
+                queue->push("data: " + first_chunk.dump() + "\n\n");
+
+                auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
+                    if (ev.type == GenerationEventType::TextDelta) {
+                        // If tools are declared, hold text until final parsing if tool tags appear; otherwise stream live!
+                        if (!has_tools) {
+                            auto c = api::openai::format_chat_completion_chunk(
+                                cmpl_id, model_name, created_ts, std::nullopt, ev.text, std::nullopt, std::nullopt);
+                            return queue->push("data: " + c.dump() + "\n\n");
+                        }
+                    }
+                    return !queue->consumer_aborted;
+                });
+
+                if (res_gen.ok()) {
+                    const auto& out = res_gen.value();
+                    if (has_tools) {
+                        if (!out.text.empty()) {
+                            auto c = api::openai::format_chat_completion_chunk(
+                                cmpl_id, model_name, created_ts, std::nullopt, out.text, std::nullopt, std::nullopt);
+                            queue->push("data: " + c.dump() + "\n\n");
+                        }
+                        if (!out.tool_calls.empty()) {
+                            auto tc_chunk = api::openai::format_chat_completion_chunk(
+                                cmpl_id, model_name, created_ts, std::nullopt, std::nullopt, out.tool_calls, std::nullopt);
+                            queue->push("data: " + tc_chunk.dump() + "\n\n");
+                        }
+                    }
+                    auto final_chunk = api::openai::format_chat_completion_chunk(
+                        cmpl_id, model_name, created_ts, std::nullopt, std::nullopt, std::nullopt,
+                        std::string(finish_reason_openai(out.finish_reason)),
+                        include_usage ? std::optional<TokenUsage>(out.usage) : std::nullopt);
+                    queue->push("data: " + final_chunk.dump() + "\n\n");
+                    queue->push("data: [DONE]\n\n");
+                } else if (res_gen.error().code != ErrorCode::Cancelled) {
+                    queue->push("data: " + api::openai::format_error(res_gen.error()).dump() + "\n\n");
+                    queue->push("data: [DONE]\n\n");
+                }
+                queue->finish();
+            });
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [queue, cancel_tok](size_t, httplib::DataSink& sink) {
+                std::string chunk;
+                if (!queue->pop(chunk)) {
+                    sink.done();
+                    return false;
+                }
+                if (!sink.write(chunk.data(), chunk.size())) {
+                    cancel_tok.cancel();
+                    queue->abort_consumer();
+                    return false;
+                }
+                return true;
+            },
+            [queue, cancel_tok, worker](bool) {
+                cancel_tok.cancel();
+                queue->abort_consumer();
+                if (worker->joinable()) worker->join();
+            });
+    });
+
+    // OpenAI: POST /v1/responses (Distinct Responses API adapter!)
+    srv.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON request body", e.what()), false);
+            return;
+        }
+
+        const std::string boundary = "api-resp-" + extract_client_ip(req, config_.server) + "-" +
+                                     std::to_string(std::hash<std::string>{}(extract_auth_token(req)));
+        auto parsed_res = api::openai::parse_responses_request(body, runtime_, boundary);
+        if (!parsed_res.ok()) {
+            write_protocol_error(res, parsed_res.error(), false);
+            return;
+        }
+        auto parsed = std::move(parsed_res.value());
+        const int64_t created_ts = unix_now();
+
+        if (!parsed.gen_req.stream) {
+            auto r = runtime_.generate(parsed.gen_req);
+            if (!r.ok()) {
+                write_protocol_error(res, r.error(), false);
+                return;
+            }
+            const std::string status = (r.value().finish_reason == FinishReason::Length) ? "incomplete" : "completed";
+            res.status = 200;
+            res.set_content(
+                api::openai::format_responses_object(parsed, r.value(), created_ts, unix_now(), status).dump(),
+                "application/json");
+            return;
+        }
+
+        // Semantic Responses API SSE stream
+        auto queue = std::make_shared<BoundedSseQueue>();
+        auto cancel_tok = parsed.gen_req.cancel;
+        auto worker = std::make_shared<std::thread>([this, parsed = std::move(parsed), queue, created_ts]() mutable {
+            int seq = 0;
+            auto emit = [&](const std::string& ev_type, nlohmann::json payload) -> bool {
+                payload["type"] = ev_type;
+                payload["sequence_number"] = seq++;
+                return queue->push("event: " + ev_type + "\ndata: " + payload.dump() + "\n\n");
+            };
+
+            GenerationResult empty_res;
+            empty_res.model = parsed.gen_req.model;
+            auto initial_resp = api::openai::format_responses_object(parsed, empty_res, created_ts, 0, "in_progress");
+            initial_resp["output"] = nlohmann::json::array();
+            emit("response.created", {{"response", initial_resp}});
+            emit("response.in_progress", {{"response", initial_resp}});
+
+            emit("response.output_item.added", {
+                {"output_index", 0},
+                {"item", {
+                    {"id", parsed.message_item_id},
+                    {"type", "message"},
+                    {"status", "in_progress"},
+                    {"role", "assistant"},
+                    {"content", nlohmann::json::array()}
+                }}
+            });
+            emit("response.content_part.added", {
+                {"item_id", parsed.message_item_id},
+                {"output_index", 0},
+                {"content_index", 0},
+                {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", nlohmann::json::array()}}}
+            });
+
+            auto r = runtime_.generate(parsed.gen_req, [&](const GenerationEvent& ev) -> bool {
+                if (ev.type == GenerationEventType::TextDelta) {
+                    return emit("response.output_text.delta", {
+                        {"item_id", parsed.message_item_id},
+                        {"output_index", 0},
+                        {"content_index", 0},
+                        {"delta", ev.text}
+                    });
+                }
+                return !queue->consumer_aborted;
+            });
+
+            if (r.ok()) {
+                const auto& out = r.value();
+                emit("response.output_text.done", {
+                    {"item_id", parsed.message_item_id},
+                    {"output_index", 0},
+                    {"content_index", 0},
+                    {"text", out.text}
+                });
+                emit("response.content_part.done", {
+                    {"item_id", parsed.message_item_id},
+                    {"output_index", 0},
+                    {"content_index", 0},
+                    {"part", {{"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}}}
+                });
+                emit("response.output_item.done", {
+                    {"output_index", 0},
+                    {"item", {
+                        {"id", parsed.message_item_id},
+                        {"type", "message"},
+                        {"status", "completed"},
+                        {"role", "assistant"},
+                        {"content", nlohmann::json::array({{
+                            {"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}
+                        }})}
+                    }}
+                });
+                const std::string status = (out.finish_reason == FinishReason::Length) ? "incomplete" : "completed";
+                auto final_resp = api::openai::format_responses_object(parsed, out, created_ts, unix_now(), status);
+                emit("response.completed", {{"response", final_resp}});
+            } else if (r.error().code != ErrorCode::Cancelled) {
+                emit("error", {{"error", api::openai::format_error(r.error())["error"]}});
+            }
+            queue->finish();
+        });
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [queue, cancel_tok](size_t, httplib::DataSink& sink) {
+                std::string chunk;
+                if (!queue->pop(chunk)) {
+                    sink.done();
+                    return false;
+                }
+                if (!sink.write(chunk.data(), chunk.size())) {
+                    cancel_tok.cancel();
+                    queue->abort_consumer();
+                    return false;
+                }
+                return true;
+            },
+            [queue, cancel_tok, worker](bool) {
+                cancel_tok.cancel();
+                queue->abort_consumer();
+                if (worker->joinable()) worker->join();
+            });
+    });
+
+    // OpenAI: POST /v1/completions
+    srv.Post("/v1/completions", [this](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON", e.what()), false);
+            return;
+        }
+        const std::string boundary = "api-cmpl-" + extract_client_ip(req, config_.server);
+        auto parsed = api::openai::parse_legacy_completions_request(body, runtime_, boundary);
+        if (!parsed.ok()) {
+            write_protocol_error(res, parsed.error(), false);
+            return;
+        }
+        auto r = runtime_.generate(parsed.value());
+        if (!r.ok()) {
+            write_protocol_error(res, r.error(), false);
+            return;
+        }
+        res.status = 200;
+        res.set_content(api::openai::format_legacy_completion_response(r.value(), unix_now()).dump(), "application/json");
+    });
+
+    // OpenAI: POST /v1/embeddings
+    srv.Post("/v1/embeddings", [this](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON", e.what()), false);
+            return;
+        }
+        std::string model;
+        auto inputs = api::openai::parse_embeddings_request(body, runtime_, model);
+        if (!inputs.ok()) {
+            write_protocol_error(res, inputs.error(), false);
+            return;
+        }
+        auto er = runtime_.embed(inputs.value());
+        if (!er.ok()) {
+            write_protocol_error(res, er.error(), false);
+            return;
+        }
+        res.status = 200;
+        res.set_content(api::openai::format_embeddings_response(model, er.value()).dump(), "application/json");
+    });
+
+    // Anthropic: POST /v1/messages/count_tokens
+    srv.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON", e.what()), true);
+            return;
+        }
+        auto parsed = api::anthropic::parse_messages_request(body, runtime_, "count-tokens", /*require_max_tokens=*/false);
+        if (!parsed.ok()) {
+            write_protocol_error(res, parsed.error(), true);
+            return;
+        }
+        auto cnt = runtime_.count_tokens(parsed.value().messages, parsed.value().tools, parsed.value().tool_choice);
+        if (!cnt.ok()) {
+            write_protocol_error(res, cnt.error(), true);
+            return;
+        }
+        res.status = 200;
+        res.set_content(nlohmann::json({{"input_tokens", cnt.value()}}).dump(), "application/json");
+    });
+
+    // Anthropic: POST /v1/messages
+    srv.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+        if (req.has_header("anthropic-version")) {
+            res.set_header("anthropic-version", req.get_header_value("anthropic-version"));
+        } else {
+            res.set_header("anthropic-version", "2023-06-01");
+        }
+
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON", e.what()), true);
+            return;
+        }
+
+        const std::string boundary = "api-anth-" + extract_client_ip(req, config_.server) + "-" +
+                                     std::to_string(std::hash<std::string>{}(extract_auth_token(req)));
+        auto parsed_res = api::anthropic::parse_messages_request(body, runtime_, boundary, /*require_max_tokens=*/true);
+        if (!parsed_res.ok()) {
+            write_protocol_error(res, parsed_res.error(), true);
+            return;
+        }
+        auto gen_req = std::move(parsed_res.value());
+
+        if (!gen_req.stream) {
+            auto r = runtime_.generate(gen_req);
+            if (!r.ok()) {
+                write_protocol_error(res, r.error(), true);
+                return;
+            }
+            res.status = 200;
+            res.set_content(api::anthropic::format_messages_response(r.value()).dump(), "application/json");
+            return;
+        }
+
+        // Protocol-correct Anthropic SSE stream (NEVER OpenAI chunks, NEVER [DONE]!)
+        auto queue = std::make_shared<BoundedSseQueue>();
+        auto cancel_tok = gen_req.cancel;
+        const std::string msg_id = gen_req.request_id;
+        const std::string model_name = gen_req.model;
+        const bool has_tools = !gen_req.tools.empty();
+
+        // Pre-count input tokens accurately for message_start
+        uint32_t est_input_tokens = 0;
+        if (auto c = runtime_.count_tokens(gen_req.messages, gen_req.tools, gen_req.tool_choice); c.ok()) {
+            est_input_tokens = c.value();
+        }
+
+        auto worker = std::make_shared<std::thread>(
+            [this, gen_req = std::move(gen_req), queue, msg_id, model_name, est_input_tokens, has_tools]() mutable {
+                // 1. message_start
+                queue->push(api::anthropic::format_sse_event("message_start", {
+                    {"type", "message_start"},
+                    {"message", {
+                        {"id", msg_id},
+                        {"type", "message"},
+                        {"role", "assistant"},
+                        {"model", model_name},
+                        {"content", nlohmann::json::array()},
+                        {"stop_reason", nullptr},
+                        {"stop_sequence", nullptr},
+                        {"usage", {{"input_tokens", est_input_tokens}, {"output_tokens", 0}}}
+                    }}
+                }));
+
+                int block_index = 0;
+                bool text_block_started = false;
+
+                auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
+                    if (ev.type == GenerationEventType::TextDelta && !has_tools) {
+                        if (!text_block_started) {
+                            text_block_started = true;
+                            if (!queue->push(api::anthropic::format_sse_event("content_block_start", {
+                                    {"type", "content_block_start"},
+                                    {"index", block_index},
+                                    {"content_block", {{"type", "text"}, {"text", ""}}}
+                                }))) {
+                                return false;
+                            }
+                        }
+                        return queue->push(api::anthropic::format_sse_event("content_block_delta", {
+                            {"type", "content_block_delta"},
+                            {"index", block_index},
+                            {"delta", {{"type", "text_delta"}, {"text", ev.text}}}
+                        }));
+                    }
+                    return !queue->consumer_aborted;
+                });
+
+                if (res_gen.ok()) {
+                    const auto& out = res_gen.value();
+                    if (text_block_started) {
+                        queue->push(api::anthropic::format_sse_event("content_block_stop", {
+                            {"type", "content_block_stop"},
+                            {"index", block_index++}
+                        }));
+                    } else if (!out.text.empty() || out.tool_calls.empty()) {
+                        queue->push(api::anthropic::format_sse_event("content_block_start", {
+                            {"type", "content_block_start"},
+                            {"index", block_index},
+                            {"content_block", {{"type", "text"}, {"text", ""}}}
+                        }));
+                        if (!out.text.empty()) {
+                            queue->push(api::anthropic::format_sse_event("content_block_delta", {
+                                {"type", "content_block_delta"},
+                                {"index", block_index},
+                                {"delta", {{"type", "text_delta"}, {"text", out.text}}}
+                            }));
+                        }
+                        queue->push(api::anthropic::format_sse_event("content_block_stop", {
+                            {"type", "content_block_stop"},
+                            {"index", block_index++}
+                        }));
+                    }
+
+                    // Emit tool_use blocks with input_json_delta
+                    for (const auto& tc : out.tool_calls) {
+                        if (tc.status != ToolCallStatus::Valid) continue;
+                        queue->push(api::anthropic::format_sse_event("content_block_start", {
+                            {"type", "content_block_start"},
+                            {"index", block_index},
+                            {"content_block", {
+                                {"type", "tool_use"},
+                                {"id", tc.id},
+                                {"name", tc.name},
+                                {"input", nlohmann::json::object()}
+                            }}
+                        }));
+                        queue->push(api::anthropic::format_sse_event("content_block_delta", {
+                            {"type", "content_block_delta"},
+                            {"index", block_index},
+                            {"delta", {{"type", "input_json_delta"}, {"partial_json", tc.arguments_json}}}
+                        }));
+                        queue->push(api::anthropic::format_sse_event("content_block_stop", {
+                            {"type", "content_block_stop"},
+                            {"index", block_index++}
+                        }));
+                    }
+
+                    std::string stop_reason = finish_reason_anthropic(out.finish_reason);
+                    if (!out.stop_sequence_matched.empty() && out.finish_reason == FinishReason::Stop) {
+                        stop_reason = "stop_sequence";
+                    }
+                    queue->push(api::anthropic::format_sse_event("message_delta", {
+                        {"type", "message_delta"},
+                        {"delta", {
+                            {"stop_reason", stop_reason},
+                            {"stop_sequence", out.stop_sequence_matched.empty()
+                                                  ? nlohmann::json(nullptr)
+                                                  : nlohmann::json(out.stop_sequence_matched)}
+                        }},
+                        {"usage", {{"output_tokens", out.usage.completion_tokens}}}
+                    }));
+                    queue->push(api::anthropic::format_sse_event("message_stop", {
+                        {"type", "message_stop"}
+                    }));
+                } else if (res_gen.error().code != ErrorCode::Cancelled) {
+                    queue->push(api::anthropic::format_sse_event("error", api::anthropic::format_error(res_gen.error())));
+                }
+                queue->finish();
+            });
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [queue, cancel_tok](size_t, httplib::DataSink& sink) {
+                std::string chunk;
+                if (!queue->pop(chunk)) {
+                    sink.done();
+                    return false;
+                }
+                if (!sink.write(chunk.data(), chunk.size())) {
+                    cancel_tok.cancel();
+                    queue->abort_consumer();
+                    return false;
+                }
+                return true;
+            },
+            [queue, cancel_tok, worker](bool) {
+                cancel_tok.cancel();
+                queue->abort_consumer();
+                if (worker->joinable()) worker->join();
+            });
+    });
+
+    int port = config_.server.port;
+    if (port == 0) {
+        port = srv.bind_to_any_port(config_.server.host);
+        if (port <= 0) {
+            return Error::make(ErrorCode::InternalError,
+                               "Failed to bind server on " + config_.server.host + ":0");
+        }
+    } else {
+        if (!srv.bind_to_port(config_.server.host, port)) {
+            return Error::make(ErrorCode::InternalError,
+                               "Failed to bind server on " + config_.server.host + ":" + std::to_string(port));
+        }
+    }
+
+    bound_port_.store(static_cast<uint16_t>(port));
+    running_.store(true);
+    log_info("llminfer API server listening on " + scheme() + "://" +
+             config_.server.host + ":" + std::to_string(port) +
+             " (auth=" + config_.security.authentication + ", tls=" +
+             (config_.tls.enabled ? "enabled" : "disabled") + ")");
+
+    srv.listen_after_bind();
+    running_.store(false);
+    return Result<void>::success();
+}
+
+Result<void> ApiServer::start_async() {
+    auto keys_res = load_api_keys(config_.security);
+    if (!keys_res.ok()) return keys_res.error();
+    auto policy_res = validate_server_security_policy(
+        config_.server, config_.security, config_.tls, keys_res.value());
+    if (!policy_res.ok()) return policy_res.error();
+
+    impl_->server_thread = std::thread([this]() {
+        (void)start();
+    });
+
+    // Wait up to 3 seconds for bind completion
+    for (int i = 0; i < 150; ++i) {
+        if (running_.load() && bound_port_.load() > 0) {
+            return Result<void>::success();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return Error::make(ErrorCode::Timeout, "Timed out waiting for ApiServer to bind");
+}
+
+void ApiServer::stop() {
+    if (impl_ && impl_->server) {
+        impl_->server->stop();
+    }
+    if (impl_ && impl_->server_thread.joinable()) {
+        impl_->server_thread.join();
+    }
+    running_.store(false);
+}
+
+} // namespace llminfer
