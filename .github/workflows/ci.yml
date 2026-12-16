@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64-metal-mlx:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build tools
+        run: brew install ninja openssl@3
+
+      - name: Configure & Build (macOS ARM64 Metal + MLX)
+        run: |
+          cmake --preset macos-arm64-mlx-release
+          cmake --build --preset macos-arm64-mlx-release -j
+
+      - name: Build Native Swift MLX Worker
+        run: |
+          cd workers/mlx
+          xcodebuild -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build
+          cp -R .build/xcode/Build/Products/Release/llminfer-mlx-worker .build/xcode/Build/Products/Release/*.bundle ../../build/macos-arm64-mlx-release/
+
+      - name: Run Unit & Integration Tests
+        run: ctest --preset macos-arm64-mlx-release --output-on-failure
+
+  linux-x64-cpu-and-sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake libssl-dev clang-format cppcheck
+
+      - name: Configure & Build (Linux x64 CPU)
+        run: |
+          cmake --preset linux-x64-cpu-release
+          cmake --build --preset linux-x64-cpu-release -j
+
+      - name: Run Tests
+        run: ctest --preset linux-x64-cpu-release --output-on-failure
+
+      - name: Build & Test with ASan/UBSan
+        run: |
+          cmake -S . -B build/linux-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLLMINFER_ENABLE_SANITIZERS=ON -DLLMINFER_ENABLE_MLX=OFF
+          cmake --build build/linux-asan -j
+          ctest --test-dir build/linux-asan --output-on-failure
+
+  windows-x64-cpu:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup MSVC & Ninja
+        uses: ilammy/msvc-dev-cmd@0b58f2203121417d9d1c2e6f1e68f3c6a2736d7c # v1.13.0
+
+      - name: Configure & Build (Windows x64 CPU)
+        run: |
+          cmake --preset windows-x64-cpu-release
+          cmake --build --preset windows-x64-cpu-release -j
+
+      - name: Run Tests
+        run: ctest --preset windows-x64-cpu-release --output-on-failure

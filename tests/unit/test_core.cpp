@@ -1,0 +1,311 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+
+#include "llminfer/chat_template.hpp"
+#include "llminfer/config.hpp"
+#include "llminfer/context_manager.hpp"
+#include "llminfer/hardware.hpp"
+#include "llminfer/logging.hpp"
+#include "llminfer/model_manager.hpp"
+#include "llminfer/runtime.hpp"
+#include "llminfer/scheduler.hpp"
+#include "llminfer/security.hpp"
+#include "llminfer/tool_parser.hpp"
+#include "llminfer/utf8.hpp"
+
+namespace fs = std::filesystem;
+using namespace llminfer;
+
+TEST_CASE("Streaming UTF-8 decoder handles split multibyte sequences and invalid bytes", "[utf8]") {
+    StreamingUtf8Decoder dec;
+    // "Hello 🚀 世界"
+    const std::string input = "Hello \xF0\x9F\x9A\x80 \xE4\xB8\x96\xE7\x95\x8C";
+    std::string rebuilt;
+    for (char c : input) {
+        rebuilt += dec.push(std::string_view(&c, 1));
+    }
+    rebuilt += dec.flush();
+    REQUIRE(rebuilt == input);
+    REQUIRE(is_valid_utf8(rebuilt));
+
+    // Invalid lead byte replaced with U+FFFD rather than emitting invalid UTF-8
+    dec.reset();
+    std::string bad = dec.push(std::string_view("\xFF\xFE" "ok", 4)) + dec.flush();
+    REQUIRE(is_valid_utf8(bad));
+    REQUIRE(bad.find("ok") != std::string::npos);
+}
+
+TEST_CASE("Terminal sanitizer strips ANSI CSI and OSC escape sequences", "[utf8][security]") {
+    std::string nasty = "Hello \x1B[31;1mRED\x1B[0m \x1B]0;evil-title\x07world\n\t\x01\x02!";
+    std::string clean = sanitize_for_terminal(nasty);
+    REQUIRE(clean == "Hello RED world\n\t!");
+}
+
+TEST_CASE("Configuration parser rejects unknown keys and out-of-range values", "[config]") {
+    const fs::path tmp = fs::temp_directory_path() / "llminfer_test_bad.toml";
+    {
+        std::ofstream ofs(tmp);
+        ofs << "[runtime]\nunknown_option = 42\n";
+    }
+    auto res = load_config_file(tmp.string());
+    fs::remove(tmp);
+    REQUIRE_FALSE(res.ok());
+    REQUIRE(res.error().code == ErrorCode::InvalidConfig);
+
+    // Valid config
+    const fs::path good = fs::temp_directory_path() / "llminfer_test_good.toml";
+    {
+        std::ofstream ofs(good);
+        ofs << "[runtime]\nbackend = \"gguf\"\nmax_parallel_requests = 1\nmax_queued_requests = 8\n"
+            << "[model]\ncontext_size = 4096\nbatch_size = 512\nmicrobatch_size = 256\n"
+            << "[sampling]\ntemperature = 0.6\ntop_p = 0.9\nmax_tokens = 256\n"
+            << "[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+            << "[security]\nauthentication = \"required\"\n";
+    }
+    auto gres = load_config_file(good.string());
+    fs::remove(good);
+    REQUIRE(gres.ok());
+    REQUIRE(gres.value().runtime.backend == BackendType::GGUF);
+    REQUIRE(gres.value().model.context_size == 4096);
+    REQUIRE(gres.value().server.host == "127.0.0.1");
+}
+
+TEST_CASE("Sharded GGUF validation rejects missing and corrupted shards", "[models][security]") {
+    const fs::path dir = fs::temp_directory_path() / "llminfer_shard_test";
+    fs::create_directories(dir);
+    const fs::path s1 = dir / "demo-00001-of-00003.gguf";
+    const fs::path s2 = dir / "demo-00002-of-00003.gguf";
+
+    // Write valid GGUF magic bytes + padding for shard 1 and 2, omit shard 3
+    {
+        std::ofstream f1(s1, std::ios::binary);
+        f1.write("GGUF\x03\x00\x00\x00" "012345678901234567890123", 32);
+        std::ofstream f2(s2, std::ios::binary);
+        f2.write("GGUF\x03\x00\x00\x00" "012345678901234567890123", 32);
+    }
+
+    auto res = validate_gguf_shards(s1.string());
+    REQUIRE_FALSE(res.ok());
+    REQUIRE(res.error().code == ErrorCode::ShardMissing);
+    REQUIRE(res.error().detail.find("demo-00003-of-00003.gguf") != std::string::npos);
+
+    // Add corrupted shard 3 (wrong magic)
+    const fs::path s3 = dir / "demo-00003-of-00003.gguf";
+    {
+        std::ofstream f3(s3, std::ios::binary);
+        f3.write("NOTG\x03\x00\x00\x00" "012345678901234567890123", 32);
+    }
+    auto res2 = validate_gguf_shards(s1.string());
+    REQUIRE_FALSE(res2.ok());
+    REQUIRE(res2.error().code == ErrorCode::ShardCorrupted);
+
+    fs::remove_all(dir);
+}
+
+TEST_CASE("ModelManager forbids arbitrary filesystem paths for API clients", "[models][security]") {
+    ModelManager mm;
+    mm.enable_hf_cache_discovery(false);
+    auto r = mm.resolve_model("/etc/passwd", /*allow_filesystem_path=*/false);
+    REQUIRE_FALSE(r.ok());
+    REQUIRE(r.error().code == ErrorCode::Forbidden);
+}
+
+TEST_CASE("ContextManager enforces reject policy, checked arithmetic, and boundary isolation", "[context]") {
+    ContextManager cm(8192, 2048, ContextOverflowPolicy::Reject, false);
+
+    auto ok_budget = cm.check_budget(1500, 1024, 1);
+    REQUIRE(ok_budget.ok());
+    REQUIRE(ok_budget.value().available_output_tokens == 548);
+
+    auto overflow = cm.check_budget(2048, 64, 1);
+    REQUIRE_FALSE(overflow.ok());
+    REQUIRE(overflow.error().code == ErrorCode::ContextOverflow);
+
+    // Integer overflow attempt
+    auto huge = cm.check_budget(UINT32_MAX, 10, 10);
+    REQUIRE_FALSE(huge.ok());
+
+    // Shift policy rejected when backend does not support shift
+    ContextManager shift_unsupported(8192, 2048, ContextOverflowPolicy::Shift, false);
+    auto sr = shift_unsupported.check_budget(2048, 64, 1);
+    REQUIRE_FALSE(sr.ok());
+    REQUIRE(sr.error().code == ErrorCode::UnsupportedFeature);
+
+    // Cache boundary isolation
+    CacheCompatibilityKey k1{"m", "v", "t", "client-A", 2048};
+    CacheCompatibilityKey k2{"m", "v", "t", "client-B", 2048};
+    std::vector<int32_t> toks = {1, 2, 3, 4};
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k1, toks) == 4);
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k2, toks) == 0);
+}
+
+TEST_CASE("ChatTemplateEngine formats distinct architectures and rejects unknown overrides", "[templates]") {
+    ModelMetadata qwen;
+    qwen.id = "qwen3-4b";
+    qwen.architecture = "qwen3";
+
+    std::vector<Message> msgs = {
+        {Role::System, "Be concise.", {}, {}, {}, {}},
+        {Role::User, "Hi!", {}, {}, {}, {}}
+    };
+
+    auto r1 = ChatTemplateEngine::render(qwen, msgs, {}, {}, "");
+    REQUIRE(r1.ok());
+    REQUIRE(r1.value().prompt.find("<|im_start|>user\nHi!<|im_end|>") != std::string::npos);
+
+    ModelMetadata gemma;
+    gemma.id = "gemma-4";
+    gemma.architecture = "gemma4";
+    auto r2 = ChatTemplateEngine::render(gemma, msgs, {}, {}, "");
+    REQUIRE(r2.ok());
+    REQUIRE(r2.value().prompt.find("<start_of_turn>model\n") != std::string::npos);
+
+    ModelMetadata unknown;
+    unknown.id = "mystery-arch";
+    unknown.architecture = "custom_unknown_arch";
+    auto r3 = ChatTemplateEngine::render(unknown, msgs, {}, {}, "");
+    REQUIRE_FALSE(r3.ok()); // Must NOT silently apply ChatML!
+
+    auto bad_ov = ChatTemplateEngine::render(qwen, msgs, {}, {}, "nonexistent_tmpl");
+    REQUIRE_FALSE(bad_ov.ok());
+    REQUIRE(bad_ov.error().code == ErrorCode::InvalidArgument);
+}
+
+TEST_CASE("ToolCallParser distinguishes valid, multiple, incomplete, invalid, unknown, and Unicode tool calls", "[tools]") {
+    std::vector<ToolDefinition> tools = {
+        {"get_weather", "Get weather", R"({"type":"object","properties":{"city":{"type":"string"}}})"},
+        {"calc", "Calculator", R"({"type":"object","properties":{"expr":{"type":"string"}}})"}
+    };
+
+    // Valid multiple tool calls + Unicode + reasoning block
+    std::string raw =
+        "<think>Let me look up Praha weather.</think>\n"
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Praha ☀️\"}}\n</tool_call>\n"
+        "<tool_call>\n{\"name\": \"calc\", \"arguments\": {\"expr\": \"2+2\"}}\n</tool_call>";
+    auto parsed = ToolCallParser::parse(raw, tools, true);
+    REQUIRE(parsed.reasoning_text == "Let me look up Praha weather.");
+    REQUIRE(parsed.has_valid_tool_calls);
+    REQUIRE_FALSE(parsed.has_invalid_or_incomplete_tool_calls);
+    REQUIRE(parsed.tool_calls.size() == 2);
+    REQUIRE(parsed.tool_calls[0].name == "get_weather");
+    REQUIRE(parsed.tool_calls[0].status == ToolCallStatus::Valid);
+    REQUIRE(parsed.tool_calls[0].arguments_json.find("Praha") != std::string::npos);
+    REQUIRE(parsed.tool_calls[1].name == "calc");
+
+    // Incomplete / truncated tool call
+    auto inc = ToolCallParser::parse("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Prag", tools);
+    REQUIRE(inc.tool_calls.size() == 1);
+    REQUIRE(inc.tool_calls[0].status == ToolCallStatus::Incomplete);
+
+    // Malformed JSON
+    auto bad = ToolCallParser::parse("<tool_call>{not valid json}</tool_call>", tools);
+    REQUIRE(bad.tool_calls.size() == 1);
+    REQUIRE(bad.tool_calls[0].status == ToolCallStatus::InvalidJson);
+
+    // Unknown tool
+    auto unk = ToolCallParser::parse("<tool_call>{\"name\": \"rm_rf\", \"arguments\": {}}</tool_call>", tools);
+    REQUIRE(unk.tool_calls.size() == 1);
+    REQUIRE(unk.tool_calls[0].status == ToolCallStatus::UnknownTool);
+
+    // JSON Schema -> GBNF compilation
+    auto gbnf = ToolCallParser::json_schema_to_gbnf(
+        R"({"type":"object","properties":{"answer":{"type":"string"},"score":{"type":"integer"}}})");
+    REQUIRE(gbnf.ok());
+    REQUIRE(gbnf.value().find("root ::=") != std::string::npos);
+}
+
+TEST_CASE("Security policies enforce fail-closed listener defaults and redact secrets", "[security]") {
+    REQUIRE(constant_time_equals("secret-key-12345678", "secret-key-12345678"));
+    REQUIRE_FALSE(constant_time_equals("secret-key-12345678", "secret-key-12345679"));
+    REQUIRE(is_loopback_host("127.0.0.1"));
+    REQUIRE(is_loopback_host("::1"));
+    REQUIRE(is_loopback_host("localhost"));
+    REQUIRE_FALSE(is_loopback_host("0.0.0.0"));
+
+    // Non-loopback without auth MUST fail
+    ServerConfig srv;
+    srv.host = "0.0.0.0";
+    SecurityConfig sec;
+    sec.authentication = "none";
+    TlsConfig tls;
+    auto r1 = validate_server_security_policy(srv, sec, tls, {});
+    REQUIRE_FALSE(r1.ok());
+    REQUIRE(r1.error().code == ErrorCode::SecurityPolicyViolation);
+
+    // Non-loopback cleartext HTTP without trusted proxy MUST fail even with auth
+    sec.authentication = "required";
+    auto r2 = validate_server_security_policy(srv, sec, tls, {"super-secret-api-key-12345"});
+    REQUIRE_FALSE(r2.ok());
+    REQUIRE(r2.error().code == ErrorCode::SecurityPolicyViolation);
+
+    // Loopback with auth and valid key succeeds
+    srv.host = "127.0.0.1";
+    auto r3 = validate_server_security_policy(srv, sec, tls, {"super-secret-api-key-12345"});
+    REQUIRE(r3.ok());
+
+    // Log redaction strips registered secrets and Bearer/x-api-key headers
+    register_redacted_secret("my-ultra-secret-token-999");
+    std::string redacted = redact_sensitive("Authorization: Bearer my-ultra-secret-token-999 x-api-key: sk-abcdef12345678");
+    REQUIRE(redacted.find("my-ultra-secret-token-999") == std::string::npos);
+    REQUIRE(redacted.find("sk-abcdef12345678") == std::string::npos);
+    clear_redacted_secrets();
+
+    // Rate limiter enforces burst
+    RateLimiter rl(60, 2);
+    REQUIRE(rl.allow("client1"));
+    REQUIRE(rl.allow("client1"));
+    REQUIRE_FALSE(rl.allow("client1"));
+}
+
+TEST_CASE("RequestScheduler enforces concurrency, bounded queue, and cancellation", "[scheduler]") {
+    RequestScheduler sched(1, 1);
+    std::atomic<bool> hold{true};
+    std::atomic<bool> started{false};
+
+    std::thread t1([&] {
+        CancelToken c;
+        auto r = sched.execute("r1", c, std::chrono::milliseconds(2000), [&](double) -> Result<void> {
+            started.store(true);
+            while (hold.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return Result<void>::success();
+        });
+        REQUIRE(r.ok());
+    });
+
+    while (!started.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+    // Occupy the single queue slot with a cancellable request
+    CancelToken c2;
+    std::thread t2([&] {
+        auto r = sched.execute("r2", c2, std::chrono::milliseconds(2000), [&](double) -> Result<void> {
+            return Result<void>::success();
+        });
+        (void)r;
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // Third request MUST be rejected with QueueFull
+    CancelToken c3;
+    auto r3 = sched.execute("r3", c3, std::chrono::milliseconds(200), [&](double) -> Result<void> {
+        return Result<void>::success();
+    });
+    REQUIRE_FALSE(r3.ok());
+    REQUIRE(r3.error().code == ErrorCode::QueueFull);
+
+    hold.store(false);
+    t1.join();
+    t2.join();
+}
+
+TEST_CASE("Hardware discovery reports sensible host values", "[hardware]") {
+    auto hw = detect_hardware();
+    REQUIRE(hw.logical_cores >= 1);
+    REQUIRE(hw.total_ram_bytes > 0);
+    REQUIRE_FALSE(hw.os_name.empty());
+}

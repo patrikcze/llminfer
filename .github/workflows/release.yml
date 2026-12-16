@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  package-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build tools
+        run: brew install ninja openssl@3
+
+      - name: Build & Package macOS ARM64 (Metal + MLX)
+        run: |
+          cmake --preset macos-arm64-mlx-release
+          cmake --build --preset macos-arm64-mlx-release -j
+          cd workers/mlx && xcodebuild -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build && cd ../..
+          ./scripts/package_macos.sh
+          python3 ./scripts/generate_sbom.py --output dist/llminfer-sbom.cdx.json
+
+      - name: Generate Build Provenance Attestation
+        uses: actions/attest-build-provenance@1c608d11d69870c2092266b3f9a6f3abbf17002c # v2.2.0
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: llminfer-macos-arm64
+          path: dist/*
+
+  package-windows-x64:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup MSVC & Ninja
+        uses: ilammy/msvc-dev-cmd@0b58f2203121417d9d1c2e6f1e68f3c6a2736d7c # v1.13.0
+
+      - name: Build, Test & Package Windows x64 (CPU)
+        shell: pwsh
+        run: |
+          cmake --preset windows-x64-cpu-release
+          cmake --build --preset windows-x64-cpu-release -j
+          ctest --preset windows-x64-cpu-release --output-on-failure
+          .\scripts\package_windows.ps1 -Gpu cpu
+
+      - name: Upload Windows Release Artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: llminfer-windows-x64
+          path: dist/*
