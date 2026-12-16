@@ -52,7 +52,7 @@ private struct LocalTokenizerLoader: MLXLMCommon.TokenizerLoader {
 // All diagnostics go strictly to stderr so stdout carries only IPC frames.
 
 private let kProtocolVersion = 1
-private let kWorkerVersion = "0.1.0-mlx-swift-lm-3.33.0"
+private let kWorkerVersion = "0.2.0-mlx-swift-lm-3.33.0"
 private let kMaxFrameBytes = 16 * 1024 * 1024
 
 private func logStderr(_ msg: String) {
