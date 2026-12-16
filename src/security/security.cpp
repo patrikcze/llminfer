@@ -7,10 +7,6 @@
 #include <filesystem>
 #include <fstream>
 
-#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
-#include <openssl/crypto.h>
-#endif
-
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
@@ -30,15 +26,11 @@ bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
         return false;
     }
     if (a.empty()) return true;
-#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
-    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
-#else
     volatile unsigned char diff = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         diff = static_cast<unsigned char>(diff | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
     }
     return diff == 0;
-#endif
 }
 
 bool is_loopback_host(std::string_view host) noexcept {

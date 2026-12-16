@@ -19,7 +19,9 @@
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/security.hpp"
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
 #include "llminfer/server.hpp"
+#endif
 #include "llminfer/utf8.hpp"
 #include "llminfer/version.hpp"
 
@@ -34,16 +36,20 @@ namespace {
 
 std::atomic<bool> g_sigint_received{false};
 std::atomic<std::atomic<bool>*> g_active_cancel_flag{nullptr};
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
 std::atomic<ApiServer*> g_active_server{nullptr};
+#endif
 
 void handle_signal(int /*sig*/) {
     g_sigint_received.store(true, std::memory_order_release);
     if (auto* f = g_active_cancel_flag.load(std::memory_order_acquire)) {
         f->store(true, std::memory_order_release);
     }
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
     if (auto* srv = g_active_server.load(std::memory_order_acquire)) {
         srv->stop();
     }
+#endif
 }
 
 void install_signal_handlers() {
@@ -1057,6 +1063,12 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
 int cmd_serve(AppConfig cfg, const std::string& host_opt, uint16_t port_opt, bool host_set, bool port_set,
               const std::string& auth_opt, bool auth_set, const std::string& key_file_opt,
               const std::string& tls_cert, const std::string& tls_key, bool metrics_flag) {
+#if !defined(LLMINFER_ENABLE_SERVER) || !LLMINFER_ENABLE_SERVER
+    (void)cfg; (void)host_opt; (void)port_opt; (void)host_set; (void)port_set;
+    (void)auth_opt; (void)auth_set; (void)key_file_opt; (void)tls_cert; (void)tls_key; (void)metrics_flag;
+    std::cerr << "Error: REST API server was disabled at build time (-DLLMINFER_BUILD_SERVER=OFF)\n";
+    return 2;
+#else
     if (host_set) cfg.server.host = host_opt;
     if (port_set) cfg.server.port = port_opt;
     if (auth_set) cfg.security.authentication = auth_opt;
@@ -1093,6 +1105,7 @@ int cmd_serve(AppConfig cfg, const std::string& host_opt, uint16_t port_opt, boo
         return 1;
     }
     return 0;
+#endif
 }
 
 } // namespace

@@ -34,14 +34,14 @@ namespace llminfer {
 
 namespace {
 
+#if defined(__APPLE__) && defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX
+
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kMaxIpcFrameBytes = 16U * 1024U * 1024U; // 16 MiB hard cap
 constexpr int kStartupTimeoutMs = 15000;
 constexpr int kControlTimeoutMs = 30000;
 constexpr int kLoadTimeoutMs = 300000;
-
-#if defined(__APPLE__) && defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX
 
 std::string find_worker_binary(const std::string& explicit_path) {
     std::error_code ec;

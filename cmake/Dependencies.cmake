@@ -15,14 +15,16 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 
-# 1. CLI11
-FetchContent_Declare(
-    cli11
-    URL "https://github.com/CLIUtils/CLI11/archive/${LLMINFER_CLI11_COMMIT}.tar.gz"
-)
-set(CLI11_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(CLI11_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(CLI11_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+# 1. CLI11 (only when building CLI)
+if(LLMINFER_BUILD_CLI)
+    FetchContent_Declare(
+        cli11
+        URL "https://github.com/CLIUtils/CLI11/archive/${LLMINFER_CLI11_COMMIT}.tar.gz"
+    )
+    set(CLI11_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(CLI11_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(CLI11_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+endif()
 
 # 2. nlohmann/json
 FetchContent_Declare(
@@ -49,19 +51,28 @@ FetchContent_Declare(
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
-# 5. cpp-httplib
-FetchContent_Declare(
-    httplib
-    URL "https://github.com/yhirose/cpp-httplib/archive/${LLMINFER_HTTPLIB_COMMIT}.tar.gz"
-)
-set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
-set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
-set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
-set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
-set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
-set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+# 5. cpp-httplib (only when building HTTP/HTTPS server)
+if(LLMINFER_BUILD_SERVER)
+    FetchContent_Declare(
+        httplib
+        URL "https://github.com/yhirose/cpp-httplib/archive/${LLMINFER_HTTPLIB_COMMIT}.tar.gz"
+    )
+    set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
+    set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
+    set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+    set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+    set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+    set(HTTPLIB_USE_ZSTD_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+endif()
 
-FetchContent_MakeAvailable(cli11 nlohmann_json spdlog tomlplusplus httplib)
+set(_LLMINFER_FETCH_DEPS nlohmann_json spdlog tomlplusplus)
+if(LLMINFER_BUILD_CLI)
+    list(APPEND _LLMINFER_FETCH_DEPS cli11)
+endif()
+if(LLMINFER_BUILD_SERVER)
+    list(APPEND _LLMINFER_FETCH_DEPS httplib)
+endif()
+FetchContent_MakeAvailable(${_LLMINFER_FETCH_DEPS})
 
 # 6. llama.cpp
 if(LLMINFER_USE_SYSTEM_LLAMA)
@@ -91,8 +102,8 @@ else()
     FetchContent_MakeAvailable(llama_cpp)
 endif()
 
-# 7. OpenSSL (for HTTPS TLS 1.2/1.3 and constant-time crypto helpers)
-if(LLMINFER_ENABLE_TLS)
+# 7. OpenSSL (for HTTPS TLS 1.2/1.3 server transport; excluded from core-only builds)
+if(LLMINFER_ENABLE_TLS AND LLMINFER_BUILD_SERVER)
     option(LLMINFER_STATIC_OPENSSL "Statically link OpenSSL for self-contained binaries (macOS)" ON)
     if(LLMINFER_STATIC_OPENSSL AND APPLE)
         set(OPENSSL_USE_STATIC_LIBS TRUE)
