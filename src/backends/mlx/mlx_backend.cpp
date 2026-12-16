@@ -1,0 +1,736 @@
+#include "mlx_backend.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "llminfer/hardware.hpp"
+#include "llminfer/logging.hpp"
+#include "llminfer/model_manager.hpp"
+#include "llminfer/utf8.hpp"
+#include "llminfer/version.hpp"
+
+#if defined(__APPLE__)
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <poll.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace llminfer {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr uint32_t kMaxIpcFrameBytes = 16U * 1024U * 1024U; // 16 MiB hard cap
+constexpr int kStartupTimeoutMs = 15000;
+constexpr int kControlTimeoutMs = 30000;
+constexpr int kLoadTimeoutMs = 300000;
+
+#if defined(__APPLE__) && defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX
+
+std::string find_worker_binary(const std::string& explicit_path) {
+    std::error_code ec;
+    if (!explicit_path.empty()) {
+        if (fs::exists(explicit_path, ec) && fs::is_regular_file(explicit_path, ec)) {
+            return fs::weakly_canonical(explicit_path, ec).string();
+        }
+        return {};
+    }
+
+    // Look next to the currently running `llminfer` binary first (trusted controlled location)
+    char exe_buf[4096];
+    uint32_t sz = sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &sz) == 0) {
+        fs::path exe_dir = fs::weakly_canonical(fs::path(exe_buf), ec).parent_path();
+        std::vector<fs::path> candidates = {
+            exe_dir / "llminfer-mlx-worker",
+            exe_dir.parent_path() / "llminfer-mlx-worker",
+            exe_dir.parent_path() / "libexec" / "llminfer-mlx-worker",
+            exe_dir.parent_path() / "bin" / "llminfer-mlx-worker",
+            exe_dir / ".." / ".." / "workers" / "mlx" / ".build" / "release" / "llminfer-mlx-worker",
+            exe_dir / ".." / ".." / "workers" / "mlx" / ".build" / "debug" / "llminfer-mlx-worker",
+        };
+        for (const auto& cand : candidates) {
+            if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec) && access(cand.c_str(), X_OK) == 0) {
+                return fs::weakly_canonical(cand, ec).string();
+            }
+        }
+    }
+
+    // Fallback to workspace-local release build if running from source tree
+    for (const char* rel : {"workers/mlx/.build/xcode/Build/Products/Release/llminfer-mlx-worker",
+                            "workers/mlx/.build/release/llminfer-mlx-worker",
+                            "workers/mlx/.build/debug/llminfer-mlx-worker"}) {
+        fs::path p(rel);
+        if (fs::exists(p, ec) && fs::is_regular_file(p, ec) && access(p.c_str(), X_OK) == 0) {
+            return fs::weakly_canonical(p, ec).string();
+        }
+    }
+    return {};
+}
+
+class PipeIpcClient {
+public:
+    explicit PipeIpcClient(std::string worker_path) : worker_path_(std::move(worker_path)) {}
+    ~PipeIpcClient() { stop(); }
+
+    bool is_alive() const noexcept { return pid_ > 0 && tx_fd_ >= 0 && rx_fd_ >= 0; }
+    const std::string& worker_path() const noexcept { return worker_path_; }
+    const std::string& worker_version() const noexcept { return worker_version_; }
+
+    Result<void> start() {
+        std::lock_guard<std::mutex> lock(io_mu_);
+        if (is_alive()) return Result<void>::success();
+
+        std::string bin = find_worker_binary(worker_path_);
+        if (bin.empty()) {
+            return Error::make(
+                ErrorCode::BackendInitFailed,
+                "Native MLX worker binary 'llminfer-mlx-worker' not found",
+                "Build the MLX worker (cd workers/mlx && swift build -c release) or pass --mlx-worker / LLMINFER_MLX_WORKER");
+        }
+        worker_path_ = bin;
+
+        int parent_to_child[2] = {-1, -1};
+        int child_to_parent[2] = {-1, -1};
+        if (pipe(parent_to_child) != 0 || pipe(child_to_parent) != 0) {
+            if (parent_to_child[0] >= 0) close(parent_to_child[0]);
+            if (parent_to_child[1] >= 0) close(parent_to_child[1]);
+            if (child_to_parent[0] >= 0) close(child_to_parent[0]);
+            if (child_to_parent[1] >= 0) close(child_to_parent[1]);
+            return Error::make(ErrorCode::IpcError, "Failed to create private IPC pipes for MLX worker");
+        }
+
+        // Prevent fd leaks into unrelated child processes
+        fcntl(parent_to_child[1], F_SETFD, FD_CLOEXEC);
+        fcntl(child_to_parent[0], F_SETFD, FD_CLOEXEC);
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(parent_to_child[0]); close(parent_to_child[1]);
+            close(child_to_parent[0]); close(child_to_parent[1]);
+            return Error::make(ErrorCode::BackendInitFailed, "fork() failed while launching MLX worker");
+        }
+
+        if (pid == 0) {
+            // Child process: wire stdin/stdout to private pipes; keep stderr for diagnostics
+            dup2(parent_to_child[0], STDIN_FILENO);
+            dup2(child_to_parent[1], STDOUT_FILENO);
+            close(parent_to_child[0]); close(parent_to_child[1]);
+            close(child_to_parent[0]); close(child_to_parent[1]);
+
+            const char* argv[] = {worker_path_.c_str(), "--ipc-stdio", nullptr};
+            execv(worker_path_.c_str(), const_cast<char* const*>(argv));
+            _exit(127);
+        }
+
+        // Parent process
+        close(parent_to_child[0]);
+        close(child_to_parent[1]);
+        pid_ = pid;
+        tx_fd_ = parent_to_child[1];
+        rx_fd_ = child_to_parent[0];
+
+        // Perform hello handshake with startup timeout
+        nlohmann::json hello = {
+            {"op", "hello"},
+            {"request_id", next_req_id()},
+            {"protocol_version", kMlxIpcProtocolVersion}
+        };
+        auto send_r = send_frame_locked(hello);
+        if (!send_r.ok()) {
+            stop_locked();
+            return send_r.error();
+        }
+        auto recv_r = recv_frame_locked(kStartupTimeoutMs);
+        if (!recv_r.ok()) {
+            stop_locked();
+            return Error::make(ErrorCode::BackendInitFailed,
+                               "MLX worker failed startup handshake", recv_r.error().format());
+        }
+        const auto& ack = recv_r.value();
+        if (ack.value("op", "") != "hello_ack" ||
+            ack.value("protocol_version", 0) != kMlxIpcProtocolVersion) {
+            stop_locked();
+            return Error::make(ErrorCode::IpcError,
+                               "MLX worker protocol version mismatch or invalid hello_ack");
+        }
+        worker_version_ = ack.value("worker_version", "unknown");
+        return Result<void>::success();
+    }
+
+    void stop() {
+        std::lock_guard<std::mutex> lock(io_mu_);
+        stop_locked();
+    }
+
+    Result<nlohmann::json> call(const nlohmann::json& req, int timeout_ms = kControlTimeoutMs) {
+        std::lock_guard<std::mutex> lock(io_mu_);
+        if (!is_alive()) {
+            return Error::make(ErrorCode::WorkerCrashed, "MLX worker is not running");
+        }
+        auto sr = send_frame_locked(req);
+        if (!sr.ok()) {
+            stop_locked();
+            return sr.error();
+        }
+        auto rr = recv_frame_locked(timeout_ms);
+        if (!rr.ok()) {
+            if (rr.error().code == ErrorCode::WorkerCrashed || rr.error().code == ErrorCode::IpcError) {
+                stop_locked();
+            }
+            return rr.error();
+        }
+        const auto& resp = rr.value();
+        if (resp.value("op", "") == "error") {
+            return Error::make(
+                ErrorCode::InferenceFailed,
+                resp.value("message", "MLX worker error"),
+                resp.value("detail", ""));
+        }
+        return resp;
+    }
+
+    // Streaming RPC supporting cooperative cancel frame dispatch
+    Result<nlohmann::json> call_streaming(
+        const nlohmann::json& req,
+        const CancelToken& cancel,
+        const std::function<bool(const nlohmann::json&)>& on_chunk) {
+        std::lock_guard<std::mutex> lock(io_mu_);
+        if (!is_alive()) {
+            return Error::make(ErrorCode::WorkerCrashed, "MLX worker is not running");
+        }
+        const uint64_t req_id = req.value("request_id", 0ULL);
+        auto sr = send_frame_locked(req);
+        if (!sr.ok()) {
+            stop_locked();
+            return sr.error();
+        }
+
+        bool cancel_sent = false;
+        while (true) {
+            if (cancel.is_cancelled() && !cancel_sent) {
+                nlohmann::json cancel_msg = {
+                    {"op", "cancel"},
+                    {"request_id", req_id}
+                };
+                send_frame_locked(cancel_msg);
+                cancel_sent = true;
+            }
+
+            auto rr = recv_frame_locked(250); // 250ms poll slices for prompt cancellation
+            if (!rr.ok()) {
+                if (rr.error().code == ErrorCode::Timeout) {
+                    continue;
+                }
+                stop_locked();
+                return rr.error();
+            }
+            const auto& msg = rr.value();
+            const std::string op = msg.value("op", "");
+            if (op == "token" || op == "delta") {
+                if (on_chunk && !on_chunk(msg)) {
+                    if (!cancel_sent) {
+                        nlohmann::json cancel_msg = {{"op", "cancel"}, {"request_id", req_id}};
+                        send_frame_locked(cancel_msg);
+                        cancel_sent = true;
+                    }
+                }
+                continue;
+            }
+            if (op == "done" || op == "cancelled") {
+                return msg;
+            }
+            if (op == "error") {
+                return Error::make(
+                    ErrorCode::InferenceFailed,
+                    msg.value("message", "MLX generation error"),
+                    msg.value("detail", ""));
+            }
+        }
+    }
+
+    uint64_t next_req_id() noexcept {
+        return req_seq_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+private:
+    Result<void> write_all(int fd, const uint8_t* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            ssize_t n = write(fd, data + sent, len - sent);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return Error::make(ErrorCode::WorkerCrashed, "Broken pipe writing to MLX worker");
+            }
+            if (n == 0) return Error::make(ErrorCode::WorkerCrashed, "EOF writing to MLX worker");
+            sent += static_cast<size_t>(n);
+        }
+        return Result<void>::success();
+    }
+
+    Result<void> read_exact(int fd, uint8_t* buf, size_t len, int timeout_ms) {
+        size_t got = 0;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (got < len) {
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            if (rem <= 0) {
+                return Error::make(ErrorCode::Timeout, "Timed out waiting for MLX worker IPC frame");
+            }
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = poll(&pfd, 1, static_cast<int>(rem));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return Error::make(ErrorCode::IpcError, "poll() error reading MLX worker pipe");
+            }
+            if (pr == 0) {
+                return Error::make(ErrorCode::Timeout, "Timed out waiting for MLX worker response");
+            }
+            ssize_t n = read(fd, buf + got, len - got);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return Error::make(ErrorCode::WorkerCrashed, "read() error on MLX worker pipe");
+            }
+            if (n == 0) {
+                return Error::make(ErrorCode::WorkerCrashed, "MLX worker closed IPC pipe unexpectedly (possible crash)");
+            }
+            got += static_cast<size_t>(n);
+        }
+        return Result<void>::success();
+    }
+
+    Result<void> send_frame_locked(const nlohmann::json& j) {
+        const std::string payload = j.dump();
+        if (payload.size() > kMaxIpcFrameBytes) {
+            return Error::make(ErrorCode::PayloadTooLarge, "IPC message exceeds 16 MiB limit");
+        }
+        uint32_t net_len = htonl(static_cast<uint32_t>(payload.size()));
+        auto r1 = write_all(tx_fd_, reinterpret_cast<const uint8_t*>(&net_len), 4);
+        if (!r1.ok()) return r1;
+        return write_all(tx_fd_, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+    }
+
+    Result<nlohmann::json> recv_frame_locked(int timeout_ms) {
+        uint32_t net_len = 0;
+        auto r1 = read_exact(rx_fd_, reinterpret_cast<uint8_t*>(&net_len), 4, timeout_ms);
+        if (!r1.ok()) return r1.error();
+        const uint32_t len = ntohl(net_len);
+        if (len == 0 || len > kMaxIpcFrameBytes) {
+            return Error::make(ErrorCode::IpcError,
+                               "Invalid MLX IPC frame length: " + std::to_string(len));
+        }
+        std::string payload(len, '\0');
+        auto r2 = read_exact(rx_fd_, reinterpret_cast<uint8_t*>(payload.data()), len, std::max(timeout_ms, 5000));
+        if (!r2.ok()) return r2.error();
+        try {
+            return nlohmann::json::parse(payload);
+        } catch (const std::exception& e) {
+            return Error::make(ErrorCode::IpcError, "Malformed JSON frame from MLX worker", e.what());
+        }
+    }
+
+    void stop_locked() {
+        if (tx_fd_ >= 0 && pid_ > 0) {
+            nlohmann::json bye = {{"op", "shutdown"}, {"request_id", next_req_id()}};
+            send_frame_locked(bye);
+        }
+        if (tx_fd_ >= 0) { close(tx_fd_); tx_fd_ = -1; }
+        if (rx_fd_ >= 0) { close(rx_fd_); rx_fd_ = -1; }
+        if (pid_ > 0) {
+            int status = 0;
+            bool exited = false;
+            for (int i = 0; i < 20; ++i) {
+                pid_t r = waitpid(pid_, &status, WNOHANG);
+                if (r == pid_ || r < 0) { exited = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!exited) {
+                kill(pid_, SIGTERM);
+                for (int i = 0; i < 20; ++i) {
+                    pid_t r = waitpid(pid_, &status, WNOHANG);
+                    if (r == pid_ || r < 0) { exited = true; break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+            if (!exited) {
+                kill(pid_, SIGKILL);
+                waitpid(pid_, &status, 0);
+            }
+            pid_ = -1;
+        }
+    }
+
+    std::string worker_path_;
+    std::string worker_version_;
+    pid_t pid_ = -1;
+    int tx_fd_ = -1;
+    int rx_fd_ = -1;
+    std::mutex io_mu_;
+    std::atomic<uint64_t> req_seq_{1};
+};
+
+class MlxSession final : public InferenceSession {
+public:
+    MlxSession(PipeIpcClient* client, ModelMetadata meta, ModelLoadOptions opts)
+        : client_(client), meta_(std::move(meta)), opts_(std::move(opts)) {
+        ctx_capacity_ = (opts_.context_size > 0)
+                            ? opts_.context_size
+                            : (meta_.context_length > 0 ? std::min<uint32_t>(meta_.context_length, 32768) : 8192);
+    }
+
+    Result<std::vector<int32_t>> tokenize(
+        const std::string& text, bool add_special, bool /*parse_special*/) override {
+        auto r = client_->call({
+            {"op", "tokenize"},
+            {"request_id", client_->next_req_id()},
+            {"text", text},
+            {"add_special", add_special}
+        });
+        if (!r.ok()) return r.error();
+        std::vector<int32_t> toks;
+        if (r.value().contains("tokens") && r.value()["tokens"].is_array()) {
+            toks = r.value()["tokens"].get<std::vector<int32_t>>();
+        }
+        return toks;
+    }
+
+    Result<std::string> detokenize(const std::vector<int32_t>& tokens, bool remove_special) override {
+        auto r = client_->call({
+            {"op", "detokenize"},
+            {"request_id", client_->next_req_id()},
+            {"tokens", tokens},
+            {"remove_special", remove_special}
+        });
+        if (!r.ok()) return r.error();
+        return r.value().value("text", "");
+    }
+
+    Result<std::string> apply_chat_template(
+        const std::vector<Message>& messages,
+        bool add_generation_prompt,
+        const std::string& override_template) override {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& m : messages) {
+            arr.push_back({
+                {"role", m.role == Role::Developer ? "system" : role_name(m.role)},
+                {"content", m.content}
+            });
+        }
+        auto r = client_->call({
+            {"op", "apply_chat_template"},
+            {"request_id", client_->next_req_id()},
+            {"messages", arr},
+            {"add_generation_prompt", add_generation_prompt},
+            {"override_template", override_template}
+        });
+        if (!r.ok()) return r.error();
+        return r.value().value("prompt", "");
+    }
+
+    Result<GenerationResult> generate_prompt(
+        const std::string& formatted_prompt,
+        const SamplingParams& sampling,
+        const CancelToken& cancel,
+        const StreamCallback& on_event,
+        const std::string& /*boundary_id*/) override {
+
+        const auto t_start = Clock::now();
+        nlohmann::json req = {
+            {"op", "generate"},
+            {"request_id", client_->next_req_id()},
+            {"prompt", formatted_prompt},
+            {"max_tokens", sampling.max_tokens},
+            {"temperature", sampling.temperature},
+            {"top_p", sampling.top_p},
+            {"top_k", sampling.top_k},
+            {"min_p", sampling.min_p},
+            {"repeat_penalty", sampling.repeat_penalty},
+            {"stop_sequences", sampling.stop_sequences},
+            {"context_limit", ctx_capacity_}
+        };
+        if (sampling.seed.has_value()) req["seed"] = *sampling.seed;
+
+        std::string full_text;
+        double ttft_ms = 0.0;
+        bool got_first = false;
+
+        auto r = client_->call_streaming(req, cancel, [&](const nlohmann::json& chunk) -> bool {
+            const std::string delta = chunk.value("text", "");
+            if (!got_first) {
+                ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                got_first = true;
+            }
+            full_text += delta;
+            if (on_event && !delta.empty()) {
+                GenerationEvent ev;
+                ev.type = GenerationEventType::TextDelta;
+                ev.text = delta;
+                return on_event(ev);
+            }
+            return true;
+        });
+        if (!r.ok()) return r.error();
+
+        const auto& done = r.value();
+        if (done.value("op", "") == "cancelled") {
+            return Error::make(ErrorCode::Cancelled, "MLX generation cancelled");
+        }
+
+        const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        GenerationResult out;
+        out.model = meta_.alias.empty() ? meta_.id : meta_.alias;
+        out.backend_name = "mlx";
+        out.text = std::move(full_text);
+
+        const std::string fr = done.value("finish_reason", "stop");
+        if (fr == "length") out.finish_reason = FinishReason::Length;
+        else if (fr == "cancelled") out.finish_reason = FinishReason::Cancelled;
+        else out.finish_reason = FinishReason::Stop;
+        out.stop_sequence_matched = done.value("stop_sequence", "");
+
+        out.usage.prompt_tokens = done.value("prompt_tokens", 0U);
+        out.usage.completion_tokens = done.value("completion_tokens", 0U);
+        out.usage.total_tokens = out.usage.prompt_tokens + out.usage.completion_tokens;
+        context_used_ = out.usage.total_tokens;
+
+        out.metrics.ttft_ms = got_first ? ttft_ms : total_ms;
+        out.metrics.prompt_eval_ms = done.value("prompt_eval_ms", 0.0);
+        out.metrics.generation_ms = done.value("generation_ms", 0.0);
+        out.metrics.total_ms = total_ms;
+        out.metrics.prompt_tok_per_sec = done.value("prompt_tok_per_sec", 0.0);
+        out.metrics.gen_tok_per_sec = done.value("gen_tok_per_sec", 0.0);
+        out.metrics.rss_bytes = current_process_rss_bytes();
+        out.metrics.vram_bytes = done.value("active_memory_bytes", 0ULL);
+        return out;
+    }
+
+    Result<EmbeddingResult> embed(const std::vector<std::string>&, const CancelToken&) override {
+        return Error::make(ErrorCode::UnsupportedFeature,
+                           "Embeddings are not supported by the native MLX LLM backend");
+    }
+
+    Result<void> reset_context() override {
+        context_used_ = 0;
+        return Result<void>::success();
+    }
+
+    uint32_t context_capacity() const override { return ctx_capacity_; }
+    uint32_t context_used() const override { return context_used_; }
+
+    SessionMemoryStats memory_stats() const override {
+        SessionMemoryStats s;
+        s.model_bytes = meta_.file_size_bytes;
+        s.total_rss_bytes = current_process_rss_bytes();
+        s.context_used_tokens = context_used_;
+        s.context_capacity_tokens = ctx_capacity_;
+        return s;
+    }
+
+private:
+    PipeIpcClient* client_;
+    ModelMetadata meta_;
+    ModelLoadOptions opts_;
+    uint32_t ctx_capacity_ = 8192;
+    uint32_t context_used_ = 0;
+};
+
+class MlxBackend final : public InferenceBackend {
+public:
+    explicit MlxBackend(std::string worker_path)
+        : explicit_worker_path_(std::move(worker_path)),
+          client_(std::make_unique<PipeIpcClient>(explicit_worker_path_)) {}
+
+    ~MlxBackend() override { shutdown(); }
+
+    BackendType type() const noexcept override { return BackendType::MLX; }
+    std::string name() const override { return "mlx"; }
+
+    Result<void> initialize() override {
+        return client_->start();
+    }
+
+    void shutdown() override {
+        if (client_) {
+            if (model_loaded_ && client_->is_alive()) {
+                unload_model();
+            }
+            client_->stop();
+        }
+        model_loaded_ = false;
+        loaded_meta_.reset();
+    }
+
+    std::vector<DeviceInfo> discover_devices() const override {
+        std::vector<DeviceInfo> devs;
+        DeviceInfo d;
+        d.id = "mlx-metal-0";
+        d.name = "Apple Silicon Metal (MLX)";
+        d.vendor = "Apple";
+        d.backend = "MLX";
+        d.type = "gpu";
+        d.unified_memory = true;
+        devs.push_back(std::move(d));
+        return devs;
+    }
+
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities c;
+        c.backend_name = "mlx (mlx-swift-lm worker)";
+        c.backend_version = client_->is_alive() ? client_->worker_version() : "lazy-unstarted";
+        c.available = !find_worker_binary(explicit_worker_path_).empty();
+        c.supports_streaming = true;
+        c.supports_gpu_offload = true;
+        c.supports_multi_gpu = false;
+        c.supports_mmap = true;
+        c.supports_mlock = false;
+        c.supports_flash_attention = true;
+        c.supports_kv_quantization = false;
+        c.supports_context_shift = false;
+        c.supports_grammar = false;
+        c.supports_tool_calling = true;
+        c.supports_embeddings = false;
+        c.supports_cancellation = true;
+        c.max_parallel_sessions = 1;
+        if (c.available) {
+            c.supported_devices.push_back("mlx-metal-0 (Apple Silicon Unified Memory)");
+        }
+        return c;
+    }
+
+    Result<ModelMetadata> inspect_model(const std::string& path) const override {
+        return inspect_mlx_directory(path);
+    }
+
+    Result<MemoryEstimate> estimate_memory(
+        const ModelMetadata& meta,
+        const ModelLoadOptions& opts,
+        uint32_t parallel_sessions) const override {
+        return estimate_model_memory(meta, opts, parallel_sessions);
+    }
+
+    Result<ModelMetadata> load_model(
+        const std::string& path,
+        const ModelLoadOptions& /*opts*/) override {
+        auto meta_res = inspect_mlx_directory(path);
+        if (!meta_res.ok()) return meta_res.error();
+
+        if (!client_->is_alive()) {
+            auto r = client_->start();
+            if (!r.ok()) return r.error();
+        }
+
+        const auto t0 = Clock::now();
+        auto r = client_->call({
+            {"op", "load_model"},
+            {"request_id", client_->next_req_id()},
+            {"path", meta_res.value().path}
+        }, kLoadTimeoutMs);
+        last_load_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!r.ok()) return r.error();
+
+        model_loaded_ = true;
+        loaded_meta_ = meta_res.value();
+        return *loaded_meta_;
+    }
+
+    Result<void> unload_model() override {
+        if (model_loaded_ && client_ && client_->is_alive()) {
+            client_->call({
+                {"op", "unload_model"},
+                {"request_id", client_->next_req_id()}
+            });
+        }
+        model_loaded_ = false;
+        loaded_meta_.reset();
+        return Result<void>::success();
+    }
+
+    bool is_model_loaded() const override { return model_loaded_ && client_ && client_->is_alive(); }
+    const ModelMetadata* loaded_model_metadata() const override {
+        return loaded_meta_.has_value() ? &(*loaded_meta_) : nullptr;
+    }
+    double last_model_load_ms() const override { return last_load_ms_; }
+
+    Result<std::unique_ptr<InferenceSession>> create_session(const ModelLoadOptions& opts) override {
+        if (!is_model_loaded() || !loaded_meta_) {
+            return Error::make(ErrorCode::SessionCreateFailed, "No MLX model is currently loaded");
+        }
+        return std::unique_ptr<InferenceSession>(new MlxSession(client_.get(), *loaded_meta_, opts));
+    }
+
+private:
+    std::string explicit_worker_path_;
+    std::unique_ptr<PipeIpcClient> client_;
+    bool model_loaded_ = false;
+    std::optional<ModelMetadata> loaded_meta_;
+    double last_load_ms_ = 0.0;
+};
+
+#else
+
+class UnavailableMlxBackend final : public InferenceBackend {
+public:
+    BackendType type() const noexcept override { return BackendType::MLX; }
+    std::string name() const override { return "mlx"; }
+    Result<void> initialize() override {
+        return Error::make(ErrorCode::UnsupportedBackend,
+                           "MLX backend is only available on Apple Silicon macOS builds with LLMINFER_ENABLE_MLX=ON");
+    }
+    void shutdown() override {}
+    std::vector<DeviceInfo> discover_devices() const override { return {}; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities c;
+        c.backend_name = "mlx (unavailable on this build/platform)";
+        c.available = false;
+        return c;
+    }
+    Result<ModelMetadata> inspect_model(const std::string& path) const override {
+        return inspect_mlx_directory(path);
+    }
+    Result<MemoryEstimate> estimate_memory(
+        const ModelMetadata& meta, const ModelLoadOptions& opts, uint32_t parallel_sessions) const override {
+        return estimate_model_memory(meta, opts, parallel_sessions);
+    }
+    Result<ModelMetadata> load_model(const std::string&, const ModelLoadOptions&) override {
+        return Error::make(ErrorCode::UnsupportedBackend, "MLX backend is unavailable in this build");
+    }
+    Result<void> unload_model() override { return Result<void>::success(); }
+    bool is_model_loaded() const override { return false; }
+    const ModelMetadata* loaded_model_metadata() const override { return nullptr; }
+    double last_model_load_ms() const override { return 0.0; }
+    Result<std::unique_ptr<InferenceSession>> create_session(const ModelLoadOptions&) override {
+        return Error::make(ErrorCode::UnsupportedBackend, "MLX backend is unavailable in this build");
+    }
+};
+
+#endif
+
+} // namespace
+
+std::unique_ptr<InferenceBackend> create_mlx_backend(const std::string& explicit_worker_path) {
+#if defined(__APPLE__) && defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX
+    return std::make_unique<MlxBackend>(explicit_worker_path);
+#else
+    (void)explicit_worker_path;
+    return std::make_unique<UnavailableMlxBackend>();
+#endif
+}
+
+} // namespace llminfer

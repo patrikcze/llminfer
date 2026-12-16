@@ -1,0 +1,920 @@
+#include "gguf_backend.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <random>
+#include <thread>
+
+#include <ggml-backend.h>
+#include <llama.h>
+
+#include "llminfer/context_manager.hpp"
+#include "llminfer/hardware.hpp"
+#include "llminfer/logging.hpp"
+#include "llminfer/model_manager.hpp"
+#include "llminfer/utf8.hpp"
+
+namespace llminfer {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void llama_log_bridge(enum ggml_log_level level, const char* text, void* /*user_data*/) {
+    if (!text) return;
+    std::string msg(text);
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+    if (msg.empty()) return;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        log_debug("[llama.cpp error] " + msg);
+    } else {
+        log_debug("[llama.cpp] " + msg);
+    }
+}
+
+bool abort_callback_fn(void* data) {
+    if (!data) return false;
+    const auto* flag = static_cast<const std::atomic<bool>*>(data);
+    return flag->load(std::memory_order_acquire);
+}
+
+ggml_type parse_kv_ggml_type(const std::string& s) {
+    if (s == "f32") return GGML_TYPE_F32;
+    if (s == "bf16") return GGML_TYPE_BF16;
+    if (s == "q8_0") return GGML_TYPE_Q8_0;
+    if (s == "q4_0") return GGML_TYPE_Q4_0;
+    if (s == "q4_1") return GGML_TYPE_Q4_1;
+    if (s == "q5_0") return GGML_TYPE_Q5_0;
+    if (s == "q5_1") return GGML_TYPE_Q5_1;
+    return GGML_TYPE_F16;
+}
+
+std::string dev_type_str(enum ggml_backend_dev_type t) {
+    switch (t) {
+        case GGML_BACKEND_DEVICE_TYPE_CPU:   return "cpu";
+        case GGML_BACKEND_DEVICE_TYPE_GPU:   return "gpu";
+        case GGML_BACKEND_DEVICE_TYPE_IGPU:  return "igpu";
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL: return "accel";
+        default: return "unknown";
+    }
+    return "unknown";
+}
+
+struct ModelDeleter {
+    void operator()(llama_model* m) const noexcept {
+        if (m) llama_model_free(m);
+    }
+};
+
+struct ContextDeleter {
+    void operator()(llama_context* c) const noexcept {
+        if (c) llama_free(c);
+    }
+};
+
+struct BatchExtDeleter {
+    void operator()(llama_batch_ext* b) const noexcept {
+        if (b) llama_batch_ext_free(b);
+    }
+};
+
+struct SamplerDeleter {
+    void operator()(llama_sampler* s) const noexcept {
+        if (s) llama_sampler_free(s);
+    }
+};
+
+class GgufSession final : public InferenceSession {
+public:
+    GgufSession(
+        llama_model* model,
+        ModelMetadata metadata,
+        ModelLoadOptions opts,
+        std::unique_ptr<llama_context, ContextDeleter> ctx,
+        std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch)
+        : model_(model),
+          vocab_(llama_model_get_vocab(model)),
+          metadata_(std::move(metadata)),
+          opts_(std::move(opts)),
+          ctx_(std::move(ctx)),
+          batch_(std::move(batch)) {}
+
+    Result<std::vector<int32_t>> tokenize(
+        const std::string& text, bool add_special, bool parse_special) override {
+        if (!vocab_) return Error::make(ErrorCode::InternalError, "Vocabulary not initialized");
+        if (text.size() > static_cast<size_t>(INT32_MAX / 2)) {
+            return Error::make(ErrorCode::InvalidArgument, "Input text too large to tokenize");
+        }
+        int32_t n = llama_tokenize(
+            vocab_, text.data(), static_cast<int32_t>(text.size()),
+            nullptr, 0, add_special, parse_special);
+        if (n == INT32_MIN) {
+            return Error::make(ErrorCode::InvalidArgument, "Tokenization size overflow");
+        }
+        const int32_t needed = (n < 0) ? -n : n;
+        std::vector<llama_token> toks(static_cast<size_t>(needed));
+        int32_t actual = llama_tokenize(
+            vocab_, text.data(), static_cast<int32_t>(text.size()),
+            toks.data(), needed, add_special, parse_special);
+        if (actual < 0) {
+            return Error::make(ErrorCode::InternalError, "Tokenization failed");
+        }
+        toks.resize(static_cast<size_t>(actual));
+        return std::vector<int32_t>(toks.begin(), toks.end());
+    }
+
+    Result<std::string> detokenize(
+        const std::vector<int32_t>& tokens, bool remove_special) override {
+        if (!vocab_) return Error::make(ErrorCode::InternalError, "Vocabulary not initialized");
+        if (tokens.empty()) return std::string{};
+        int32_t cap = static_cast<int32_t>(std::min<size_t>(tokens.size() * 8 + 64, 16 * 1024 * 1024));
+        std::string buf(static_cast<size_t>(cap), '\0');
+        int32_t n = llama_detokenize(
+            vocab_, tokens.data(), static_cast<int32_t>(tokens.size()),
+            buf.data(), cap, remove_special, false);
+        if (n < 0) {
+            const int32_t needed = -n;
+            if (needed > 64 * 1024 * 1024) {
+                return Error::make(ErrorCode::InternalError, "Detokenized text exceeds safety bound");
+            }
+            buf.resize(static_cast<size_t>(needed));
+            n = llama_detokenize(
+                vocab_, tokens.data(), static_cast<int32_t>(tokens.size()),
+                buf.data(), needed, remove_special, false);
+            if (n < 0) return Error::make(ErrorCode::InternalError, "Detokenization failed");
+        }
+        buf.resize(static_cast<size_t>(n));
+        return buf;
+    }
+
+    Result<std::string> apply_chat_template(
+        const std::vector<Message>& messages,
+        bool add_generation_prompt,
+        const std::string& override_template) override {
+        const char* tmpl = override_template.empty()
+                               ? llama_model_chat_template(model_, nullptr)
+                               : override_template.c_str();
+        if (!tmpl || *tmpl == '\0') {
+            return Error::make(ErrorCode::UnsupportedFeature,
+                               "Model does not contain an embedded GGUF chat template");
+        }
+
+        std::vector<std::string> roles;
+        std::vector<std::string> contents;
+        roles.reserve(messages.size());
+        contents.reserve(messages.size());
+        std::vector<llama_chat_message> cmsgs;
+        cmsgs.reserve(messages.size());
+
+        for (const auto& m : messages) {
+            roles.emplace_back(m.role == Role::Developer ? "system" : role_name(m.role));
+            contents.emplace_back(m.content);
+            cmsgs.push_back(llama_chat_message{roles.back().c_str(), contents.back().c_str()});
+        }
+
+        int32_t needed = llama_chat_apply_template(
+            tmpl, cmsgs.data(), cmsgs.size(), add_generation_prompt, nullptr, 0);
+        if (needed < 0) {
+            return Error::make(ErrorCode::UnsupportedFeature,
+                               "llama_chat_apply_template does not support this Jinja template format");
+        }
+        std::string out(static_cast<size_t>(needed) + 1, '\0');
+        int32_t written = llama_chat_apply_template(
+            tmpl, cmsgs.data(), cmsgs.size(), add_generation_prompt,
+            out.data(), static_cast<int32_t>(out.size()));
+        if (written < 0) {
+            return Error::make(ErrorCode::InternalError, "Failed to apply GGUF chat template");
+        }
+        out.resize(static_cast<size_t>(written));
+        return out;
+    }
+
+    Result<GenerationResult> generate_prompt(
+        const std::string& formatted_prompt,
+        const SamplingParams& sampling,
+        const CancelToken& cancel,
+        const StreamCallback& on_event,
+        const std::string& boundary_id) override {
+
+        const auto t_req_start = Clock::now();
+
+        // 1. Tokenize prompt
+        auto tok_res = tokenize(formatted_prompt, true, true);
+        if (!tok_res.ok()) return tok_res.error();
+        const auto& prompt_tokens = tok_res.value();
+        if (prompt_tokens.empty()) {
+            return Error::make(ErrorCode::InvalidArgument, "Prompt tokenized to zero tokens");
+        }
+
+        const uint32_t n_ctx = llama_n_ctx(ctx_.get());
+        const uint32_t n_batch = llama_n_batch(ctx_.get());
+        llama_memory_t mem = llama_get_memory(ctx_.get());
+        const bool can_shift = mem ? llama_memory_can_shift(mem) : false;
+
+        // 2. Enforce context budget
+        ContextManager ctx_mgr(
+            static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_ctx_train(model_))),
+            n_ctx,
+            opts_.overflow_policy,
+            opts_.allow_context_shift && can_shift);
+
+        auto budget_res = ctx_mgr.check_budget(
+            static_cast<uint32_t>(prompt_tokens.size()),
+            static_cast<uint32_t>(sampling.max_tokens),
+            1);
+        if (!budget_res.ok()) return budget_res.error();
+        const uint32_t effective_max_tokens = budget_res.value().available_output_tokens;
+
+        // 3. Safe KV cache prefix reuse ONLY within same security boundary
+        CacheCompatibilityKey cur_key{
+            metadata_.id,
+            std::to_string(metadata_.vocab_size),
+            metadata_.chat_template,
+            boundary_id,
+            n_ctx
+        };
+
+        size_t common_prefix = ContextManager::compatible_prefix_length(
+            last_cache_key_, last_tokens_, cur_key, prompt_tokens);
+
+        // Keep at least 1 token to evaluate so logits for the last prompt token are always produced
+        if (common_prefix >= prompt_tokens.size()) {
+            common_prefix = prompt_tokens.size() - 1;
+        }
+
+        if (mem) {
+            if (common_prefix > 0) {
+                if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_prefix), -1)) {
+                    llama_memory_clear(mem, false);
+                    common_prefix = 0;
+                }
+            } else {
+                llama_memory_clear(mem, false);
+            }
+        }
+
+        // Attach cooperative abort callback
+        llama_set_abort_callback(ctx_.get(), abort_callback_fn, cancel.raw());
+        struct AbortCleanup {
+            llama_context* ctx;
+            ~AbortCleanup() { llama_set_abort_callback(ctx, nullptr, nullptr); }
+        } abort_guard{ctx_.get()};
+
+        // 4. Prefill prompt tokens in n_batch chunks
+        const auto t_prefill_start = Clock::now();
+        const uint32_t tokens_to_eval = static_cast<uint32_t>(prompt_tokens.size() - common_prefix);
+        for (size_t offset = common_prefix; offset < prompt_tokens.size(); offset += n_batch) {
+            if (cancel.is_cancelled()) {
+                reset_context();
+                return Error::make(ErrorCode::Cancelled, "Generation cancelled during prompt prefill");
+            }
+            const size_t chunk_end = std::min(prompt_tokens.size(), offset + static_cast<size_t>(n_batch));
+            llama_batch_ext_clear(batch_.get());
+            for (size_t i = offset; i < chunk_end; ++i) {
+                int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, prompt_tokens[i]);
+                if (idx < 0) {
+                    reset_context();
+                    return Error::make(ErrorCode::InferenceFailed, "Failed to add token to llama_batch_ext");
+                }
+                const llama_pos pos = static_cast<llama_pos>(i);
+                llama_batch_ext_set_pos(batch_.get(), idx, &pos);
+                const bool need_logits = (i + 1 == prompt_tokens.size());
+                llama_batch_ext_set_output_logits(batch_.get(), idx, need_logits);
+            }
+            const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+            if (rc == 2 || cancel.is_cancelled()) {
+                reset_context();
+                return Error::make(ErrorCode::Cancelled, "Generation aborted during prefill");
+            }
+            if (rc != 0) {
+                reset_context();
+                return Error::make(ErrorCode::InferenceFailed,
+                                   "llama_process failed during prompt prefill (rc=" + std::to_string(rc) + ")");
+            }
+        }
+        const auto t_prefill_end = Clock::now();
+        const double prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+
+        // 5. Build sampler chain
+        auto sparams = llama_sampler_chain_default_params();
+        sparams.no_perf = true;
+        std::unique_ptr<llama_sampler, SamplerDeleter> smpl(llama_sampler_chain_init(sparams));
+        if (!smpl) {
+            return Error::make(ErrorCode::InternalError, "Failed to initialize llama sampler chain");
+        }
+
+        if (!sampling.gbnf_grammar.empty()) {
+            llama_sampler* grm = llama_sampler_init_grammar(vocab_, sampling.gbnf_grammar.c_str(), "root");
+            if (!grm) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "Failed to compile GBNF grammar for structured generation");
+            }
+            llama_sampler_chain_add(smpl.get(), grm);
+        }
+
+        if (sampling.repeat_penalty != 1.0f || sampling.frequency_penalty != 0.0f || sampling.presence_penalty != 0.0f) {
+            llama_sampler_chain_add(
+                smpl.get(),
+                llama_sampler_init_penalties(
+                    llama_vocab_n_tokens(vocab_),
+                    sampling.repeat_last_n,
+                    sampling.repeat_penalty,
+                    sampling.frequency_penalty,
+                    sampling.presence_penalty));
+        }
+
+        if (sampling.temperature <= 0.0f) {
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_greedy());
+        } else {
+            if (sampling.top_k > 0) {
+                llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_k(sampling.top_k));
+            }
+            if (sampling.top_p < 1.0f) {
+                llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_p(sampling.top_p, 1));
+            }
+            if (sampling.min_p > 0.0f) {
+                llama_sampler_chain_add(smpl.get(), llama_sampler_init_min_p(sampling.min_p, 1));
+            }
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_temp(sampling.temperature));
+            uint32_t seed = sampling.seed.has_value() ? *sampling.seed : std::random_device{}();
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_dist(seed));
+        }
+
+        // 6. Autoregressive generation loop with streaming UTF-8 & stop-sequence holdback
+        size_t max_stop_len = 0;
+        for (const auto& s : sampling.stop_sequences) {
+            max_stop_len = std::max(max_stop_len, s.size());
+        }
+
+        StreamingUtf8Decoder utf8;
+        std::string full_output;
+        std::string pending_emit;
+        std::vector<int32_t> generated_tokens;
+        generated_tokens.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
+
+        FinishReason finish_reason = FinishReason::Length;
+        std::string matched_stop;
+        double ttft_ms = 0.0;
+        bool got_first_token = false;
+        llama_pos cur_pos = static_cast<llama_pos>(prompt_tokens.size());
+
+        const auto t_gen_start = Clock::now();
+        for (uint32_t step = 0; step < effective_max_tokens; ++step) {
+            if (cancel.is_cancelled()) {
+                finish_reason = FinishReason::Cancelled;
+                break;
+            }
+
+            const llama_token tok = llama_sampler_sample(smpl.get(), ctx_.get(), -1);
+            if (!got_first_token) {
+                ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_req_start).count();
+                got_first_token = true;
+            }
+
+            if (llama_vocab_is_eog(vocab_, tok)) {
+                finish_reason = FinishReason::Stop;
+                break;
+            }
+
+            generated_tokens.push_back(tok);
+
+            // Convert token to raw bytes
+            char piece_buf[256];
+            int32_t n_piece = llama_token_to_piece(vocab_, tok, piece_buf, sizeof(piece_buf), 0, false);
+            std::string raw_piece;
+            if (n_piece < 0) {
+                raw_piece.resize(static_cast<size_t>(-n_piece));
+                n_piece = llama_token_to_piece(vocab_, tok, raw_piece.data(), -n_piece, 0, false);
+                if (n_piece > 0) raw_piece.resize(static_cast<size_t>(n_piece));
+                else raw_piece.clear();
+            } else if (n_piece > 0) {
+                raw_piece.assign(piece_buf, static_cast<size_t>(n_piece));
+            }
+
+            std::string decoded = utf8.push(raw_piece);
+            pending_emit += decoded;
+
+            // Check stop sequences against pending_emit
+            bool hit_stop = false;
+            size_t earliest_pos = std::string::npos;
+            for (const auto& stop : sampling.stop_sequences) {
+                if (stop.empty()) continue;
+                size_t pos = pending_emit.find(stop);
+                if (pos != std::string::npos && (earliest_pos == std::string::npos || pos < earliest_pos)) {
+                    earliest_pos = pos;
+                    matched_stop = stop;
+                    hit_stop = true;
+                }
+            }
+
+            if (hit_stop) {
+                std::string safe_chunk = pending_emit.substr(0, earliest_pos);
+                if (!safe_chunk.empty()) {
+                    full_output += safe_chunk;
+                    if (on_event) {
+                        GenerationEvent ev;
+                        ev.type = GenerationEventType::TextDelta;
+                        ev.text = safe_chunk;
+                        if (!on_event(ev)) {
+                            finish_reason = FinishReason::Cancelled;
+                            pending_emit.clear();
+                            break;
+                        }
+                    }
+                }
+                pending_emit.clear();
+                finish_reason = FinishReason::Stop;
+                break;
+            }
+
+            // Emit characters guaranteed not to be part of a partial stop sequence
+            const size_t holdback = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
+            if (pending_emit.size() > holdback) {
+                const size_t emit_len = pending_emit.size() - holdback;
+                std::string safe_chunk = pending_emit.substr(0, emit_len);
+                pending_emit.erase(0, emit_len);
+                full_output += safe_chunk;
+                if (on_event) {
+                    GenerationEvent ev;
+                    ev.type = GenerationEventType::TextDelta;
+                    ev.text = safe_chunk;
+                    if (!on_event(ev)) {
+                        finish_reason = FinishReason::Cancelled;
+                        pending_emit.clear();
+                        break;
+                    }
+                }
+            }
+
+            // Context check before feeding next token back in
+            if (step + 1 >= effective_max_tokens) {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+            if (static_cast<uint32_t>(cur_pos) >= n_ctx) {
+                if (opts_.allow_context_shift && opts_.overflow_policy == ContextOverflowPolicy::Shift && can_shift && mem) {
+                    const llama_pos n_keep = std::min<llama_pos>(64, static_cast<llama_pos>(n_ctx / 8));
+                    const llama_pos n_discard = std::max<llama_pos>(1, (cur_pos - n_keep) / 2);
+                    llama_memory_seq_rm(mem, 0, n_keep, n_keep + n_discard);
+                    llama_memory_seq_add(mem, 0, n_keep + n_discard, cur_pos, -n_discard);
+                    cur_pos -= n_discard;
+                } else {
+                    finish_reason = FinishReason::Length;
+                    break;
+                }
+            }
+
+            // Decode newly sampled token
+            llama_batch_ext_clear(batch_.get());
+            int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, tok);
+            if (idx < 0) {
+                reset_context();
+                return Error::make(ErrorCode::InferenceFailed, "Failed to queue sampled token into batch");
+            }
+            llama_batch_ext_set_pos(batch_.get(), idx, &cur_pos);
+            llama_batch_ext_set_output_logits(batch_.get(), idx, true);
+            ++cur_pos;
+
+            const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+            if (rc == 2 || cancel.is_cancelled()) {
+                finish_reason = FinishReason::Cancelled;
+                break;
+            }
+            if (rc != 0) {
+                reset_context();
+                return Error::make(ErrorCode::InferenceFailed,
+                                   "llama_process failed during token generation (rc=" + std::to_string(rc) + ")");
+            }
+        }
+
+        // Flush remaining UTF-8 & stop-sequence holdback buffer
+        pending_emit += utf8.flush();
+        if (!pending_emit.empty() && finish_reason != FinishReason::Cancelled) {
+            full_output += pending_emit;
+            if (on_event) {
+                GenerationEvent ev;
+                ev.type = GenerationEventType::TextDelta;
+                ev.text = pending_emit;
+                on_event(ev);
+            }
+        }
+
+        const auto t_end = Clock::now();
+        const double gen_ms = std::chrono::duration<double, std::milli>(t_end - t_gen_start).count();
+        const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_req_start).count();
+
+        // Update KV cache tracking state
+        if (finish_reason == FinishReason::Cancelled) {
+            // Ensure cancelled request does not leave partial KV cache state behind
+            reset_context();
+        } else {
+            last_cache_key_ = cur_key;
+            last_tokens_ = prompt_tokens;
+            last_tokens_.insert(last_tokens_.end(), generated_tokens.begin(), generated_tokens.end());
+            context_used_ = static_cast<uint32_t>(cur_pos);
+        }
+
+        GenerationResult result;
+        result.model = metadata_.alias.empty() ? metadata_.id : metadata_.alias;
+        result.backend_name = "gguf";
+        result.text = std::move(full_output);
+        result.finish_reason = finish_reason;
+        result.stop_sequence_matched = matched_stop;
+        result.usage.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+        result.usage.completion_tokens = static_cast<uint32_t>(generated_tokens.size());
+        result.usage.total_tokens = result.usage.prompt_tokens + result.usage.completion_tokens;
+        result.usage.cached_tokens = static_cast<uint32_t>(common_prefix);
+
+        result.metrics.ttft_ms = got_first_token ? ttft_ms : total_ms;
+        result.metrics.prompt_eval_ms = prompt_eval_ms;
+        result.metrics.generation_ms = gen_ms;
+        result.metrics.total_ms = total_ms;
+        result.metrics.prompt_tok_per_sec =
+            (prompt_eval_ms > 0.0 && tokens_to_eval > 0)
+                ? (static_cast<double>(tokens_to_eval) / (prompt_eval_ms / 1000.0))
+                : 0.0;
+        result.metrics.gen_tok_per_sec =
+            (gen_ms > 0.0 && !generated_tokens.empty())
+                ? (static_cast<double>(generated_tokens.size()) / (gen_ms / 1000.0))
+                : 0.0;
+        result.metrics.rss_bytes = current_process_rss_bytes();
+
+        if (finish_reason == FinishReason::Cancelled) {
+            return Error::make(ErrorCode::Cancelled, "Generation cancelled");
+        }
+        return result;
+    }
+
+    Result<EmbeddingResult> embed(
+        const std::vector<std::string>& inputs,
+        const CancelToken& cancel) override {
+        if (!opts_.embeddings) {
+            return Error::make(ErrorCode::UnsupportedFeature,
+                               "Model session was not loaded with embeddings enabled (--embeddings)");
+        }
+        const auto t_start = Clock::now();
+        const int32_t n_embd = llama_model_n_embd(model_);
+        const uint32_t n_ctx = llama_n_ctx(ctx_.get());
+        const auto pooling = llama_pooling_type(ctx_.get());
+
+        EmbeddingResult res;
+        llama_set_embeddings(ctx_.get(), true);
+
+        for (const auto& text : inputs) {
+            if (cancel.is_cancelled()) return Error::make(ErrorCode::Cancelled, "Embedding cancelled");
+            auto toks = tokenize(text, true, true);
+            if (!toks.ok()) return toks.error();
+            if (toks.value().empty()) {
+                return Error::make(ErrorCode::InvalidArgument, "Embedding input tokenized to 0 tokens");
+            }
+            if (toks.value().size() > n_ctx) {
+                return Error::make(ErrorCode::ContextOverflow, "Embedding input exceeds context length");
+            }
+            reset_context();
+            llama_batch_ext_clear(batch_.get());
+            for (size_t i = 0; i < toks.value().size(); ++i) {
+                int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, toks.value()[i]);
+                llama_pos pos = static_cast<llama_pos>(i);
+                llama_batch_ext_set_pos(batch_.get(), idx, &pos);
+                llama_batch_ext_set_output_embd(batch_.get(), idx, true);
+            }
+            const auto ptype = llama_model_has_encoder(model_) && !llama_model_has_decoder(model_)
+                                   ? LLAMA_PROCESS_TYPE_ENCODE
+                                   : LLAMA_PROCESS_TYPE_DECODE;
+            if (llama_process(ctx_.get(), ptype, batch_.get()) != 0) {
+                return Error::make(ErrorCode::InferenceFailed, "Failed to compute embeddings");
+            }
+            const float* emb = (pooling != LLAMA_POOLING_TYPE_NONE)
+                                   ? llama_get_embeddings_seq(ctx_.get(), 0)
+                                   : llama_get_embeddings_ith(ctx_.get(), -1);
+            if (!emb) {
+                return Error::make(ErrorCode::UnsupportedFeature,
+                                   "Loaded model did not produce embedding vectors");
+            }
+            res.embeddings.emplace_back(emb, emb + n_embd);
+            res.usage.prompt_tokens += static_cast<uint32_t>(toks.value().size());
+        }
+        res.usage.total_tokens = res.usage.prompt_tokens;
+        res.metrics.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        return res;
+    }
+
+    Result<void> reset_context() override {
+        if (auto mem = llama_get_memory(ctx_.get())) {
+            llama_memory_clear(mem, false);
+        }
+        last_tokens_.clear();
+        last_cache_key_ = {};
+        context_used_ = 0;
+        return Result<void>::success();
+    }
+
+    uint32_t context_capacity() const override {
+        return ctx_ ? llama_n_ctx(ctx_.get()) : 0;
+    }
+
+    uint32_t context_used() const override {
+        return context_used_;
+    }
+
+    SessionMemoryStats memory_stats() const override {
+        SessionMemoryStats s;
+        s.model_bytes = model_ ? llama_model_size(model_) : 0;
+        s.kv_cache_bytes = ctx_ ? llama_state_get_size(ctx_.get()) : 0;
+        s.total_rss_bytes = current_process_rss_bytes();
+        s.context_used_tokens = context_used_;
+        s.context_capacity_tokens = context_capacity();
+        return s;
+    }
+
+private:
+    llama_model* model_ = nullptr;
+    const llama_vocab* vocab_ = nullptr;
+    ModelMetadata metadata_;
+    ModelLoadOptions opts_;
+    std::unique_ptr<llama_context, ContextDeleter> ctx_;
+    std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch_;
+    CacheCompatibilityKey last_cache_key_;
+    std::vector<int32_t> last_tokens_;
+    uint32_t context_used_ = 0;
+};
+
+class GgufBackend final : public InferenceBackend {
+public:
+    ~GgufBackend() override { shutdown(); }
+
+    BackendType type() const noexcept override { return BackendType::GGUF; }
+    std::string name() const override { return "gguf"; }
+
+    Result<void> initialize() override {
+        if (initialized_) return Result<void>::success();
+        llama_log_set(llama_log_bridge, nullptr);
+        llama_backend_init();
+        initialized_ = true;
+        return Result<void>::success();
+    }
+
+    void shutdown() override {
+        unload_model();
+        if (initialized_) {
+            llama_backend_free();
+            initialized_ = false;
+        }
+    }
+
+    std::vector<DeviceInfo> discover_devices() const override {
+        std::vector<DeviceInfo> devices;
+        const size_t count = ggml_backend_dev_count();
+        for (size_t i = 0; i < count; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) continue;
+            const char* dname = ggml_backend_dev_name(dev);
+            const char* desc = ggml_backend_dev_description(dev);
+            // Skip unusable/uninitialized GPU devices (e.g., restricted environments without Metal/GPU access)
+            if ((!dname || *dname == '\0') && (!desc || *desc == '\0')) continue;
+            DeviceInfo info;
+            info.id = (dname && *dname) ? dname : ("dev_" + std::to_string(i));
+            info.name = (desc && *desc) ? desc : info.id;
+            info.type = dev_type_str(ggml_backend_dev_type(dev));
+
+            std::string lower_id = info.id;
+            std::transform(lower_id.begin(), lower_id.end(), lower_id.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower_id.find("metal") != std::string::npos || lower_id.find("mtl") != std::string::npos) {
+                info.backend = "Metal";
+                info.vendor = "Apple";
+                info.unified_memory = true;
+            } else if (lower_id.find("cuda") != std::string::npos) {
+                info.backend = "CUDA";
+                info.vendor = "NVIDIA";
+            } else if (lower_id.find("vulkan") != std::string::npos) {
+                info.backend = "Vulkan";
+                info.vendor = "Vulkan";
+            } else if (lower_id.find("rocm") != std::string::npos || lower_id.find("hip") != std::string::npos) {
+                info.backend = "HIP/ROCm";
+                info.vendor = "AMD";
+            } else if (lower_id.find("sycl") != std::string::npos) {
+                info.backend = "SYCL";
+                info.vendor = "Intel";
+            } else {
+                info.backend = "CPU";
+                info.vendor = "Host";
+            }
+
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            info.memory_free_bytes = free_b;
+            info.memory_total_bytes = total_b;
+            devices.push_back(std::move(info));
+        }
+        return devices;
+    }
+
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities c;
+        c.backend_name = "gguf (llama.cpp)";
+        c.backend_version = llama_version() ? llama_version() : "unknown";
+        c.available = true;
+        c.supports_streaming = true;
+        c.supports_gpu_offload = llama_supports_gpu_offload();
+        c.supports_multi_gpu = llama_max_devices() > 1;
+        c.supports_mmap = llama_supports_mmap();
+        c.supports_mlock = llama_supports_mlock();
+        c.supports_flash_attention = true;
+        c.supports_kv_quantization = true;
+        c.supports_context_shift = true;
+        c.supports_grammar = true;
+        c.supports_tool_calling = true;
+        c.supports_embeddings = true;
+        c.supports_cancellation = true;
+        c.max_parallel_sessions = 1;
+        for (const auto& d : discover_devices()) {
+            c.supported_devices.push_back(d.id + " (" + d.name + ")");
+        }
+        return c;
+    }
+
+    Result<ModelMetadata> inspect_model(const std::string& path) const override {
+        return inspect_gguf_file(path);
+    }
+
+    Result<MemoryEstimate> estimate_memory(
+        const ModelMetadata& meta,
+        const ModelLoadOptions& opts,
+        uint32_t parallel_sessions) const override {
+        return estimate_model_memory(meta, opts, parallel_sessions);
+    }
+
+    Result<ModelMetadata> load_model(
+        const std::string& path,
+        const ModelLoadOptions& opts) override {
+        if (!initialized_) {
+            auto r = initialize();
+            if (!r.ok()) return r.error();
+        }
+
+        // Validate shards & metadata before allocating anything
+        auto meta_res = inspect_gguf_file(path);
+        if (!meta_res.ok()) return meta_res.error();
+        ModelMetadata meta = meta_res.value();
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = opts.gpu_layers; // negative => all layers in llama.cpp v1.1.1
+
+        if (opts.use_mmap && opts.use_mlock) mparams.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
+        else if (opts.use_mmap)              mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        else if (opts.use_mlock)             mparams.load_mode = LLAMA_LOAD_MODE_MLOCK;
+        else                                 mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+
+        std::vector<ggml_backend_dev_t> selected_devs;
+        if (opts.gpu_layers == 0 && (opts.device.empty() || opts.device == "auto")) {
+            if (auto cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                selected_devs.push_back(cpu_dev);
+                selected_devs.push_back(nullptr);
+                mparams.devices = selected_devs.data();
+            }
+        } else if (!opts.device.empty() && opts.device != "auto") {
+            ggml_backend_dev_t dev = ggml_backend_dev_by_name(opts.device.c_str());
+            if (!dev) {
+                // Case-insensitive substring fallback among registered devices
+                std::string want = opts.device;
+                std::transform(want.begin(), want.end(), want.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const size_t n = ggml_backend_dev_count();
+                for (size_t i = 0; i < n; ++i) {
+                    auto d = ggml_backend_dev_get(i);
+                    std::string dn = ggml_backend_dev_name(d) ? ggml_backend_dev_name(d) : "";
+                    std::transform(dn.begin(), dn.end(), dn.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (dn == want || dn.find(want) != std::string::npos) {
+                        dev = d;
+                        break;
+                    }
+                }
+            }
+            if (!dev) {
+                return Error::make(
+                    ErrorCode::InvalidArgument,
+                    "Requested device '" + opts.device + "' is not available (refusing silent fallback)",
+                    "Run 'llminfer devices' to see available devices", "device");
+            }
+            selected_devs.push_back(dev);
+            selected_devs.push_back(nullptr);
+            mparams.devices = selected_devs.data();
+        }
+
+        if (!opts.tensor_split.empty()) {
+            mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            mparams.tensor_split = opts.tensor_split.data();
+        }
+
+        unload_model();
+        const auto t0 = Clock::now();
+        llama_model* raw_model = llama_model_load_from_file(meta.path.c_str(), mparams);
+        const auto t1 = Clock::now();
+        last_load_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        if (!raw_model) {
+            return Error::make(
+                ErrorCode::ModelLoadFailed,
+                "Failed to load GGUF model via llama.cpp: " + meta.path,
+                "Check available memory, device compatibility, and model integrity");
+        }
+
+        model_.reset(raw_model);
+
+        // Enrich metadata from live llama_model
+        meta.context_length = static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_ctx_train(model_.get())));
+        meta.embedding_length = static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_embd(model_.get())));
+        meta.layer_count = static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_layer(model_.get())));
+        meta.head_count = static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_head(model_.get())));
+        meta.head_count_kv = static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_head_kv(model_.get())));
+        if (const auto* v = llama_model_get_vocab(model_.get())) {
+            meta.vocab_size = static_cast<uint32_t>(std::max<int32_t>(0, llama_vocab_n_tokens(v)));
+        }
+        meta.parameter_count = llama_model_n_params(model_.get());
+        if (const char* tmpl = llama_model_chat_template(model_.get(), nullptr); tmpl && *tmpl) {
+            meta.chat_template = tmpl;
+            meta.has_chat_template = true;
+        }
+        loaded_meta_ = meta;
+        return meta;
+    }
+
+    Result<void> unload_model() override {
+        model_.reset();
+        loaded_meta_.reset();
+        return Result<void>::success();
+    }
+
+    bool is_model_loaded() const override { return model_ != nullptr; }
+
+    const ModelMetadata* loaded_model_metadata() const override {
+        return loaded_meta_.has_value() ? &(*loaded_meta_) : nullptr;
+    }
+
+    double last_model_load_ms() const override { return last_load_ms_; }
+
+    Result<std::unique_ptr<InferenceSession>> create_session(const ModelLoadOptions& opts) override {
+        if (!model_ || !loaded_meta_) {
+            return Error::make(ErrorCode::SessionCreateFailed, "No GGUF model is currently loaded");
+        }
+
+        llama_context_params cparams = llama_context_default_params();
+        const uint32_t model_ctx = loaded_meta_->context_length > 0 ? loaded_meta_->context_length : 4096;
+        cparams.n_ctx = (opts.context_size > 0) ? opts.context_size : std::min<uint32_t>(model_ctx, 8192);
+        cparams.n_batch = std::min<uint32_t>(opts.batch_size, cparams.n_ctx);
+        cparams.n_ubatch = std::min<uint32_t>(opts.microbatch_size, cparams.n_batch);
+        cparams.n_seq_max = 1;
+
+        const uint32_t hw_threads = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+        cparams.n_threads = (opts.threads > 0) ? opts.threads : static_cast<int32_t>(std::min<uint32_t>(hw_threads, 8));
+        cparams.n_threads_batch = (opts.threads_batch > 0) ? opts.threads_batch : static_cast<int32_t>(hw_threads);
+
+        switch (opts.flash_attention) {
+            case FlashAttentionMode::Auto:     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO; break;
+            case FlashAttentionMode::Enabled:  cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; break;
+            case FlashAttentionMode::Disabled: cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; break;
+        }
+        cparams.type_k = parse_kv_ggml_type(opts.kv_cache_type_k);
+        cparams.type_v = parse_kv_ggml_type(opts.kv_cache_type_v);
+        cparams.embeddings = opts.embeddings;
+        cparams.no_perf = false;
+        if (opts.gpu_layers == 0) {
+            cparams.offload_kqv = false;
+            cparams.op_offload = false;
+        }
+
+        std::unique_ptr<llama_context, ContextDeleter> ctx(llama_init_from_model(model_.get(), cparams));
+        if (!ctx) {
+            return Error::make(
+                ErrorCode::OutOfMemory,
+                "Failed to allocate llama_context (ctx_size=" + std::to_string(cparams.n_ctx) + ")",
+                "Try reducing --ctx-size or --gpu-layers");
+        }
+
+        std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch(llama_batch_ext_init(ctx.get()));
+        if (!batch) {
+            return Error::make(ErrorCode::SessionCreateFailed, "Failed to allocate llama_batch_ext");
+        }
+
+        return std::unique_ptr<InferenceSession>(
+            new GgufSession(model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch)));
+    }
+
+private:
+    bool initialized_ = false;
+    std::unique_ptr<llama_model, ModelDeleter> model_;
+    std::optional<ModelMetadata> loaded_meta_;
+    double last_load_ms_ = 0.0;
+};
+
+} // namespace
+
+std::unique_ptr<InferenceBackend> create_gguf_backend() {
+    return std::make_unique<GgufBackend>();
+}
+
+} // namespace llminfer
