@@ -295,6 +295,9 @@ public:
                                    "llama_process failed during prompt prefill (rc=" + std::to_string(rc) + ")");
             }
         }
+        // Synchronize GPU/accelerator queue so prompt_eval_ms accurately measures
+        // actual prefill compute time rather than asynchronous command submission.
+        llama_synchronize(ctx_.get());
         const auto t_prefill_end = Clock::now();
         const double prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
 
@@ -381,7 +384,7 @@ public:
 
             generated_tokens.push_back(tok);
 
-            // Convert token to raw bytes
+            // Convert token to raw bytes; preserve semantic reasoning & tool-call control delimiters
             char piece_buf[256];
             int32_t n_piece = llama_token_to_piece(vocab_, tok, piece_buf, sizeof(piece_buf), 0, false);
             std::string raw_piece;
@@ -392,6 +395,19 @@ public:
                 else raw_piece.clear();
             } else if (n_piece > 0) {
                 raw_piece.assign(piece_buf, static_cast<size_t>(n_piece));
+            } else {
+                // Control token returned 0 bytes with special=false; inspect special representation
+                // and preserve known reasoning / tool-call delimiter tags.
+                int32_t sp_len = llama_token_to_piece(vocab_, tok, piece_buf, sizeof(piece_buf), 0, true);
+                if (sp_len > 0 && sp_len < static_cast<int32_t>(sizeof(piece_buf))) {
+                    std::string_view sp(piece_buf, static_cast<size_t>(sp_len));
+                    if (sp == "<think>" || sp == "</think>" ||
+                        sp == "<thought>" || sp == "</thought>" ||
+                        sp == "<tool_call>" || sp == "</tool_call>" ||
+                        sp == "<function_call>" || sp == "</function_call>") {
+                        raw_piece.assign(sp.data(), sp.size());
+                    }
+                }
             }
 
             std::string decoded = utf8.push(raw_piece);

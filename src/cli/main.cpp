@@ -487,10 +487,15 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
     g_sigint_received.store(false);
     g_active_cancel_flag.store(req.cancel.raw(), std::memory_order_release);
 
+    bool reasoning_header_printed = false;
+    bool answer_header_printed = false;
     StreamCallback cb = nullptr;
     if (o.jsonl_stream) {
         cb = [](const GenerationEvent& ev) -> bool {
-            if (ev.type == GenerationEventType::TextDelta) {
+            if (ev.type == GenerationEventType::ReasoningDelta) {
+                nlohmann::json j = {{"event", "reasoning"}, {"text", ev.text}};
+                std::cout << j.dump() << "\n" << std::flush;
+            } else if (ev.type == GenerationEventType::TextDelta) {
                 nlohmann::json j = {{"event", "delta"}, {"text", ev.text}};
                 std::cout << j.dump() << "\n" << std::flush;
             } else if (ev.type == GenerationEventType::Completed) {
@@ -515,8 +520,18 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
             return true;
         };
     } else if (!o.json_output) {
-        cb = [](const GenerationEvent& ev) -> bool {
-            if (ev.type == GenerationEventType::TextDelta) {
+        cb = [&](const GenerationEvent& ev) -> bool {
+            if (ev.type == GenerationEventType::ReasoningDelta && o.show_reasoning) {
+                if (!reasoning_header_printed) {
+                    std::cout << "[Thinking]\n";
+                    reasoning_header_printed = true;
+                }
+                std::cout << sanitize_for_terminal(ev.text) << std::flush;
+            } else if (ev.type == GenerationEventType::TextDelta) {
+                if (reasoning_header_printed && !answer_header_printed) {
+                    std::cout << "\n[/Thinking]\n\n";
+                    answer_header_printed = true;
+                }
                 std::cout << sanitize_for_terminal(ev.text) << std::flush;
             }
             return true;
@@ -745,8 +760,20 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
         g_active_cancel_flag.store(req.cancel.raw(), std::memory_order_release);
 
         std::cout << "\nAssistant > " << std::flush;
-        auto res = rt.generate(req, [](const GenerationEvent& ev) -> bool {
-            if (ev.type == GenerationEventType::TextDelta) {
+        bool chat_think_started = false;
+        bool chat_ans_started = false;
+        auto res = rt.generate(req, [&](const GenerationEvent& ev) -> bool {
+            if (ev.type == GenerationEventType::ReasoningDelta && o.show_reasoning) {
+                if (!chat_think_started) {
+                    std::cout << "\n[Thinking]\n";
+                    chat_think_started = true;
+                }
+                std::cout << sanitize_for_terminal(ev.text) << std::flush;
+            } else if (ev.type == GenerationEventType::TextDelta) {
+                if (chat_think_started && !chat_ans_started) {
+                    std::cout << "\n[/Thinking]\n\n";
+                    chat_ans_started = true;
+                }
                 std::cout << sanitize_for_terminal(ev.text) << std::flush;
             }
             return true;

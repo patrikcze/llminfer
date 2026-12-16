@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <sstream>
 
 #include "llminfer/chat_template.hpp"
@@ -348,8 +349,137 @@ Result<GenerationResult> InferenceRuntime::generate(
                 }
             }
 
+            // Wrap stream callback in a zero-latency <think>/<thought> delimiter filter
+            // for chat mode so reasoning blocks are separated cleanly from visible text.
+            struct ReasoningStreamFilter {
+                bool enabled = false;
+                bool expose_reasoning = false;
+                bool in_thinking = false;
+                bool strip_leading_ws = false;
+                std::string close_tag = "</think>";
+                std::string buf;
+                StreamCallback downstream;
+
+                static bool ends_with_partial_tag(const std::string& s, const char* tag) {
+                    const size_t tlen = std::strlen(tag);
+                    const size_t max_k = std::min(s.size(), tlen - 1);
+                    for (size_t k = max_k; k >= 1; --k) {
+                        if (s.compare(s.size() - k, k, tag, k) == 0) return true;
+                    }
+                    return false;
+                }
+
+                bool emit_visible(std::string s) {
+                    if (strip_leading_ws) {
+                        size_t i = 0;
+                        while (i < s.size() && (s[i] == '\n' || s[i] == '\r' || s[i] == ' ')) ++i;
+                        s.erase(0, i);
+                        if (!s.empty()) strip_leading_ws = false;
+                    }
+                    if (s.empty() || !downstream) return true;
+                    GenerationEvent ev;
+                    ev.type = GenerationEventType::TextDelta;
+                    ev.text = std::move(s);
+                    return downstream(ev);
+                }
+
+                bool emit_reasoning(std::string s) {
+                    if (!expose_reasoning || s.empty() || !downstream) return true;
+                    GenerationEvent ev;
+                    ev.type = GenerationEventType::ReasoningDelta;
+                    ev.text = std::move(s);
+                    return downstream(ev);
+                }
+
+                bool push(const GenerationEvent& ev) {
+                    if (!enabled || ev.type != GenerationEventType::TextDelta) {
+                        return downstream ? downstream(ev) : true;
+                    }
+                    buf += ev.text;
+                    while (!buf.empty()) {
+                        if (!in_thinking) {
+                            size_t p1 = buf.find("<think>");
+                            size_t p2 = buf.find("<thought>");
+                            size_t pos = std::min(p1, p2);
+                            if (pos != std::string::npos) {
+                                if (!emit_visible(buf.substr(0, pos))) return false;
+                                const bool is_think = (pos == p1);
+                                buf.erase(0, pos + (is_think ? 7 : 9));
+                                in_thinking = true;
+                                close_tag = is_think ? "</think>" : "</thought>";
+                                continue;
+                            }
+                            if (ends_with_partial_tag(buf, "<think>") || ends_with_partial_tag(buf, "<thought>")) {
+                                size_t lt = buf.rfind('<');
+                                if (lt != std::string::npos && lt > 0) {
+                                    if (!emit_visible(buf.substr(0, lt))) return false;
+                                    buf.erase(0, lt);
+                                }
+                                break;
+                            }
+                            std::string chunk = std::move(buf);
+                            buf.clear();
+                            if (!emit_visible(std::move(chunk))) return false;
+                        } else {
+                            size_t cpos = buf.find(close_tag);
+                            if (cpos != std::string::npos) {
+                                if (!emit_reasoning(buf.substr(0, cpos))) return false;
+                                buf.erase(0, cpos + close_tag.size());
+                                in_thinking = false;
+                                strip_leading_ws = true;
+                                continue;
+                            }
+                            if (ends_with_partial_tag(buf, close_tag.c_str())) {
+                                size_t lt = buf.rfind('<');
+                                if (lt != std::string::npos && lt > 0) {
+                                    if (!emit_reasoning(buf.substr(0, lt))) return false;
+                                    buf.erase(0, lt);
+                                }
+                                break;
+                            }
+                            std::string chunk = std::move(buf);
+                            buf.clear();
+                            if (!emit_reasoning(std::move(chunk))) return false;
+                        }
+                    }
+                    return true;
+                }
+
+                void flush() {
+                    if (!enabled || buf.empty()) return;
+                    if (in_thinking) {
+                        emit_reasoning(std::move(buf));
+                    } else {
+                        emit_visible(std::move(buf));
+                    }
+                    buf.clear();
+                }
+            } filter;
+
+            filter.enabled = (!req.is_raw_completion && on_event != nullptr);
+            filter.expose_reasoning = req.expose_reasoning;
+            filter.downstream = on_event;
+            if (!req.is_raw_completion) {
+                auto ends_with = [](const std::string& s, const std::string& suf) {
+                    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+                };
+                if (ends_with(formatted_prompt, "<think>") || ends_with(formatted_prompt, "<think>\n")) {
+                    filter.in_thinking = true;
+                    filter.close_tag = "</think>";
+                } else if (ends_with(formatted_prompt, "<thought>") || ends_with(formatted_prompt, "<thought>\n")) {
+                    filter.in_thinking = true;
+                    filter.close_tag = "</thought>";
+                }
+            }
+
+            StreamCallback effective_cb = nullptr;
+            if (on_event) {
+                effective_cb = [&filter](const GenerationEvent& ev) { return filter.push(ev); };
+            }
+
             auto gen_res = active_session_->generate_prompt(
-                formatted_prompt, eff_sampling, req.cancel, on_event, req.session_boundary_id);
+                formatted_prompt, eff_sampling, req.cancel, effective_cb, req.session_boundary_id);
+            filter.flush();
             if (!gen_res.ok()) {
                 final_result = gen_res.error();
                 return gen_res.error();
@@ -360,16 +490,16 @@ Result<GenerationResult> InferenceRuntime::generate(
             out.metrics.queue_wait_ms = queue_wait_ms;
             out.metrics.model_load_ms = active_backend_->last_model_load_ms();
 
-            // Parse reasoning and tool calls without discarding valid tool calls
-            if (!req.is_raw_completion && (!req.tools.empty() || req.expose_reasoning)) {
+            // Always separate reasoning blocks in chat mode & preserve all valid tool calls
+            if (!req.is_raw_completion) {
                 auto parsed = ToolCallParser::parse(out.text, req.tools, true);
-                if (parsed.has_valid_tool_calls || !parsed.tool_calls.empty()) {
+                if (!req.tools.empty() && (parsed.has_valid_tool_calls || !parsed.tool_calls.empty())) {
                     out.text = parsed.visible_text;
                     out.tool_calls = std::move(parsed.tool_calls);
                     if (parsed.has_valid_tool_calls) {
                         out.finish_reason = FinishReason::ToolCalls;
                     }
-                } else if (req.expose_reasoning && !parsed.reasoning_text.empty()) {
+                } else if (!parsed.reasoning_text.empty()) {
                     out.text = parsed.visible_text;
                 }
                 if (req.expose_reasoning) {

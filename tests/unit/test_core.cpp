@@ -212,6 +212,11 @@ TEST_CASE("ToolCallParser distinguishes valid, multiple, incomplete, invalid, un
     REQUIRE(unk.tool_calls.size() == 1);
     REQUIRE(unk.tool_calls[0].status == ToolCallStatus::UnknownTool);
 
+    // Pre-primed reasoning (no opening <think>, only closing </think>)
+    auto primed = ToolCallParser::parse("Quick internal check.</think>\nHi there!", {}, true);
+    REQUIRE(primed.reasoning_text == "Quick internal check.");
+    REQUIRE(primed.visible_text == "Hi there!");
+
     // JSON Schema -> GBNF compilation
     auto gbnf = ToolCallParser::json_schema_to_gbnf(
         R"({"type":"object","properties":{"answer":{"type":"string"},"score":{"type":"integer"}}})");

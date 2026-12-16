@@ -248,6 +248,17 @@ ParsedAssistantOutput ToolCallParser::parse(
         };
         extract_tag("<think>", "</think>");
         extract_tag("<thought>", "</thought>");
+
+        // Handle templates that pre-prime `<think>\n` in the prompt so the model output
+        // begins directly inside reasoning and emits only the closing `</think>` delimiter.
+        for (const char* close_only : {"</think>", "</thought>"}) {
+            const std::string ctag(close_only);
+            if (size_t cpos = working.find(ctag); cpos != std::string::npos) {
+                if (!out.reasoning_text.empty()) out.reasoning_text += "\n";
+                out.reasoning_text += trim(working.substr(0, cpos));
+                working.erase(0, cpos + ctag.size());
+            }
+        }
     }
 
     // 2. Extract <tool_call>...</tool_call> blocks (including unclosed/fragmented ones)
