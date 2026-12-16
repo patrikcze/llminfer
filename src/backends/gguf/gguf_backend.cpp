@@ -486,6 +486,7 @@ public:
                     std::string_view sp(piece_buf, static_cast<size_t>(sp_len));
                     if (sp == "<think>" || sp == "</think>" ||
                         sp == "<thought>" || sp == "</thought>" ||
+                        sp == "<|channel>" || sp == "<channel|>" ||
                         sp == "<tool_call>" || sp == "</tool_call>" ||
                         sp == "<function_call>" || sp == "</function_call>") {
                         raw_piece.assign(sp.data(), sp.size());

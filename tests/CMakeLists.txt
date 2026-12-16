@@ -1,5 +1,6 @@
 add_executable(llminfer_tests
     unit/test_core.cpp
+    unit/test_templates_and_tools.cpp
     integration/test_runtime_integration.cpp
     integration/test_api_server.cpp
     integration/test_mlx_integration.cpp

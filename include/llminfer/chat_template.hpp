@@ -9,11 +9,30 @@
 
 namespace llminfer {
 
+enum class TemplateSelectionPolicy {
+    ExplicitOverride,
+    NativeModelTemplate,
+    VerifiedArchitectureTemplate,
+    RawPrompt,
+};
+
+inline const char* template_policy_name(TemplateSelectionPolicy p) noexcept {
+    switch (p) {
+        case TemplateSelectionPolicy::ExplicitOverride: return "explicit_override";
+        case TemplateSelectionPolicy::NativeModelTemplate: return "native_model_template";
+        case TemplateSelectionPolicy::VerifiedArchitectureTemplate: return "verified_architecture_template";
+        case TemplateSelectionPolicy::RawPrompt: return "raw_prompt";
+    }
+    return "unknown";
+}
+
 struct RenderedPrompt {
     std::string prompt;
     std::string template_used;
     std::vector<std::string> default_stop_sequences;
     bool add_bos = true;
+    TemplateSelectionPolicy policy = TemplateSelectionPolicy::VerifiedArchitectureTemplate;
+    std::string selection_reason;
 };
 
 class ChatTemplateEngine {

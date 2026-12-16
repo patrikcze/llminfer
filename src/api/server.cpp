@@ -1,8 +1,10 @@
 #include "llminfer/server.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -12,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #endif
 
@@ -123,6 +126,39 @@ std::string extract_auth_token(const httplib::Request& req) {
     return {};
 }
 
+std::string hash_secret_token(const std::string& token) {
+    if (token.empty()) return "anon";
+#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(token.data()), token.size(), digest);
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (int i = 0; i < 16; ++i) { // 128-bit truncated SHA-256 boundary tag
+        oss << std::setw(2) << static_cast<unsigned int>(digest[i]);
+    }
+    return oss.str();
+#else
+    // Dual 64-bit FNV-1a fallback when built without OpenSSL
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 1099511628211ULL;
+    for (unsigned char c : token) {
+        h1 = (h1 ^ c) * 1099511628211ULL;
+        h2 = (h2 ^ static_cast<unsigned char>(c ^ 0x5AU)) * 14695981039346656037ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16) << h2;
+    return oss.str();
+#endif
+}
+
+std::string make_client_boundary(
+    const char* protocol_prefix,
+    const httplib::Request& req,
+    const ServerConfig& scfg) {
+    return std::string(protocol_prefix) + "-" + extract_client_ip(req, scfg) + "-" +
+           hash_secret_token(extract_auth_token(req));
+}
+
 } // namespace
 
 struct ApiServer::Impl {
@@ -175,6 +211,8 @@ Result<void> ApiServer::start() {
     }
 
     auto& srv = *impl_->server;
+    const size_t max_threads = std::max<size_t>(2, std::min<size_t>(config_.server.max_connections, 64));
+    srv.new_task_queue = [max_threads] { return new httplib::ThreadPool(max_threads); };
     srv.set_payload_max_length(config_.server.max_request_bytes);
     srv.set_read_timeout(static_cast<time_t>(config_.server.request_timeout_seconds), 0);
     srv.set_write_timeout(static_cast<time_t>(config_.server.request_timeout_seconds), 0);
@@ -312,9 +350,8 @@ Result<void> ApiServer::start() {
             return;
         }
 
-        // Isolate KV cache per authenticated client / request boundary
-        const std::string boundary = "api-openai-" + extract_client_ip(req, config_.server) + "-" +
-                                     std::to_string(std::hash<std::string>{}(extract_auth_token(req)));
+        // Isolate KV cache per authenticated client / request boundary (SHA-256 keyed)
+        const std::string boundary = make_client_boundary("api-openai", req, config_.server);
         bool include_usage = false;
         auto parsed_res = api::openai::parse_chat_completions_request(body, runtime_, boundary, &include_usage);
         if (!parsed_res.ok()) {
@@ -422,8 +459,7 @@ Result<void> ApiServer::start() {
             return;
         }
 
-        const std::string boundary = "api-resp-" + extract_client_ip(req, config_.server) + "-" +
-                                     std::to_string(std::hash<std::string>{}(extract_auth_token(req)));
+        const std::string boundary = make_client_boundary("api-resp", req, config_.server);
         auto parsed_res = api::openai::parse_responses_request(body, runtime_, boundary);
         if (!parsed_res.ok()) {
             write_protocol_error(res, parsed_res.error(), false);
@@ -446,10 +482,11 @@ Result<void> ApiServer::start() {
             return;
         }
 
-        // Semantic Responses API SSE stream
+        // Semantic Responses API SSE stream (supports both output_text and function_call items)
         auto queue = std::make_shared<BoundedSseQueue>();
         auto cancel_tok = parsed.gen_req.cancel;
-        auto worker = std::make_shared<std::thread>([this, parsed = std::move(parsed), queue, created_ts]() mutable {
+        const bool has_tools = !parsed.gen_req.tools.empty();
+        auto worker = std::make_shared<std::thread>([this, parsed = std::move(parsed), queue, created_ts, has_tools]() mutable {
             int seq = 0;
             auto emit = [&](const std::string& ev_type, nlohmann::json payload) -> bool {
                 payload["type"] = ev_type;
@@ -464,28 +501,42 @@ Result<void> ApiServer::start() {
             emit("response.created", {{"response", initial_resp}});
             emit("response.in_progress", {{"response", initial_resp}});
 
-            emit("response.output_item.added", {
-                {"output_index", 0},
-                {"item", {
-                    {"id", parsed.message_item_id},
-                    {"type", "message"},
-                    {"status", "in_progress"},
-                    {"role", "assistant"},
-                    {"content", nlohmann::json::array()}
-                }}
-            });
-            emit("response.content_part.added", {
-                {"item_id", parsed.message_item_id},
-                {"output_index", 0},
-                {"content_index", 0},
-                {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", nlohmann::json::array()}}}
-            });
+            bool msg_item_opened = false;
+            int next_output_index = 0;
+
+            auto open_message_item = [&]() -> bool {
+                if (msg_item_opened) return true;
+                msg_item_opened = true;
+                if (!emit("response.output_item.added", {
+                        {"output_index", next_output_index},
+                        {"item", {
+                            {"id", parsed.message_item_id},
+                            {"type", "message"},
+                            {"status", "in_progress"},
+                            {"role", "assistant"},
+                            {"content", nlohmann::json::array()}
+                        }}
+                    })) {
+                    return false;
+                }
+                return emit("response.content_part.added", {
+                    {"item_id", parsed.message_item_id},
+                    {"output_index", next_output_index},
+                    {"content_index", 0},
+                    {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", nlohmann::json::array()}}}
+                });
+            };
+
+            if (!has_tools) {
+                open_message_item();
+            }
 
             auto r = runtime_.generate(parsed.gen_req, [&](const GenerationEvent& ev) -> bool {
-                if (ev.type == GenerationEventType::TextDelta) {
+                if (ev.type == GenerationEventType::TextDelta && !has_tools) {
+                    if (!open_message_item()) return false;
                     return emit("response.output_text.delta", {
                         {"item_id", parsed.message_item_id},
-                        {"output_index", 0},
+                        {"output_index", next_output_index},
                         {"content_index", 0},
                         {"delta", ev.text}
                     });
@@ -495,35 +546,90 @@ Result<void> ApiServer::start() {
 
             if (r.ok()) {
                 const auto& out = r.value();
-                emit("response.output_text.done", {
-                    {"item_id", parsed.message_item_id},
-                    {"output_index", 0},
-                    {"content_index", 0},
-                    {"text", out.text}
-                });
-                emit("response.content_part.done", {
-                    {"item_id", parsed.message_item_id},
-                    {"output_index", 0},
-                    {"content_index", 0},
-                    {"part", {{"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}}}
-                });
-                emit("response.output_item.done", {
-                    {"output_index", 0},
-                    {"item", {
-                        {"id", parsed.message_item_id},
-                        {"type", "message"},
-                        {"status", "completed"},
-                        {"role", "assistant"},
-                        {"content", nlohmann::json::array({{
-                            {"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}
-                        }})}
-                    }}
-                });
-                const std::string status = (out.finish_reason == FinishReason::Length) ? "incomplete" : "completed";
+                if (msg_item_opened || !out.text.empty() || out.tool_calls.empty()) {
+                    if (!msg_item_opened) {
+                        open_message_item();
+                        if (!out.text.empty()) {
+                            emit("response.output_text.delta", {
+                                {"item_id", parsed.message_item_id},
+                                {"output_index", next_output_index},
+                                {"content_index", 0},
+                                {"delta", out.text}
+                            });
+                        }
+                    }
+                    emit("response.output_text.done", {
+                        {"item_id", parsed.message_item_id},
+                        {"output_index", next_output_index},
+                        {"content_index", 0},
+                        {"text", out.text}
+                    });
+                    emit("response.content_part.done", {
+                        {"item_id", parsed.message_item_id},
+                        {"output_index", next_output_index},
+                        {"content_index", 0},
+                        {"part", {{"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}}}
+                    });
+                    emit("response.output_item.done", {
+                        {"output_index", next_output_index},
+                        {"item", {
+                            {"id", parsed.message_item_id},
+                            {"type", "message"},
+                            {"status", "completed"},
+                            {"role", "assistant"},
+                            {"content", nlohmann::json::array({{
+                                {"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}
+                            }})}
+                        }}
+                    });
+                    ++next_output_index;
+                }
+
+                // Emit distinct semantic function_call items for all valid tool calls
+                for (const auto& tc : out.tool_calls) {
+                    if (tc.status != ToolCallStatus::Valid) continue;
+                    const std::string fc_item_id = "fc_" + tc.id;
+                    emit("response.output_item.added", {
+                        {"output_index", next_output_index},
+                        {"item", {
+                            {"id", fc_item_id},
+                            {"type", "function_call"},
+                            {"status", "in_progress"},
+                            {"call_id", tc.id},
+                            {"name", tc.name},
+                            {"arguments", ""}
+                        }}
+                    });
+                    emit("response.function_call_arguments.delta", {
+                        {"item_id", fc_item_id},
+                        {"output_index", next_output_index},
+                        {"delta", tc.arguments_json}
+                    });
+                    emit("response.function_call_arguments.done", {
+                        {"item_id", fc_item_id},
+                        {"output_index", next_output_index},
+                        {"arguments", tc.arguments_json}
+                    });
+                    emit("response.output_item.done", {
+                        {"output_index", next_output_index},
+                        {"item", {
+                            {"id", fc_item_id},
+                            {"type", "function_call"},
+                            {"status", "completed"},
+                            {"call_id", tc.id},
+                            {"name", tc.name},
+                            {"arguments", tc.arguments_json}
+                        }}
+                    });
+                    ++next_output_index;
+                }
+
+                const bool incomplete = (out.finish_reason == FinishReason::Length);
+                const std::string status = incomplete ? "incomplete" : "completed";
                 auto final_resp = api::openai::format_responses_object(parsed, out, created_ts, unix_now(), status);
-                emit("response.completed", {{"response", final_resp}});
-            } else if (r.error().code != ErrorCode::Cancelled) {
-                emit("error", {{"error", api::openai::format_error(r.error())["error"]}});
+                emit(incomplete ? "response.incomplete" : "response.completed", {{"response", final_resp}});
+            } else if (r.error().code != ErrorCode::Cancelled && r.error().code != ErrorCode::ClientDisconnected) {
+                emit("response.failed", {{"error", api::openai::format_error(r.error())["error"]}});
             }
             queue->finish();
         });
@@ -561,7 +667,7 @@ Result<void> ApiServer::start() {
             write_protocol_error(res, Error::make(ErrorCode::InvalidArgument, "Invalid JSON", e.what()), false);
             return;
         }
-        const std::string boundary = "api-cmpl-" + extract_client_ip(req, config_.server);
+        const std::string boundary = make_client_boundary("api-cmpl", req, config_.server);
         auto parsed = api::openai::parse_legacy_completions_request(body, runtime_, boundary);
         if (!parsed.ok()) {
             write_protocol_error(res, parsed.error(), false);
@@ -639,8 +745,7 @@ Result<void> ApiServer::start() {
             return;
         }
 
-        const std::string boundary = "api-anth-" + extract_client_ip(req, config_.server) + "-" +
-                                     std::to_string(std::hash<std::string>{}(extract_auth_token(req)));
+        const std::string boundary = make_client_boundary("api-anth", req, config_.server);
         auto parsed_res = api::anthropic::parse_messages_request(body, runtime_, boundary, /*require_max_tokens=*/true);
         if (!parsed_res.ok()) {
             write_protocol_error(res, parsed_res.error(), true);

@@ -76,9 +76,10 @@ Result<std::vector<Message>> ContextManager::apply_overflow_policy(
     auto cnt = count_tokens_fn(messages);
     if (!cnt.ok()) return cnt.error();
 
-    const uint32_t reserve = std::min<uint32_t>(std::max<uint32_t>(1, requested_max_tokens),
-                                                std::max<uint32_t>(1, configured_context_ / 4));
-    if (static_cast<uint64_t>(cnt.value()) + 1 <= configured_context_) {
+    const uint32_t min_reserve = 1;
+    const uint32_t truncate_reserve = std::min<uint32_t>(std::max<uint32_t>(1, requested_max_tokens),
+                                                         std::max<uint32_t>(1, configured_context_ / 4));
+    if (static_cast<uint64_t>(cnt.value()) + min_reserve <= configured_context_) {
         return messages;
     }
 
@@ -86,7 +87,8 @@ Result<std::vector<Message>> ContextManager::apply_overflow_policy(
         return Error::make(
             ErrorCode::ContextOverflow,
             "Conversation history exceeds configured context limit (" +
-            std::to_string(cnt.value()) + " tokens > " + std::to_string(configured_context_) + ")",
+            std::to_string(cnt.value()) + " prompt tokens + " + std::to_string(min_reserve) +
+            " reserved > " + std::to_string(configured_context_) + ")",
             "Use /reset, increase --ctx-size, or explicitly configure overflow_policy='truncate'");
     }
 
@@ -99,7 +101,7 @@ Result<std::vector<Message>> ContextManager::apply_overflow_policy(
     }
 
     // Explicit TruncateOldest policy: preserve leading system/developer messages and latest user message,
-    // drop oldest intermediate turns until prompt fits within configured_context_ - reserve.
+    // drop oldest intermediate turns until prompt fits within configured_context_ - truncate_reserve.
     std::vector<Message> working = messages;
     while (working.size() > 1) {
         size_t drop_idx = working.size();
@@ -114,7 +116,7 @@ Result<std::vector<Message>> ContextManager::apply_overflow_policy(
 
         auto c2 = count_tokens_fn(working);
         if (!c2.ok()) return c2.error();
-        if (static_cast<uint64_t>(c2.value()) + reserve <= configured_context_) {
+        if (static_cast<uint64_t>(c2.value()) + truncate_reserve <= configured_context_) {
             return working;
         }
     }

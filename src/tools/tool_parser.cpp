@@ -248,6 +248,7 @@ ParsedAssistantOutput ToolCallParser::parse(
         };
         extract_tag("<think>", "</think>");
         extract_tag("<thought>", "</thought>");
+        extract_tag("<|channel>thought", "<channel|>");
 
         // Handle templates that pre-prime `<think>\n` in the prompt so the model output
         // begins directly inside reasoning and emits only the closing `</think>` delimiter.
@@ -290,7 +291,83 @@ ParsedAssistantOutput ToolCallParser::parse(
     extract_tool_tag("<tool_call>", "</tool_call>");
     extract_tool_tag("<function_call>", "</function_call>");
 
-    // 3. If tools were declared and no XML tool blocks were found, check if the entire output
+    // 2b. Extract Mistral [TOOL_CALLS] [...] blocks
+    {
+        const std::string marker = "[TOOL_CALLS]";
+        size_t pos = working.find(marker);
+        if (pos != std::string::npos) {
+            std::string after = trim(working.substr(pos + marker.size()));
+            if (!after.empty()) {
+                try {
+                    auto j = nlohmann::json::parse(after);
+                    if (j.is_array()) {
+                        for (const auto& item : j) {
+                            out.tool_calls.push_back(parse_single_tool_json(item.dump(), declared_tools));
+                        }
+                        working.erase(pos);
+                    } else if (j.is_object()) {
+                        out.tool_calls.push_back(parse_single_tool_json(j.dump(), declared_tools));
+                        working.erase(pos);
+                    }
+                } catch (...) {
+                    out.tool_calls.push_back(parse_single_tool_json(after, declared_tools));
+                    working.erase(pos);
+                }
+            }
+        }
+    }
+
+    // 2c. Extract Gemma <|call:func_name{...}<|call|> or <|call:func_name{...}|> blocks
+    {
+        const std::string open_prefix = "<|call:";
+        size_t pos = 0;
+        while ((pos = working.find(open_prefix, pos)) != std::string::npos) {
+            size_t start = pos + open_prefix.size();
+            size_t close_pos = working.find("<|call|>", start);
+            size_t close_len = 8;
+            if (close_pos == std::string::npos) {
+                // Match closing `}|>` so `<|"|>` string delimiters inside the JSON are never confused with block close
+                size_t alt = working.find("}|>", start);
+                if (alt != std::string::npos) {
+                    close_pos = alt + 1; // keep '}' inside body
+                    close_len = 2;       // consume '|>'
+                }
+            }
+            std::string body = (close_pos != std::string::npos)
+                                   ? working.substr(start, close_pos - start)
+                                   : working.substr(start);
+            size_t brace = body.find('{');
+            if (brace != std::string::npos) {
+                std::string fn_name = trim(body.substr(0, brace));
+                std::string raw_args = trim(body.substr(brace));
+                // Gemma wraps string values with <|"|> delimiters
+                for (size_t q = raw_args.find("<|\"|>"); q != std::string::npos; q = raw_args.find("<|\"|>")) {
+                    raw_args.replace(q, 5, "\"");
+                }
+                std::string synth = "{\"name\":" + nlohmann::json(fn_name).dump() + ",\"arguments\":" + raw_args + "}";
+                auto tc = parse_single_tool_json(synth, declared_tools);
+                if (close_pos == std::string::npos && tc.status == ToolCallStatus::Valid) {
+                    tc.status = ToolCallStatus::Incomplete;
+                    tc.parse_error = "Missing closing Gemma call delimiter";
+                }
+                out.tool_calls.push_back(std::move(tc));
+            } else {
+                ToolCall tc;
+                tc.id = next_tool_call_id();
+                tc.status = ToolCallStatus::Incomplete;
+                tc.parse_error = "Incomplete Gemma call block";
+                out.tool_calls.push_back(std::move(tc));
+            }
+            if (close_pos != std::string::npos) {
+                working.erase(pos, (close_pos + close_len) - pos);
+            } else {
+                working.erase(pos);
+                break;
+            }
+        }
+    }
+
+    // 3. If tools were declared and no XML/model tool blocks were found, check if the entire output
     //    is a raw JSON tool call object or array of tool calls (common in Llama 3 / Mistral)
     if (out.tool_calls.empty() && !declared_tools.empty()) {
         std::string trimmed = trim(working);

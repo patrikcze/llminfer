@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <sstream>
+
+#include <nlohmann/json.hpp>
 
 #include "llminfer/chat_template.hpp"
 #include "llminfer/context_manager.hpp"
 #include "llminfer/logging.hpp"
+#include "llminfer/security.hpp"
 #include "llminfer/tool_parser.hpp"
 #include "backends/gguf/gguf_backend.hpp"
 #include "backends/mlx/mlx_backend.hpp"
@@ -448,6 +453,8 @@ Result<GenerationResult> InferenceRuntime::generate(
                 }
                 formatted_prompt = rendered.value().prompt;
                 template_used = rendered.value().template_used;
+                template_reason = std::string(template_policy_name(rendered.value().policy)) + ": " +
+                                  rendered.value().selection_reason;
                 add_bos = rendered.value().add_bos;
                 for (const auto& s : rendered.value().default_stop_sequences) {
                     if (std::find(eff_sampling.stop_sequences.begin(), eff_sampling.stop_sequences.end(), s) ==
@@ -514,16 +521,26 @@ Result<GenerationResult> InferenceRuntime::generate(
                         if (!in_thinking) {
                             size_t p1 = buf.find("<think>");
                             size_t p2 = buf.find("<thought>");
-                            size_t pos = std::min(p1, p2);
+                            size_t p3 = buf.find("<|channel>thought");
+                            size_t pos = std::min({p1, p2, p3});
                             if (pos != std::string::npos) {
                                 if (!emit_visible(buf.substr(0, pos))) return false;
-                                const bool is_think = (pos == p1);
-                                buf.erase(0, pos + (is_think ? 7 : 9));
+                                if (pos == p1) {
+                                    buf.erase(0, pos + 7);
+                                    close_tag = "</think>";
+                                } else if (pos == p2) {
+                                    buf.erase(0, pos + 9);
+                                    close_tag = "</thought>";
+                                } else {
+                                    buf.erase(0, pos + 17);
+                                    close_tag = "<channel|>";
+                                }
                                 in_thinking = true;
-                                close_tag = is_think ? "</think>" : "</thought>";
                                 continue;
                             }
-                            if (ends_with_partial_tag(buf, "<think>") || ends_with_partial_tag(buf, "<thought>")) {
+                            if (ends_with_partial_tag(buf, "<think>") ||
+                                ends_with_partial_tag(buf, "<thought>") ||
+                                ends_with_partial_tag(buf, "<|channel>thought")) {
                                 size_t lt = buf.rfind('<');
                                 if (lt != std::string::npos && lt > 0) {
                                     if (!emit_visible(buf.substr(0, lt))) return false;
@@ -631,6 +648,7 @@ Result<GenerationResult> InferenceRuntime::generate(
             out.metrics.model_load_ms = state->model_load_ms;
 
             // Separate reasoning blocks in chat mode & preserve all valid tool calls
+            const std::string raw_backend_text = out.text;
             if (!req.is_raw_completion) {
                 auto parsed = ToolCallParser::parse(out.text, req.tools, true);
                 if (!req.tools.empty() && (parsed.has_valid_tool_calls || !parsed.tool_calls.empty())) {
@@ -639,11 +657,51 @@ Result<GenerationResult> InferenceRuntime::generate(
                     if (parsed.has_valid_tool_calls) {
                         out.finish_reason = FinishReason::ToolCalls;
                     }
-                } else if (!parsed.reasoning_text.empty()) {
+                } else {
                     out.text = parsed.visible_text;
                 }
                 if (req.expose_reasoning) {
                     out.reasoning = std::move(parsed.reasoning_text);
+                }
+            }
+
+            // Explicit opt-in diagnostic trace (disabled by default; warns about sensitive content)
+            const char* trace_env = std::getenv("LLMINFER_DIAGNOSTIC_TRACE_FILE");
+            if (req.diagnostic_trace || (trace_env && *trace_env)) {
+                static std::atomic<bool> warned_once{false};
+                if (!warned_once.exchange(true, std::memory_order_relaxed)) {
+                    log_warn("DIAGNOSTIC TRACE ENABLED: trace output may contain raw prompts and model outputs; protect destination file.");
+                }
+                nlohmann::json trace_j = {
+                    {"request_id", req_id},
+                    {"backend", out.backend_name},
+                    {"template_used", template_used},
+                    {"template_selection_reason", template_reason},
+                    {"prefix_cache_reused", out.metrics.prefix_cache_reused},
+                    {"full_prefill_reason", out.metrics.full_prefill_reason},
+                    {"raw_output", raw_backend_text},
+                    {"visible_text", out.text},
+                    {"tool_calls_count", out.tool_calls.size()}
+                };
+                nlohmann::json tc_diag = nlohmann::json::array();
+                for (const auto& tc : out.tool_calls) {
+                    tc_diag.push_back({
+                        {"id", tc.id},
+                        {"name", tc.name},
+                        {"status", static_cast<int>(tc.status)},
+                        {"parse_error", tc.parse_error}
+                    });
+                }
+                trace_j["tool_parser_decisions"] = std::move(tc_diag);
+                if (trace_env && *trace_env) {
+                    std::ofstream ofs(trace_env, std::ios::app);
+                    if (ofs.is_open()) {
+                        ofs << trace_j.dump() << "\n";
+                        ofs.close();
+                        set_owner_only_permissions(trace_env);
+                    }
+                } else {
+                    log_debug("[diagnostic_trace] " + trace_j.dump());
                 }
             }
 

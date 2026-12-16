@@ -112,7 +112,7 @@ RenderedPrompt render_chatml(const std::vector<Message>& msgs, bool add_gen) {
         oss << "<|im_start|>" << r << "\n" << format_message_body(m) << "<|im_end|>\n";
     }
     if (add_gen) oss << "<|im_start|>assistant\n";
-    return {oss.str(), "chatml", {"<|im_end|>", "<|endoftext|>"}, false};
+    return {oss.str(), "chatml", {"<|im_end|>", "<|endoftext|>"}, false, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 RenderedPrompt render_llama3(const std::vector<Message>& msgs, bool add_gen) {
@@ -126,7 +126,7 @@ RenderedPrompt render_llama3(const std::vector<Message>& msgs, bool add_gen) {
             << format_message_body(m) << "<|eot_id|>";
     }
     if (add_gen) oss << "<|start_header_id|>assistant<|end_header_id|>\n\n";
-    return {oss.str(), "llama3", {"<|eot_id|>", "<|end_of_text|>"}, false};
+    return {oss.str(), "llama3", {"<|eot_id|>", "<|end_of_text|>"}, false, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 RenderedPrompt render_gemma(const std::vector<Message>& msgs, bool add_gen) {
@@ -150,7 +150,7 @@ RenderedPrompt render_gemma(const std::vector<Message>& msgs, bool add_gen) {
         oss << "<start_of_turn>user\n" << pending_sys << "<end_of_turn>\n";
     }
     if (add_gen) oss << "<start_of_turn>model\n";
-    return {oss.str(), "gemma", {"<end_of_turn>", "<eos>"}, true};
+    return {oss.str(), "gemma", {"<end_of_turn>", "<eos>"}, true, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 RenderedPrompt render_mistral(const std::vector<Message>& msgs, bool add_gen) {
@@ -172,7 +172,7 @@ RenderedPrompt render_mistral(const std::vector<Message>& msgs, bool add_gen) {
         }
     }
     (void)add_gen;
-    return {oss.str(), "mistral", {"</s>"}, true};
+    return {oss.str(), "mistral", {"</s>"}, true, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 RenderedPrompt render_gpt_oss(const std::vector<Message>& msgs, bool add_gen) {
@@ -182,7 +182,7 @@ RenderedPrompt render_gpt_oss(const std::vector<Message>& msgs, bool add_gen) {
         oss << "<|start|>" << r << "<|message|>" << format_message_body(m) << "<|end|>";
     }
     if (add_gen) oss << "<|start|>assistant<|channel|>final<|message|>";
-    return {oss.str(), "gpt-oss", {"<|return|>", "<|end|>"}, false};
+    return {oss.str(), "gpt-oss", {"<|return|>", "<|end|>"}, false, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 RenderedPrompt render_plain(const std::vector<Message>& msgs, bool add_gen) {
@@ -199,7 +199,7 @@ RenderedPrompt render_plain(const std::vector<Message>& msgs, bool add_gen) {
         }
     }
     if (add_gen) oss << "Assistant: ";
-    return {oss.str(), "plain", {"\nUser:", "\nSystem:"}, true};
+    return {oss.str(), "plain", {"\nUser:", "\nSystem:"}, true, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 } // namespace
@@ -244,18 +244,26 @@ Result<RenderedPrompt> ChatTemplateEngine::render(
     // 1. Explicit override (validated strictly; never silently ignored)
     if (!template_override.empty()) {
         const std::string ov = to_lower(template_override);
-        if (ov == "chatml" || ov == "qwen") return render_chatml(prepared, add_generation_prompt);
-        if (ov == "llama3") return render_llama3(prepared, add_generation_prompt);
-        if (ov == "gemma") return render_gemma(prepared, add_generation_prompt);
-        if (ov == "mistral") return render_mistral(prepared, add_generation_prompt);
-        if (ov == "gpt-oss") return render_gpt_oss(prepared, add_generation_prompt);
-        if (ov == "plain" || ov == "raw") return render_plain(prepared, add_generation_prompt);
+        auto tag_override = [&](RenderedPrompt rp) {
+            rp.policy = TemplateSelectionPolicy::ExplicitOverride;
+            rp.selection_reason = "explicit template override '" + template_override + "'";
+            return rp;
+        };
+        if (ov == "chatml" || ov == "qwen") return tag_override(render_chatml(prepared, add_generation_prompt));
+        if (ov == "llama3") return tag_override(render_llama3(prepared, add_generation_prompt));
+        if (ov == "gemma") return tag_override(render_gemma(prepared, add_generation_prompt));
+        if (ov == "mistral") return tag_override(render_mistral(prepared, add_generation_prompt));
+        if (ov == "gpt-oss") return tag_override(render_gpt_oss(prepared, add_generation_prompt));
+        if (ov == "plain" || ov == "raw") return tag_override(render_plain(prepared, add_generation_prompt));
 
         // Allow passing a raw Jinja template string directly if backend supports applying it
         if (template_override.find("{{") != std::string::npos && backend_apply_fn) {
             auto r = backend_apply_fn(prepared, add_generation_prompt, template_override);
             if (r.ok()) {
-                return RenderedPrompt{r.value(), "custom-jinja", {}, false};
+                return RenderedPrompt{
+                    r.value(), "custom-template", {}, false,
+                    TemplateSelectionPolicy::ExplicitOverride,
+                    "explicit custom template string applied by backend"};
             }
             return r.error();
         }
@@ -268,32 +276,64 @@ Result<RenderedPrompt> ChatTemplateEngine::render(
     }
 
     // 2. Prefer model-embedded chat template via backend native formatter when available
+    std::string native_failure_reason;
     if (meta.has_chat_template && backend_apply_fn) {
         auto r = backend_apply_fn(prepared, add_generation_prompt, "");
         if (r.ok() && !r.value().empty()) {
             const std::string fam = detect_template_family(meta);
             std::vector<std::string> stops;
-            if (fam == "chatml") stops = {"<|im_end|>", "<|endoftext|>"};
-            else if (fam == "llama3") stops = {"<|eot_id|>", "<|end_of_text|>"};
-            else if (fam == "gemma") stops = {"<end_of_turn>", "<eos>"};
-            else if (fam == "gpt-oss") stops = {"<|return|>", "<|end|>"};
-            return RenderedPrompt{r.value(), "model-embedded(" + (fam.empty() ? "native" : fam) + ")", stops, false};
+            bool need_bos = false;
+            if (fam == "chatml") {
+                stops = {"<|im_end|>", "<|endoftext|>"};
+            } else if (fam == "llama3") {
+                stops = {"<|eot_id|>", "<|end_of_text|>"};
+            } else if (fam == "gemma") {
+                stops = {"<end_of_turn>", "<eos>"};
+                need_bos = (r.value().rfind("<bos>", 0) != 0);
+            } else if (fam == "mistral") {
+                stops = {"</s>"};
+                need_bos = (r.value().rfind("<s>", 0) != 0);
+            } else if (fam == "gpt-oss") {
+                stops = {"<|return|>", "<|end|>"};
+            }
+            return RenderedPrompt{
+                r.value(),
+                "model-embedded(" + (fam.empty() ? "native" : fam) + ")",
+                stops,
+                need_bos,
+                TemplateSelectionPolicy::NativeModelTemplate,
+                "native backend formatter succeeded on embedded model template"};
+        }
+        if (!r.ok()) {
+            native_failure_reason = r.error().message;
         }
     }
 
-    // 3. Architecture-aware verified formatter (never silently apply ChatML to unknown architectures)
+    // 3. Verified architecture-specific formatter (never silently apply ChatML to unknown architectures)
     const std::string family = detect_template_family(meta);
-    if (family == "chatml") return render_chatml(prepared, add_generation_prompt);
-    if (family == "llama3") return render_llama3(prepared, add_generation_prompt);
-    if (family == "gemma") return render_gemma(prepared, add_generation_prompt);
-    if (family == "mistral") return render_mistral(prepared, add_generation_prompt);
-    if (family == "gpt-oss") return render_gpt_oss(prepared, add_generation_prompt);
-    if (family == "plain") return render_plain(prepared, add_generation_prompt);
+    auto tag_arch = [&](RenderedPrompt rp) {
+        rp.policy = TemplateSelectionPolicy::VerifiedArchitectureTemplate;
+        if (!native_failure_reason.empty()) {
+            rp.selection_reason = "native template formatter unavailable (" + native_failure_reason +
+                                  "); selected verified architecture formatter '" + family + "'";
+        } else {
+            rp.selection_reason = "selected verified architecture formatter '" + family +
+                                  "' for architecture '" + meta.architecture + "'";
+        }
+        return rp;
+    };
+    if (family == "chatml") return tag_arch(render_chatml(prepared, add_generation_prompt));
+    if (family == "llama3") return tag_arch(render_llama3(prepared, add_generation_prompt));
+    if (family == "gemma") return tag_arch(render_gemma(prepared, add_generation_prompt));
+    if (family == "mistral") return tag_arch(render_mistral(prepared, add_generation_prompt));
+    if (family == "gpt-oss") return tag_arch(render_gpt_oss(prepared, add_generation_prompt));
+    if (family == "plain") return tag_arch(render_plain(prepared, add_generation_prompt));
 
     return Error::make(
         ErrorCode::UnsupportedFeature,
         "Model '" + meta.id + "' (architecture: '" + meta.architecture +
-        "') does not provide a supported chat template",
+        "') does not provide a supported chat template" +
+        (native_failure_reason.empty() ? "" : " (native formatter error: " + native_failure_reason + ")"),
         "Specify an explicit --chat-template override (e.g., chatml, llama3, gemma, mistral, gpt-oss, plain)");
 }
 
