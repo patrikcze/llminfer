@@ -1,77 +1,84 @@
-# llminfer Architecture
+# LLMinfer Architecture (Phase II)
 
-## Component Architecture
+## 1. Transport-Independent Target Dependency Graph
+
+`llminfer_core` has **zero** dependency on HTTP, HTTPS, `cpp-httplib`, OpenSSL, OpenAI, or Anthropic protocol adapters. Both the CLI and the optional embedded REST server consume `llminfer_core` directly.
 
 ```mermaid
-flowchart LR
-    subgraph Interfaces
-        CLI["CLI / Interactive REPL"]
-        HTTP["HTTP / HTTPS REST & SSE Server"]
-    end
-
-    subgraph ProtocolAdapters["Protocol Adapters"]
-        OAI["OpenAI Adapter<br/>Chat / Models / Completions / Embeddings"]
-        RESP["OpenAI Responses Adapter<br/>Semantic Event Stream"]
-        ANTH["Anthropic Adapter<br/>Messages / CountTokens"]
-    end
-
-    subgraph Core["Unified Inference Runtime (Protocol-Agnostic)"]
-        RT["InferenceRuntime"]
-        SCH["Bounded RequestScheduler"]
-        CTX["ContextManager<br/>Checked Budget + Boundary Isolation"]
-        TPL["ChatTemplateEngine"]
-        TOOL["ToolCallParser + JSON->GBNF"]
-        MDL["ModelManager + Shard Validator"]
-        SEC["Security / Auth / RateLimiter / Redactor"]
-    end
-
-    subgraph Backends
-        GGUF["GgufBackend (llama.cpp C API)"]
-        MLX["MlxBackend (Pipe IPC Client)"]
-        SW["llminfer-mlx-worker (Swift mlx-swift-lm)"]
-    end
-
-    CLI --> RT
-    HTTP --> SEC --> OAI & RESP & ANTH --> RT
-    RT --> SCH & CTX & TPL & TOOL & MDL
-    RT --> GGUF
-    RT --> MLX <-->|"Private Pipes [u32_be len][JSON]"| SW
+flowchart TD
+    CLI["llminfer (CLI / REPL Executable)"] --> CORE["llminfer_core (Transport-Independent Static Lib)"]
+    CLI -. "Optional: LLMINFER_BUILD_SERVER=ON" .-> SRV["llminfer_server (HTTP/HTTPS/TLS/SSE)"]
+    SRV --> API["llminfer_api (OpenAI / Responses / Anthropic Adapters)"]
+    API --> CORE
+    CAPI["llminfer_c (Experimental C ABI: libllminfer)"] --> CORE
+    GOCGO["External App (e.g. Go / CGO / C)"] --> CAPI
+    CORE --> GGUF["GGUF Backend (Direct llama.cpp v1.1.1 C API)"]
+    CORE --> MLX["MLX Backend (POSIX Pipe IPC v1)"]
+    MLX --> WORKER["llminfer-mlx-worker (Native Swift mlx-swift-lm 3.33.0)"]
 ```
 
-## Native MLX Private Pipe IPC Sequence
+## 2. Concurrency & Lock Hierarchy
+
+To prevent read-only operational probes (`/health/ready`, `status()`, `/metrics`) from blocking on long-running generation and to guarantee zero use-after-free during `unload_model()` / `shutdown()`, locks follow a strict total order:
+
+1. `lifecycle_mu_` — serializes `initialize()`, `load_model()`, `unload_model()`, and `shutdown()`.
+2. `meta_mu_` (`std::shared_mutex`) — guards atomic swap/snapshot of `std::shared_ptr<LoadedModelState>` (nanosecond critical section).
+3. `LoadedModelState::session_exec_mu` — serializes execution against a single `InferenceSession` without blocking `status()` / `is_ready()` / `prometheus_metrics()`.
+
+`RequestScheduler` clamps effective execution concurrency to `min(configured_max_parallel, active_backend.max_parallel_sessions)` so `active_requests` always reflects real backend execution rather than threads parked on a mutex.
+
+## 3. End-to-End Request Lifecycle & Unified Monotonic Deadline
 
 ```mermaid
 sequenceDiagram
-    participant Core as C++ InferenceRuntime
-    participant Client as MlxBackend (PipeIpcClient)
-    participant Worker as llminfer-mlx-worker (Swift)
+    participant Client
+    participant Server as ApiServer / CLI
+    participant Sched as RequestScheduler
+    participant RT as InferenceRuntime
+    participant Backend as GGUF / MLX Session
 
-    Note over Client,Worker: Worker starts lazily ONLY on first MLX operation
-    Core->>Client: load_model(path)
-    Client->>Worker: fork() + execv() with inherited stdin/stdout pipes
-    Client->>Worker: [len][{"op":"hello","protocol_version":1}]
-    Worker-->>Client: [len][{"op":"hello_ack","protocol_version":1,"worker_version":"..."}]
-    Client->>Worker: [len][{"op":"load_model","path":"..."}]
-    Worker-->>Client: [len][{"op":"load_ack","active_memory_bytes":...}]
-    Core->>Client: generate_prompt(prompt, sampling, cancel)
-    Client->>Worker: [len][{"op":"generate","request_id":N,...}]
-    loop Streaming tokens
-        Worker-->>Client: [len][{"op":"token","text":"..."}]
-        Client-->>Core: StreamCallback(TextDelta)
+    Client->>Server: Request (optional timeout_ms)
+    Server->>RT: generate(req with unified monotonic deadline)
+    RT->>Sched: execute(req_id, cancel, deadline)
+    Note over Sched: Instant CancelToken wakeup if cancelled while queued<br/>QueueTimeout if deadline expires in queue
+    Sched->>RT: Slot acquired (queue_wait_ms, unified_deadline)
+    RT->>RT: Snapshot shared_ptr<LoadedModelState>, lock session_exec_mu
+    RT->>RT: ContextManager overflow check & ChatTemplateEngine render
+    RT->>Backend: generate_prompt(..., unified_deadline)
+    loop Token Generation
+        Backend-->>RT: TextDelta / ReasoningDelta
+        RT-->>Server: Canonical GenerationEvent
+        Server-->>Client: SSE chunk / Terminal output
     end
-    opt Client cancels or disconnects
-        Client->>Worker: [len][{"op":"cancel","request_id":N}]
-        Worker-->>Client: [len][{"op":"cancelled","request_id":N}]
-    end
-    Worker-->>Client: [len][{"op":"done","prompt_tokens":...,"completion_tokens":...}]
-    Core->>Client: shutdown()
-    Client->>Worker: [len][{"op":"shutdown"}]
-    Worker-->>Client: [len][{"op":"shutdown_ack"}] + clean exit
+    RT-->>Server: ToolCallStart -> ToolCallDelta -> ToolCallComplete -> Completed
 ```
 
-## Ownership & Threading Guarantees
+## 4. Cooperative Cancellation Sequence
 
-- **`InferenceRuntime`**: Synchronizes backend loading/unloading and session execution via `state_mu_` plus bounded `RequestScheduler` (`max_parallel_requests = 1` default).
-- **`InferenceSession`**: Single-request active ownership; `CancelToken` (`std::atomic<bool>`) is lock-free and safe to trigger from signal handlers (`SIGINT`) or HTTP disconnect callbacks on any thread.
-- **SSE Backpressure**: `BoundedSseQueue` caps buffered SSE frames at 64 items per stream; a slow/disconnected HTTP client immediately cancels token generation via `CancelToken`.
-- **RAII**: All native `llama_model`, `llama_context`, `llama_batch_ext`, `llama_sampler`, OpenSSL contexts, and POSIX file descriptors/worker PIDs are managed via RAII guards.
+```mermaid
+sequenceDiagram
+    participant Trigger as Ctrl+C / Client Disconnect / Deadline
+    participant Token as CancelToken
+    participant Sched as RequestScheduler
+    participant Backend as GGUF / MLX Backend
+
+    Trigger->>Token: cancel(client_disconnected)
+    Token->>Sched: Listener wakes cv_.notify_all() immediately
+    Token->>Backend: GGUF llama_set_abort_callback() / MLX IPC {"op":"cancel"}
+    Backend->>Backend: Abort decode loop & reset KV/batch state
+    Backend-->>Trigger: ErrorCode::Cancelled / ClientDisconnected / InferenceTimeout
+    Note over Backend: Session remains clean and ready for subsequent requests
+```
+
+## 5. Cache Isolation Policy
+
+KV cache prefix reuse in the GGUF backend requires an exact match on:
+- `model_id`
+- `tokenizer_id` (vocab size)
+- `effective_template` (resolved template ID / override)
+- `boundary_id` (SHA-256 keyed authenticated client/session boundary; empty boundary disables reuse)
+- `context_size`
+- `kv_cache_config` (`kv_cache_type_k / kv_cache_type_v`)
+- `session_id`
+
+Cross-client cache sharing is disabled by default. Context shifting, cancellation, and timeouts invalidate cached prefix state cleanly so stale positions are never reused.

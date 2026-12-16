@@ -1,0 +1,50 @@
+# Native C ABI & Go/CGO Integration Guide (Experimental v0.1)
+
+> **Status: EXPERIMENTAL** — While `LLMINFER_C_ABI_VERSION_MAJOR == 0`, ABI compatibility across minor updates is not permanently guaranteed. Always check `llminfer_abi_version()` and initialize option structs via `llminfer_*_options_default()`.
+
+## 1. Purpose & Separation of Concerns
+
+`libllminfer` (`include/llminfer/c_api.h`) allows host applications — including Go applications such as [LLMTUI](https://github.com/patrikcze/llmtui) — to embed LLMinfer's transport-independent `llminfer_core` directly **without launching a local HTTP server**.
+
+| Responsibility | Host Application (e.g. LLMTUI) | LLMinfer (`libllminfer` / REST) |
+|---|---|---|
+| Agent loop, planning, memory orchestration | Owned by host | Not implemented |
+| Tool execution, MCP servers, shell/FS access | Owned by host | Explicitly excluded |
+| Model loading, tokenization, templates, KV cache, GPU inference, streaming, tool-call parsing | Delegates to LLMinfer | Owned by LLMinfer |
+
+Two supported integration paths exist:
+1. **HTTP/HTTPS REST Interface** (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) — recommended for process isolation and standard SDK interoperability.
+2. **Experimental Native C ABI via CGO** — lowest overhead, zero HTTP server, direct in-process GGUF execution (native MLX execution still launches the isolated `llminfer-mlx-worker` subprocess lazily when an MLX model is loaded).
+
+## 2. Building `libllminfer` (Core-Only, Zero HTTP/OpenSSL)
+
+```bash
+cmake --preset macos-arm64-core-only-release
+cmake --build --preset macos-arm64-core-only-release -j
+```
+
+Produces:
+- macOS: `build/macos-arm64-core-only-release/libllminfer.0.1.0.dylib` (and `libllminfer_static.a`)
+- Linux (`linux-x64-core-only-release`): `libllminfer.so.0.1.0` (and `libllminfer_static.a`)
+- Windows (`-DLLMINFER_BUILD_C_API=ON`): `llminfer.dll`
+
+## 3. Ownership, Thread Safety, and Callback Guarantees
+
+- **Exception boundary:** No C++ exception ever crosses `extern "C"`. All errors return a fixed-width `llminfer_status_t` and optional `llminfer_error_t*`.
+- **Memory ownership:** Every allocated return value has an explicit destructor:
+  - `llminfer_runtime_t*` -> `llminfer_runtime_destroy()`
+  - `llminfer_cancel_token_t*` -> `llminfer_cancel_token_destroy()`
+  - `llminfer_generation_result_t*` -> `llminfer_result_free()`
+  - `llminfer_error_t*` -> `llminfer_error_free()`
+  - `char*` JSON outputs -> `llminfer_string_free()`
+- **Thread safety:**
+  - `llminfer_cancel_token_cancel()` is thread-safe and idempotent from any goroutine or thread.
+  - `llminfer_runtime_is_ready()` and `llminfer_runtime_status_json()` are non-blocking and safe to call while `llminfer_generate()` is executing.
+  - `llminfer_event_callback_t` executes **synchronously on the thread calling `llminfer_generate()`** (safe for `cgo.Handle`).
+  - **Callback restriction:** Callbacks MUST NOT re-enter `llminfer_generate()`, `llminfer_model_unload()`, or `llminfer_runtime_destroy()` on the same runtime. Returning `false` or calling `llminfer_cancel_token_cancel()` from the callback is safe and triggers immediate cooperative cancellation.
+  - Strings inside `llminfer_event_t` are valid **only** for the duration of the callback; copy them if needed afterward.
+
+## 4. Reference Examples
+
+- **Pure C11 integration test:** [tests/c_api/test_c_api.c](../../tests/c_api/test_c_api.c)
+- **Minimal Go/CGO embedding example:** [examples/go-cgo/main.go](../../examples/go-cgo/main.go)

@@ -34,6 +34,23 @@ flowchart TD
     WORKER --> AS
 ```
 
+## Feature Status & Evidence Matrix
+
+| Category | Feature | Status |
+|---|---|---|
+| **Verified** | Transport-independent C++20 `llminfer_core` (zero HTTP/OpenSSL dependency when `LLMINFER_BUILD_SERVER=OFF`) | **VERIFIED** |
+| **Verified** | Native GGUF inference (`llama.cpp` v1.1.1) on Apple M5 Metal & CPU/Accelerate (small dense, Gemma 4 26B-A4B MoE, 2-shard Qwen4-35B-A3B up to 32K ctx) | **VERIFIED** |
+| **Verified** | Native Swift MLX inference (`mlx-swift-lm` 3.33.0, zero Python) on Apple M5 (`Qwen3-4B-Instruct-2507-4bit` up to 16K ctx) | **VERIFIED** |
+| **Verified** | Non-blocking operational status, backend-clamped concurrency, unified monotonic deadlines, cooperative cancel-recovery (GGUF & MLX), SHA-256 tenant KV cache isolation | **VERIFIED** |
+| **Verified** | Golden chat templates (Qwen/ChatML, Llama 3, Gemma, Mistral, GPT-OSS) & multi-format tool-call parsing (XML, Mistral `[TOOL_CALLS]`, Gemma `<\|call:...>`, JSON) + Gemma 4 `<\|channel>thought` separation | **VERIFIED** |
+| **Verified** | OpenAI (`models`, `chat/completions`, distinct `responses`, `completions`) & Anthropic (`messages`, `count_tokens`) REST/SSE over OpenSSL TLS 1.2/1.3 — verified with official **OpenAI & Anthropic Python SDKs**, **OpenAI & Anthropic Go SDKs**, and `curl` | **VERIFIED** |
+| **Verified** | Statistical Benchmark v2 (`min`/`max`/`mean`/`median`/`stddev`/`p95`, `--cached-prefix`) & standalone macOS package execution outside build directory | **VERIFIED** |
+| **Available (CI Compiled)** | Windows x86_64 CPU, Linux x86_64 CPU + ASan/UBSan, Linux ARM64 CPU binaries & unit suites | **CI VERIFIED** |
+| **Available (Hardware Pending)** | NVIDIA CUDA (Windows/Linux), Vulkan (Windows/Linux), Multi-GPU `--tensor-split`, PowerShell `Invoke-RestMethod` live execution | **IMPLEMENTED (GPU HW UNVERIFIED)** |
+| **Experimental** | Native versioned C ABI (`include/llminfer/c_api.h`, `libllminfer.dylib`/`.so`/`.dll`) + pure C11 test & Go/CGO embedding example (`examples/go-cgo/`) | **EXPERIMENTAL (VERIFIED)** |
+| **Unsupported** | Multimodal image/audio inputs, hosted provider tools (`web_search`, `computer_use`, `store=true`, `previous_response_id`), built-in agent/MCP/shell tool execution | **UNSUPPORTED (EXPLICITLY REJECTED)** |
+| **Planned** | Continuous batching (`n_seq_max > 1`), MLX guided JSON generation (`MLXGuidedGeneration`), optional mTLS & sandboxed GGUF worker | **PLANNED** |
+
 ## Implemented Capabilities
 
 - **Dual Native Backends**:
@@ -84,6 +101,16 @@ cmake --preset windows-x64-cpu-release # or windows-x64-cuda-release / windows-x
 cmake --build --preset windows-x64-cpu-release -j
 ctest --preset windows-x64-cpu-release --output-on-failure
 ```
+
+### Core-Only & Experimental C ABI Build (Zero HTTP Server / Zero OpenSSL)
+
+```bash
+cmake --preset macos-arm64-core-only-release   # or linux-x64-core-only-release
+cmake --build --preset macos-arm64-core-only-release -j
+ctest --preset macos-arm64-core-only-release --output-on-failure
+```
+
+See [docs/integration/native-c-abi.md](docs/integration/native-c-abi.md) and [examples/go-cgo/](examples/go-cgo/) for embedding `libllminfer` in C or Go via CGO without launching an HTTP server.
 
 ## Quick Start
 

@@ -209,7 +209,12 @@ TEST_CASE("REST API server: Auth, OpenAI Chat/Responses/Models, Anthropic Messag
         REQUIRE(rs->status == 200);
         REQUIRE(rs->body.find("event: response.created") != std::string::npos);
         REQUIRE(rs->body.find("event: response.output_text.delta") != std::string::npos);
-        REQUIRE(rs->body.find("event: response.completed") != std::string::npos);
+        // When max_output_tokens (8) truncates output, OpenAI Responses spec requires response.incomplete;
+        // otherwise response.completed.
+        const bool saw_terminal =
+            (rs->body.find("event: response.incomplete") != std::string::npos) ||
+            (rs->body.find("event: response.completed") != std::string::npos);
+        REQUIRE(saw_terminal);
     }
 
     // 8. Anthropic POST /v1/messages/count_tokens & POST /v1/messages (non-streaming + SSE)
