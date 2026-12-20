@@ -35,6 +35,37 @@ void llama_log_bridge(enum ggml_log_level level, const char* text, void* /*user_
     }
 }
 
+std::mutex& llama_global_init_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+uint64_t& llama_global_init_refcount() {
+    static uint64_t count = 0;
+    return count;
+}
+
+void acquire_llama_backend() {
+    std::lock_guard<std::mutex> lock(llama_global_init_mutex());
+    uint64_t& count = llama_global_init_refcount();
+    if (count == 0) {
+        llama_log_set(llama_log_bridge, nullptr);
+        llama_backend_init();
+    }
+    ++count;
+}
+
+void release_llama_backend() {
+    std::lock_guard<std::mutex> lock(llama_global_init_mutex());
+    uint64_t& count = llama_global_init_refcount();
+    if (count > 0) {
+        --count;
+        if (count == 0) {
+            llama_backend_free();
+        }
+    }
+}
+
 struct GgufAbortContext {
     const std::atomic<bool>* cancel_flag = nullptr;
     bool has_deadline = false;
@@ -432,7 +463,9 @@ public:
         std::string full_output;
         std::string pending_emit;
         std::vector<int32_t> generated_tokens;
+        std::vector<int32_t> committed_tokens;
         generated_tokens.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
+        committed_tokens.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
 
         FinishReason finish_reason = FinishReason::Length;
         bool timed_out = false;
@@ -531,20 +564,27 @@ public:
             }
 
             // Emit characters guaranteed not to be part of a partial stop sequence
+            // and never split a multi-byte UTF-8 code point at the holdback boundary.
             const size_t holdback = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
             if (pending_emit.size() > holdback) {
-                const size_t emit_len = pending_emit.size() - holdback;
-                std::string safe_chunk = pending_emit.substr(0, emit_len);
-                pending_emit.erase(0, emit_len);
-                full_output += safe_chunk;
-                if (on_event) {
-                    GenerationEvent ev;
-                    ev.type = GenerationEventType::TextDelta;
-                    ev.text = safe_chunk;
-                    if (!on_event(ev)) {
-                        finish_reason = FinishReason::Cancelled;
-                        pending_emit.clear();
-                        break;
+                size_t emit_len = pending_emit.size() - holdback;
+                while (emit_len > 0 &&
+                       (static_cast<unsigned char>(pending_emit[emit_len]) & 0xC0U) == 0x80U) {
+                    --emit_len;
+                }
+                if (emit_len > 0) {
+                    std::string safe_chunk = pending_emit.substr(0, emit_len);
+                    pending_emit.erase(0, emit_len);
+                    full_output += safe_chunk;
+                    if (on_event) {
+                        GenerationEvent ev;
+                        ev.type = GenerationEventType::TextDelta;
+                        ev.text = safe_chunk;
+                        if (!on_event(ev)) {
+                            finish_reason = FinishReason::Cancelled;
+                            pending_emit.clear();
+                            break;
+                        }
                     }
                 }
             }
@@ -594,6 +634,8 @@ public:
                 return Error::make(ErrorCode::InferenceFailed,
                                    "llama_process failed during token generation (rc=" + std::to_string(rc) + ")");
             }
+            // Invariant: only tokens successfully committed to backend KV state enter committed_tokens.
+            committed_tokens.push_back(tok);
         }
 
         // Flush remaining UTF-8 & stop-sequence holdback buffer
@@ -624,7 +666,7 @@ public:
         } else {
             last_cache_key_ = cur_key;
             last_tokens_ = prompt_tokens;
-            last_tokens_.insert(last_tokens_.end(), generated_tokens.begin(), generated_tokens.end());
+            last_tokens_.insert(last_tokens_.end(), committed_tokens.begin(), committed_tokens.end());
             context_used_ = static_cast<uint32_t>(cur_pos);
         }
 
@@ -777,8 +819,7 @@ public:
 
     Result<void> initialize() override {
         if (initialized_) return Result<void>::success();
-        llama_log_set(llama_log_bridge, nullptr);
-        llama_backend_init();
+        acquire_llama_backend();
         initialized_ = true;
         return Result<void>::success();
     }
@@ -786,7 +827,7 @@ public:
     void shutdown() override {
         unload_model();
         if (initialized_) {
-            llama_backend_free();
+            release_llama_backend();
             initialized_ = false;
         }
     }

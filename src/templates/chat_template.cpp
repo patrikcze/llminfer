@@ -93,11 +93,28 @@ std::vector<Message> prepare_messages_with_tools(
     // Materialize structured content blocks / tool_calls into m.content so native backend
     // chat formatters (llama_chat_apply_template & MLX tokenizer.applyChatTemplate)
     // never receive empty strings for Anthropic-style block-array messages.
+    // Clear materialized tool_calls/blocks on the local copy so render_*() never duplicates them.
     for (auto& m : out) {
-        if (m.content.empty() && (!m.blocks.empty() || !m.tool_calls.empty())) {
+        if (!m.tool_calls.empty()) {
             m.content = format_message_body(m);
-        } else if (!m.content.empty() && !m.tool_calls.empty()) {
+            m.tool_calls.clear();
+            m.blocks.clear();
+        } else if (m.content.empty() && !m.blocks.empty()) {
             m.content = format_message_body(m);
+            m.blocks.clear();
+        } else if (!m.content.empty() && !m.blocks.empty()) {
+            std::string extra_blocks;
+            for (const auto& b : m.blocks) {
+                if (b.type == ContentBlockType::ToolUse) {
+                    extra_blocks += "\n<tool_call>\n{\"name\": " + nlohmann::json(b.tool_name).dump() +
+                                    ", \"arguments\": " + (b.tool_input_json.empty() ? "{}" : b.tool_input_json) +
+                                    "}\n</tool_call>\n";
+                } else if (b.type == ContentBlockType::ToolResult) {
+                    extra_blocks += "\n<tool_response>\n" + b.text + "\n</tool_response>";
+                }
+            }
+            if (!extra_blocks.empty()) m.content += extra_blocks;
+            m.blocks.clear();
         }
     }
     const std::string tool_instr = render_tools_instruction(tools, choice);

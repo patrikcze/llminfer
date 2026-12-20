@@ -1,9 +1,11 @@
 #include "llminfer/c_api.h"
 
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -16,6 +18,34 @@
 
 struct llminfer_runtime {
     std::unique_ptr<llminfer::InferenceRuntime> impl;
+    mutable std::mutex lifecycle_mu;
+    mutable std::condition_variable lifecycle_cv;
+    uint64_t active_calls = 0;
+    bool destroying = false;
+
+    bool enter_call() const noexcept {
+        std::lock_guard<std::mutex> lock(lifecycle_mu);
+        if (destroying || !impl) return false;
+        ++active_calls;
+        return true;
+    }
+
+    void leave_call() const noexcept {
+        std::lock_guard<std::mutex> lock(lifecycle_mu);
+        if (active_calls > 0) --active_calls;
+        if (active_calls == 0 && destroying) {
+            lifecycle_cv.notify_all();
+        }
+    }
+};
+
+struct RuntimeCallGuard {
+    const llminfer_runtime_t* rt = nullptr;
+    bool entered = false;
+    explicit RuntimeCallGuard(const llminfer_runtime_t* r) : rt(r), entered(r ? r->enter_call() : false) {}
+    ~RuntimeCallGuard() {
+        if (entered && rt) rt->leave_call();
+    }
 };
 
 struct llminfer_cancel_token {
@@ -230,7 +260,8 @@ llminfer_status_t llminfer_runtime_create(
         auto init_r = rt->initialize(false);
         if (!init_r.ok()) return set_err_from(out_err, init_r.error());
 
-        auto* handle = new llminfer_runtime{std::move(rt)};
+        auto* handle = new llminfer_runtime();
+        handle->impl = std::move(rt);
         *out_rt = handle;
         return LLMINFER_STATUS_OK;
     } catch (const std::exception& e) {
@@ -242,6 +273,21 @@ llminfer_status_t llminfer_runtime_create(
 
 void llminfer_runtime_destroy(llminfer_runtime_t* rt) {
     try {
+        if (!rt) return;
+        llminfer::InferenceRuntime* impl_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(rt->lifecycle_mu);
+            rt->destroying = true;
+            impl_ptr = rt->impl.get();
+        }
+        // Trigger cooperative cancellation/shutdown outside the lock before draining active calls.
+        if (impl_ptr) {
+            impl_ptr->shutdown();
+        }
+        {
+            std::unique_lock<std::mutex> lock(rt->lifecycle_mu);
+            rt->lifecycle_cv.wait(lock, [rt] { return rt->active_calls == 0; });
+        }
         delete rt;
     } catch (...) {
     }
@@ -254,7 +300,8 @@ llminfer_status_t llminfer_runtime_capabilities_json(
     llminfer_error_t** out_err) {
     try {
         if (out_err) *out_err = nullptr;
-        if (!rt || !rt->impl || !out_json) {
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !out_json) {
             return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or out_json");
         }
         *out_json = nullptr;
@@ -293,7 +340,8 @@ llminfer_status_t llminfer_runtime_inspect_model_json(
     llminfer_error_t** out_err) {
     try {
         if (out_err) *out_err = nullptr;
-        if (!rt || !rt->impl || !model_path || !out_json) {
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !model_path || !out_json) {
             return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid arguments");
         }
         *out_json = nullptr;
@@ -322,7 +370,8 @@ llminfer_status_t llminfer_runtime_inspect_model_json(
 
 bool llminfer_runtime_is_ready(const llminfer_runtime_t* rt) {
     try {
-        return (rt && rt->impl) ? rt->impl->is_ready() : false;
+        RuntimeCallGuard guard(rt);
+        return guard.entered ? rt->impl->is_ready() : false;
     } catch (...) {
         return false;
     }
@@ -334,7 +383,8 @@ llminfer_status_t llminfer_runtime_status_json(
     llminfer_error_t** out_err) {
     try {
         if (out_err) *out_err = nullptr;
-        if (!rt || !rt->impl || !out_json) {
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !out_json) {
             return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid arguments");
         }
         *out_json = nullptr;
@@ -367,7 +417,8 @@ llminfer_status_t llminfer_model_load(
     llminfer_error_t** out_err) {
     try {
         if (out_err) *out_err = nullptr;
-        if (!rt || !rt->impl || !model_path || !*model_path) {
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !model_path || !*model_path) {
             return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or model_path");
         }
         llminfer_model_options_t eff = opts ? *opts : llminfer_model_options_default();
@@ -410,7 +461,8 @@ llminfer_status_t llminfer_model_load(
 llminfer_status_t llminfer_model_unload(llminfer_runtime_t* rt, llminfer_error_t** out_err) {
     try {
         if (out_err) *out_err = nullptr;
-        if (!rt || !rt->impl) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime");
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime");
         auto r = rt->impl->unload_model();
         return r.ok() ? LLMINFER_STATUS_OK : set_err_from(out_err, r.error());
     } catch (const std::exception& e) {
@@ -423,7 +475,8 @@ llminfer_status_t llminfer_model_unload(llminfer_runtime_t* rt, llminfer_error_t
 llminfer_status_t llminfer_session_reset(llminfer_runtime_t* rt, llminfer_error_t** out_err) {
     try {
         if (out_err) *out_err = nullptr;
-        if (!rt || !rt->impl) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime");
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered) return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime");
         auto r = rt->impl->reset_session_context();
         return r.ok() ? LLMINFER_STATUS_OK : set_err_from(out_err, r.error());
     } catch (const std::exception& e) {
@@ -474,7 +527,8 @@ llminfer_status_t llminfer_generate(
     try {
         if (out_err) *out_err = nullptr;
         if (out_result) *out_result = nullptr;
-        if (!rt || !rt->impl || !opts) {
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !opts) {
             return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or opts");
         }
         if (opts->struct_size != sizeof(llminfer_generate_options_t) ||
@@ -515,14 +569,57 @@ llminfer_status_t llminfer_generate(
                 return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "messages_json_utf8 must be a non-empty JSON array");
             }
             for (const auto& jm : jmsgs) {
+                if (!jm.is_object()) {
+                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Each message entry must be a JSON object");
+                }
+                if (!jm.contains("role") || !jm["role"].is_string()) {
+                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Message entry must include a string 'role' field");
+                }
                 llminfer::Message m;
-                const std::string r = jm.value("role", "user");
+                const std::string r = jm["role"].get<std::string>();
                 if (r == "system") m.role = llminfer::Role::System;
                 else if (r == "developer") m.role = llminfer::Role::Developer;
                 else if (r == "assistant") m.role = llminfer::Role::Assistant;
                 else if (r == "tool") m.role = llminfer::Role::Tool;
-                else m.role = llminfer::Role::User;
-                m.content = jm.value("content", "");
+                else if (r == "user") m.role = llminfer::Role::User;
+                else {
+                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                                   "Unsupported message role '" + r + "' (expected system, developer, user, assistant, or tool)");
+                }
+                if (jm.contains("content") && jm["content"].is_string()) {
+                    m.content = jm["content"].get<std::string>();
+                }
+                if (jm.contains("tool_call_id") && jm["tool_call_id"].is_string()) {
+                    m.tool_call_id = jm["tool_call_id"].get<std::string>();
+                }
+                if (jm.contains("tool_calls") && jm["tool_calls"].is_array()) {
+                    for (const auto& jtc : jm["tool_calls"]) {
+                        if (!jtc.is_object()) continue;
+                        llminfer::ToolCall tc;
+                        tc.id = jtc.value("id", "");
+                        if (jtc.contains("function") && jtc["function"].is_object()) {
+                            tc.name = jtc["function"].value("name", "");
+                            if (jtc["function"].contains("arguments")) {
+                                tc.arguments_json = jtc["function"]["arguments"].is_string()
+                                                        ? jtc["function"]["arguments"].get<std::string>()
+                                                        : jtc["function"]["arguments"].dump();
+                            }
+                        } else {
+                            tc.name = jtc.value("name", "");
+                            if (jtc.contains("arguments_json") && jtc["arguments_json"].is_string()) {
+                                tc.arguments_json = jtc["arguments_json"].get<std::string>();
+                            } else if (jtc.contains("arguments")) {
+                                tc.arguments_json = jtc["arguments"].is_string()
+                                                        ? jtc["arguments"].get<std::string>()
+                                                        : jtc["arguments"].dump();
+                            }
+                        }
+                        if (!tc.name.empty()) {
+                            tc.status = llminfer::ToolCallStatus::Valid;
+                            m.tool_calls.push_back(std::move(tc));
+                        }
+                    }
+                }
                 req.messages.push_back(std::move(m));
             }
         } else {
