@@ -116,7 +116,7 @@ if(WIN32)
         NOMINMAX
         _CRT_SECURE_NO_WARNINGS
     )
-    target_link_libraries(llminfer_core PUBLIC psapi)
+    target_link_libraries(llminfer_core PUBLIC psapi ws2_32)
 endif()
 
 llminfer_apply_warnings(llminfer_core)

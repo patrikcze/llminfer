@@ -1,5 +1,7 @@
 #include "api/ollama/ollama_adapter.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <ctime>

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- **Multi-Model Serving & Hot-Swapping**: Thread-safe, memory-aware model registry (`[[models]]` TOML array) with explicit lifecycle states, RAII `ModelLease` ownership, single-flight lazy loading, idle timeouts, pinned protection, LRU eviction, and multi-model routing across OpenAI, Anthropic, and Ollama adapters.
+- **Native Multimodal Vision (GGUF `libmtmd` + MLX `MLXVLM`)**: Integrated standalone `llama.cpp` `libmtmd` (`--mmproj`, `--image`) and `mlx-swift-lm` `MLXVLM` (`VLMModelFactory`), backed by bounded C++20 media validation (PNG/JPEG/GIF/WebP magic bytes, 4096×4096 / 16 MP decompression-bomb guard, SSRF URL validator), OpenAI `image_url`/`input_image`, and Anthropic `image`.
+- **True GGUF Continuous Batching**: Added `GgufBatchedSession` (`--parallel` / `n_seq_max > 1`, up to 16 parallel sequences) combining active decode tokens and chunked prefills into unified `llama_process()` calls with isolated per-sequence KV slots, samplers, grammars, deadlines, and cancellation/reclamation.
+- **Explicit Verified Model Downloading**: Added pure C++20 `llminfer models pull` and `llminfer models verify` (isolated inside `llminfer_server`) with immutable Hugging Face commit resolution, HTTPS + SSRF enforcement, cross-host redirect credential stripping, path-traversal/symlink blocking, streaming FIPS 180-4 SHA-256 verification, `--strict` mode, atomic publish, and `llminfer-manifest.json`.
+- **Native GGUF Speculative Decoding**: Added target-authoritative draft-model speculative decoding (`--draft-model`, `--draft-max-tokens`) with vocabulary compatibility checks, batched target verification, exact KV rollback/sync, adaptive disable below 10% acceptance, and telemetry.
+- **Ollama-Compatible REST API**: Added `POST /api/chat`, `POST /api/generate` (`application/x-ndjson` streaming + sync + `keep_alive`), `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, and `POST /api/embed` under full auth/TLS/rate-limit middleware, with explicit HTTP 403 rejection of mutating endpoints (`/api/pull`, `/api/create`, `/api/delete`, `/api/copy`, `/api/push`).
+- **Additive C ABI Multi-Model Extensions**: Added `llminfer_models_list_json`, `llminfer_model_load_named`, and `llminfer_model_unload_named` preserving 100% v1/v2 ABI compatibility.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
