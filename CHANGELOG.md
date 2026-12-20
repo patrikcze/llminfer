@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.1] - 2026-12-20
+
+### Added
+- **MLX IPC Fault-Injection Suite & Pinned CI Fixture**: Added `llminfer_fake_mlx_worker` and `[mlx][ipc][fault]` tests (`tests/integration/test_mlx_fault_injection.cpp`) verifying worker env secret isolation, protocol/request-ID validation, split-frame reassembly, crash recovery, and deadline teardown; wired pinned SHA-256 GGUF fixture (`tests/fixtures/models.lock.json`) into serialized GitHub Actions CI.
+- **Release Pipeline Verification & Smoke Tests**: Added clean-directory packaged archive smoke tests verifying `llminfer version` matches `VERSION` and the SemVer release tag.
+
+### Security
+- **Release Workflow Hardening (`.github/workflows/release.yml`)**: Enforced job-level least-privilege permissions, `env:`-bound workflow inputs, strict SemVer tag validation, hard-fail tag/`VERSION`/binary mismatch checks, and immutable release publishing without `--clobber`.
+- **HTTP Request & Trace Hardening**: Validated `X-Forwarded-For` literals via `inet_pton`/`InetPtonA` with right-to-left trusted-proxy walking, bounded `RateLimiter` buckets (`16384` cap, failing closed), added per-principal active-request concurrency caps (`SlotLease`), added per-request KV boundary nonces on REST endpoints, and switched POSIX diagnostic trace files to atomic `open(..., O_NOFOLLOW, 0600)`.
+- **MLX Worker Environment Isolation**: Removed CWD-relative worker binary lookup and switched worker spawn to `execve()` with a minimal allowlisted environment.
+
+### Fixed
+- **SSE Queue Concurrency, Heartbeats & Callback Safety**: Synchronized `BoundedSseQueue` across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` with event (64) and byte (2 MiB) ceilings, deadline-aware `push`/`pop`, 15 s SSE keep-alive heartbeats, RAII `QueueFinishGuard`, worker exception containment, and strict `safe_on_event` return-value checks.
+- **MLX IPC Framing & Deadlines**: Enabled `O_NONBLOCK` and macOS `F_SETNOSIGPIPE`, added deadline-aware `write_all()`, persistent `RxState` partial-frame reassembly across `poll()` slices, strict `request_id` correlation, unconditional teardown on timeout/protocol errors, and bounded 200 ms best-effort shutdown writes.
+- **GGUF KV Cache Commit Invariant & UTF-8 Holdback**: Recorded `last_tokens_` only from `committed_tokens` after `llama_process()` succeeds, and backed up stop-sequence holdback boundaries past UTF-8 continuation bytes so multi-byte code points are never split.
+- **Template Tool-Call Deduplication & Structured Output Errors**: Cleared materialized `tool_calls`/`blocks` on local copies in `prepare_messages_with_tools()` to avoid duplicate `<tool_call>` blocks, and returned `ErrorCode::UnsupportedFeature` when `response_format_json` is requested on backends without grammar support (such as MLX).
+- **C ABI Lifecycle & Role Validation**: Added process-wide refcounted `llama_backend_init()`/`llama_backend_free()`, active-call drain (`RuntimeCallGuard`) in `llminfer_runtime_destroy()`, strict message role validation returning `LLMINFER_STATUS_INVALID_ARGUMENT`, and `tool_call_id`/`tool_calls` passthrough.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
