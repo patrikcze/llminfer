@@ -456,12 +456,19 @@ Result<ModelMetadata> InferenceRuntime::load_model_named(const std::string& id_o
         st->reserved_memory_bytes, measured_bytes, st->model_load_ms);
 
     ModelMetadata out_meta = st->metadata;
+    uint32_t max_cap = 1;
     {
         std::unique_lock<std::shared_mutex> mlk(meta_mu_);
         resident_models_[canonical_id] = st;
         if (!active_state_ || config_.runtime.default_model_id == canonical_id) {
             active_state_ = st;
         }
+        for (const auto& [_, r] : resident_models_) {
+            if (r) max_cap = std::max(max_cap, r->backend_caps.max_parallel_sessions);
+        }
+    }
+    if (scheduler_) {
+        scheduler_->set_backend_concurrency_limit(max_cap);
     }
     return finish_flight(out_meta);
 }

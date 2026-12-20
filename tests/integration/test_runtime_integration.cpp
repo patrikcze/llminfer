@@ -668,3 +668,122 @@ TEST_CASE("Multi-model registry: lazy loading, concurrent single-flight, LRU evi
     REQUIRE(rt.unload_model_named("chat-a").ok());
     REQUIRE(rt.model_manager().find_registered("chat-a")->state == ModelResidencyState::Unloaded);
 }
+
+TEST_CASE("GGUF continuous batching: 4-slot concurrent greedy parity and isolated cancellation",
+          "[integration][gguf][batching]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 but no GGUF fixture found");
+        }
+        SKIP("No local GGUF model found");
+    }
+
+    const std::vector<std::string> prompts = {
+        "Praha je",
+        "Brno je",
+        "Vltava je",
+    };
+
+    // 1. Capture serial greedy reference token IDs (n_seq_max = 1)
+    std::vector<std::vector<int32_t>> ref_tokens(prompts.size());
+    {
+        AppConfig cfg;
+        cfg.runtime.max_parallel_requests = 1;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+        ModelLoadOptions opts = cfg.to_load_options();
+        opts.context_size = 256;
+        opts.gpu_layers = 0;
+        opts.max_parallel_sequences = 1;
+        REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            GenerationRequest req;
+            req.is_raw_completion = true;
+            req.raw_prompt = prompts[i];
+            req.sampling.temperature = 0.0f;
+            req.sampling.max_tokens = 12;
+            req.prefix_cache_policy = PrefixCachePolicy::Off;
+            auto r = rt.generate(req);
+            REQUIRE(r.ok());
+            REQUIRE(r.value().completion_token_ids.size() == 12);
+            ref_tokens[i] = r.value().completion_token_ids;
+        }
+    }
+
+    // 2. Run 4 concurrent requests (3 greedy parity + 1 mid-stream cancellation) with n_seq_max = 4
+    {
+        AppConfig cfg;
+        cfg.runtime.max_parallel_requests = 4;
+        cfg.runtime.max_queued_requests = 16;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+        ModelLoadOptions opts = cfg.to_load_options();
+        opts.context_size = 256;
+        opts.gpu_layers = 0;
+        opts.max_parallel_sequences = 4;
+        REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+        auto caps = rt.backend_capabilities(false);
+        bool saw_batching = false;
+        for (const auto& c : caps) {
+            if (c.supports_continuous_batching && c.continuous_batching_capacity == 4) {
+                saw_batching = true;
+            }
+        }
+        REQUIRE(saw_batching);
+
+        std::vector<Result<GenerationResult>> results(3, Error::make(ErrorCode::InternalError, "init"));
+        Result<GenerationResult> cancelled_res = Error::make(ErrorCode::InternalError, "init");
+
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < 3; ++i) {
+            threads.emplace_back([&, i]() {
+                GenerationRequest req;
+                req.is_raw_completion = true;
+                req.raw_prompt = prompts[i];
+                req.sampling.temperature = 0.0f;
+                req.sampling.max_tokens = 12;
+                req.prefix_cache_policy = PrefixCachePolicy::Off;
+                results[i] = rt.generate(req);
+            });
+        }
+        threads.emplace_back([&]() {
+            GenerationRequest req;
+            req.is_raw_completion = true;
+            req.raw_prompt = "Ostrava je";
+            req.sampling.temperature = 0.0f;
+            req.sampling.max_tokens = 32;
+            req.prefix_cache_policy = PrefixCachePolicy::Off;
+            std::atomic<int> deltas{0};
+            cancelled_res = rt.generate(req, [&](const GenerationEvent& ev) {
+                if (ev.type == GenerationEventType::TextDelta && deltas.fetch_add(1) >= 2) {
+                    req.cancel.cancel();
+                    return false;
+                }
+                return true;
+            });
+        });
+
+        for (auto& t : threads) t.join();
+
+        REQUIRE_FALSE(cancelled_res.ok());
+        REQUIRE(cancelled_res.error().code == ErrorCode::Cancelled);
+
+        for (size_t i = 0; i < 3; ++i) {
+            REQUIRE(results[i].ok());
+            REQUIRE(results[i].value().completion_token_ids == ref_tokens[i]);
+        }
+
+        // 3. Follow-up request after slot reclamation succeeds cleanly
+        GenerationRequest follow;
+        follow.is_raw_completion = true;
+        follow.raw_prompt = prompts[0];
+        follow.sampling.temperature = 0.0f;
+        follow.sampling.max_tokens = 12;
+        auto rf = rt.generate(follow);
+        REQUIRE(rf.ok());
+        REQUIRE(rf.value().completion_token_ids == ref_tokens[0]);
+    }
+}

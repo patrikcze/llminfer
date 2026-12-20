@@ -1,9 +1,12 @@
 #include "gguf_backend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -1012,6 +1015,675 @@ private:
 #endif
 };
 
+// ============================================================================
+// GgufBatchedSession — True multi-sequence continuous batching (n_seq_max > 1)
+//
+// A single dedicated worker thread owns llama_context and llama_batch_ext,
+// dynamically admitting queued requests into free sequence slots (seq_id 0..N-1),
+// combining chunked prefills and multi-sequence decodes into unified
+// llama_process() calls, and releasing per-sequence KV slots immediately on
+// completion, cancellation, or deadline expiry without disturbing other slots.
+// ============================================================================
+class GgufBatchedSession final : public InferenceSession {
+public:
+    GgufBatchedSession(
+        llama_model* model,
+        ModelMetadata metadata,
+        ModelLoadOptions opts,
+        std::unique_ptr<llama_context, ContextDeleter> ctx,
+        std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch,
+        uint32_t max_sequences,
+        uint32_t per_slot_ctx)
+        : model_(model),
+          vocab_(llama_model_get_vocab(model)),
+          metadata_(std::move(metadata)),
+          opts_(std::move(opts)),
+          ctx_(std::move(ctx)),
+          batch_(std::move(batch)),
+          max_sequences_(max_sequences),
+          per_slot_ctx_(per_slot_ctx) {
+        worker_ = std::thread([this]() { worker_loop(); });
+    }
+
+    ~GgufBatchedSession() override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    Result<std::vector<int32_t>> tokenize(
+        const std::string& text, bool add_special, bool parse_special) override {
+        if (!vocab_) return Error::make(ErrorCode::InternalError, "Vocabulary not initialized");
+        if (text.size() > static_cast<size_t>(INT32_MAX / 2)) {
+            return Error::make(ErrorCode::InvalidArgument, "Input text too large to tokenize");
+        }
+        int32_t n = llama_tokenize(
+            vocab_, text.data(), static_cast<int32_t>(text.size()),
+            nullptr, 0, add_special, parse_special);
+        if (n == INT32_MIN) {
+            return Error::make(ErrorCode::InvalidArgument, "Tokenization size overflow");
+        }
+        const int32_t needed = (n < 0) ? -n : n;
+        std::vector<llama_token> toks(static_cast<size_t>(needed));
+        int32_t actual = llama_tokenize(
+            vocab_, text.data(), static_cast<int32_t>(text.size()),
+            toks.data(), needed, add_special, parse_special);
+        if (actual < 0) {
+            return Error::make(ErrorCode::InternalError, "Tokenization failed");
+        }
+        toks.resize(static_cast<size_t>(actual));
+        return std::vector<int32_t>(toks.begin(), toks.end());
+    }
+
+    Result<std::string> detokenize(
+        const std::vector<int32_t>& tokens, bool remove_special) override {
+        if (!vocab_) return Error::make(ErrorCode::InternalError, "Vocabulary not initialized");
+        if (tokens.empty()) return std::string{};
+        int32_t cap = static_cast<int32_t>(std::min<size_t>(tokens.size() * 8 + 64, 16 * 1024 * 1024));
+        std::string buf(static_cast<size_t>(cap), '\0');
+        int32_t n = llama_detokenize(
+            vocab_, tokens.data(), static_cast<int32_t>(tokens.size()),
+            buf.data(), cap, remove_special, false);
+        if (n < 0) {
+            const int32_t needed = -n;
+            if (needed > 64 * 1024 * 1024) {
+                return Error::make(ErrorCode::InternalError, "Detokenized text exceeds safety bound");
+            }
+            buf.resize(static_cast<size_t>(needed));
+            n = llama_detokenize(
+                vocab_, tokens.data(), static_cast<int32_t>(tokens.size()),
+                buf.data(), needed, remove_special, false);
+            if (n < 0) return Error::make(ErrorCode::InternalError, "Detokenization failed");
+        }
+        buf.resize(static_cast<size_t>(n));
+        return buf;
+    }
+
+    Result<std::string> apply_chat_template(
+        const std::vector<Message>& messages,
+        bool add_generation_prompt,
+        const std::string& override_template) override {
+        const char* tmpl = override_template.empty()
+                               ? llama_model_chat_template(model_, nullptr)
+                               : override_template.c_str();
+        if (!tmpl || *tmpl == '\0') {
+            return Error::make(ErrorCode::UnsupportedFeature,
+                               "Model does not contain an embedded GGUF chat template");
+        }
+        std::vector<std::string> roles;
+        std::vector<std::string> contents;
+        roles.reserve(messages.size());
+        contents.reserve(messages.size());
+        std::vector<llama_chat_message> cmsgs;
+        cmsgs.reserve(messages.size());
+        for (const auto& m : messages) {
+            roles.emplace_back(m.role == Role::Developer ? "system" : role_name(m.role));
+            contents.emplace_back(m.content);
+            cmsgs.push_back(llama_chat_message{roles.back().c_str(), contents.back().c_str()});
+        }
+        int32_t needed = llama_chat_apply_template(
+            tmpl, cmsgs.data(), cmsgs.size(), add_generation_prompt, nullptr, 0);
+        if (needed < 0) {
+            return Error::make(ErrorCode::UnsupportedFeature,
+                               "llama_chat_apply_template does not support this Jinja template format");
+        }
+        std::string out(static_cast<size_t>(needed) + 1, '\0');
+        int32_t written = llama_chat_apply_template(
+            tmpl, cmsgs.data(), cmsgs.size(), add_generation_prompt,
+            out.data(), static_cast<int32_t>(out.size()));
+        if (written < 0) {
+            return Error::make(ErrorCode::InternalError, "Failed to apply GGUF chat template");
+        }
+        out.resize(static_cast<size_t>(written));
+        return out;
+    }
+
+    Result<GenerationResult> generate_prompt(
+        const std::string& formatted_prompt,
+        const SamplingParams& sampling,
+        const CancelToken& cancel,
+        const StreamCallback& on_event,
+        const SessionGenerateOptions& gen_opts) override {
+
+        if (!gen_opts.images.empty()) {
+            return Error::make(
+                ErrorCode::UnsupportedFeature,
+                "Multimodal vision inputs are not supported in continuous batching mode (max_parallel_sequences > 1)");
+        }
+        if (cancel.is_cancelled()) {
+            const auto code = cancel.is_client_disconnected() ? ErrorCode::ClientDisconnected : ErrorCode::Cancelled;
+            return Error::make(code, "Generation cancelled");
+        }
+        if (gen_opts.deadline.has_value() && Clock::now() >= *gen_opts.deadline) {
+            return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired before tokenization");
+        }
+
+        // Tokenize on caller thread (read-only vocab_)
+        bool effective_add_bos = gen_opts.add_bos;
+        if (effective_add_bos && vocab_) {
+            const llama_token bos_tok = llama_vocab_bos(vocab_);
+            if (bos_tok != LLAMA_TOKEN_NULL) {
+                char bos_buf[64];
+                int32_t blen = llama_token_to_piece(vocab_, bos_tok, bos_buf, sizeof(bos_buf), 0, true);
+                if (blen > 0 && blen < static_cast<int32_t>(sizeof(bos_buf))) {
+                    std::string_view bos_sv(bos_buf, static_cast<size_t>(blen));
+                    if (formatted_prompt.size() >= bos_sv.size() &&
+                        formatted_prompt.compare(0, bos_sv.size(), bos_sv) == 0) {
+                        effective_add_bos = false;
+                    }
+                }
+            }
+        }
+        auto tok_res = tokenize(formatted_prompt, effective_add_bos, true);
+        if (!tok_res.ok()) return tok_res.error();
+        if (tok_res.value().empty()) {
+            return Error::make(ErrorCode::InvalidArgument, "Prompt tokenized to zero tokens");
+        }
+
+        // Enforce per-slot context budget
+        ContextManager ctx_mgr(
+            static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_ctx_train(model_))),
+            per_slot_ctx_,
+            opts_.overflow_policy,
+            false);
+        auto budget_res = ctx_mgr.check_budget(
+            static_cast<uint32_t>(tok_res.value().size()),
+            static_cast<uint32_t>(sampling.max_tokens),
+            1);
+        if (!budget_res.ok()) return budget_res.error();
+
+        auto req = std::make_shared<BatchedRequest>();
+        req->prompt_tokens = std::move(tok_res.value());
+        req->sampling = sampling;
+        req->effective_max_tokens = budget_res.value().available_output_tokens;
+        req->cancel = cancel;
+        req->on_event = on_event;
+        req->deadline = gen_opts.deadline;
+        req->t_req_start = Clock::now();
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) {
+                return Error::make(ErrorCode::ServerShuttingDown, "Batched session is shutting down");
+            }
+            pending_.push_back(req);
+        }
+        cv_.notify_one();
+
+        std::unique_lock<std::mutex> dlk(req->done_mu);
+        req->done_cv.wait(dlk, [&] { return req->finished; });
+        return std::move(req->result);
+    }
+
+    Result<EmbeddingResult> embed(
+        const std::vector<std::string>&,
+        const CancelToken&,
+        std::optional<std::chrono::steady_clock::time_point>) override {
+        return Error::make(
+            ErrorCode::UnsupportedFeature,
+            "Embeddings are not supported in continuous batching mode (max_parallel_sequences > 1)");
+    }
+
+    Result<void> reset_context() override {
+        // Batched sequences clean up their own seq_id KV entries on completion.
+        return Result<void>::success();
+    }
+
+    uint32_t context_capacity() const override { return per_slot_ctx_; }
+    uint32_t context_used() const override { return active_tokens_.load(std::memory_order_relaxed); }
+
+    SessionMemoryStats memory_stats() const override {
+        SessionMemoryStats s;
+        s.model_bytes = model_ ? llama_model_size(model_) : 0;
+        s.kv_cache_bytes = ctx_ ? llama_state_get_size(ctx_.get()) : 0;
+        s.total_rss_bytes = current_process_rss_bytes();
+        s.context_used_tokens = active_tokens_.load(std::memory_order_relaxed);
+        s.context_capacity_tokens = per_slot_ctx_ * max_sequences_;
+        return s;
+    }
+
+private:
+    struct BatchedRequest {
+        std::vector<int32_t> prompt_tokens;
+        SamplingParams sampling;
+        uint32_t effective_max_tokens = 0;
+        CancelToken cancel;
+        StreamCallback on_event;
+        std::optional<Clock::time_point> deadline;
+        Clock::time_point t_req_start;
+
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        bool finished = false;
+        Result<GenerationResult> result = Error::make(ErrorCode::InternalError, "Unfinished");
+
+        void complete(Result<GenerationResult> res) {
+            {
+                std::lock_guard<std::mutex> lk(done_mu);
+                if (finished) return;
+                result = std::move(res);
+                finished = true;
+            }
+            done_cv.notify_all();
+        }
+    };
+
+    struct SeqSlot {
+        llama_seq_id seq_id = 0;
+        std::shared_ptr<BatchedRequest> req;
+        size_t prompt_offset = 0;
+        llama_pos cur_pos = 0;
+        bool prefill_done = false;
+        std::unique_ptr<llama_sampler, SamplerDeleter> smpl;
+        StreamingUtf8Decoder utf8;
+        std::string full_output;
+        std::string pending_emit;
+        size_t max_stop_len = 0;
+        std::vector<int32_t> committed_tokens;
+        uint32_t generated_count = 0;
+        llama_token next_token = LLAMA_TOKEN_NULL;
+        Clock::time_point t_prefill_start;
+        Clock::time_point t_prefill_end;
+        Clock::time_point t_gen_start;
+        double ttft_ms = 0.0;
+        bool got_first_token = false;
+        int32_t batch_idx = -1;
+
+        void reset() {
+            req.reset();
+            prompt_offset = 0;
+            cur_pos = 0;
+            prefill_done = false;
+            smpl.reset();
+            utf8 = StreamingUtf8Decoder{};
+            full_output.clear();
+            pending_emit.clear();
+            max_stop_len = 0;
+            committed_tokens.clear();
+            generated_count = 0;
+            next_token = LLAMA_TOKEN_NULL;
+            ttft_ms = 0.0;
+            got_first_token = false;
+            batch_idx = -1;
+        }
+    };
+
+    static std::string decode_token_piece(const llama_vocab* vocab, llama_token tok) {
+        char piece_buf[256];
+        int32_t n_piece = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, false);
+        if (n_piece < 0) {
+            std::string raw(static_cast<size_t>(-n_piece), '\0');
+            n_piece = llama_token_to_piece(vocab, tok, raw.data(), -n_piece, 0, false);
+            if (n_piece > 0) raw.resize(static_cast<size_t>(n_piece));
+            else raw.clear();
+            return raw;
+        }
+        if (n_piece > 0) {
+            return std::string(piece_buf, static_cast<size_t>(n_piece));
+        }
+        int32_t sp_len = llama_token_to_piece(vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
+        if (sp_len > 0 && sp_len < static_cast<int32_t>(sizeof(piece_buf))) {
+            std::string_view sp(piece_buf, static_cast<size_t>(sp_len));
+            if (sp == "<think>" || sp == "</think>" ||
+                sp == "<thought>" || sp == "</thought>" ||
+                sp == "<|channel>" || sp == "<channel|>" ||
+                sp == "<tool_call>" || sp == "</tool_call>" ||
+                sp == "<function_call>" || sp == "</function_call>") {
+                return std::string(sp);
+            }
+        }
+        return {};
+    }
+
+    Result<std::unique_ptr<llama_sampler, SamplerDeleter>> make_sampler(const SamplingParams& sampling) {
+        auto sparams = llama_sampler_chain_default_params();
+        sparams.no_perf = true;
+        std::unique_ptr<llama_sampler, SamplerDeleter> smpl(llama_sampler_chain_init(sparams));
+        if (!smpl) {
+            return Error::make(ErrorCode::InternalError, "Failed to initialize llama sampler chain");
+        }
+        if (!sampling.gbnf_grammar.empty()) {
+            llama_sampler* grm = llama_sampler_init_grammar(vocab_, sampling.gbnf_grammar.c_str(), "root");
+            if (!grm) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "Failed to compile GBNF grammar for structured generation");
+            }
+            llama_sampler_chain_add(smpl.get(), grm);
+        }
+        if (sampling.repeat_penalty != 1.0f || sampling.frequency_penalty != 0.0f || sampling.presence_penalty != 0.0f) {
+            llama_sampler_chain_add(
+                smpl.get(),
+                llama_sampler_init_penalties(
+                    llama_vocab_n_tokens(vocab_),
+                    sampling.repeat_last_n,
+                    sampling.repeat_penalty,
+                    sampling.frequency_penalty,
+                    sampling.presence_penalty));
+        }
+        if (sampling.temperature <= 0.0f) {
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_greedy());
+        } else {
+            if (sampling.top_k > 0) llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_k(sampling.top_k));
+            if (sampling.top_p < 1.0f) llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_p(sampling.top_p, 1));
+            if (sampling.min_p > 0.0f) llama_sampler_chain_add(smpl.get(), llama_sampler_init_min_p(sampling.min_p, 1));
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_temp(sampling.temperature));
+            uint32_t seed = sampling.seed.has_value() ? *sampling.seed : std::random_device{}();
+            llama_sampler_chain_add(smpl.get(), llama_sampler_init_dist(seed));
+        }
+        return smpl;
+    }
+
+    void worker_loop() {
+        std::vector<SeqSlot> slots(max_sequences_);
+        for (uint32_t i = 0; i < max_sequences_; ++i) {
+            slots[i].seq_id = static_cast<llama_seq_id>(i);
+        }
+        const uint32_t n_batch = llama_n_batch(ctx_.get());
+        llama_memory_t mem = llama_get_memory(ctx_.get());
+
+        auto release_slot = [&](SeqSlot& slot) {
+            if (mem) {
+                llama_memory_seq_rm(mem, slot.seq_id, -1, -1);
+            }
+            slot.reset();
+        };
+
+        auto finish_slot_ok = [&](SeqSlot& slot, FinishReason reason, const std::string& matched_stop) {
+            // Flush any remaining holdback / UTF-8 tail
+            std::string tail = slot.utf8.flush();
+            if (!tail.empty()) slot.pending_emit += tail;
+            if (!slot.pending_emit.empty() && reason != FinishReason::Cancelled) {
+                slot.full_output += slot.pending_emit;
+                if (slot.req->on_event) {
+                    GenerationEvent ev;
+                    ev.type = GenerationEventType::TextDelta;
+                    ev.text = slot.pending_emit;
+                    if (!slot.req->on_event(ev)) {
+                        slot.req->cancel.cancel();
+                        reason = FinishReason::Cancelled;
+                    }
+                }
+                slot.pending_emit.clear();
+            }
+
+            if (reason == FinishReason::Cancelled || slot.req->cancel.is_cancelled()) {
+                const auto code = slot.req->cancel.is_client_disconnected()
+                                      ? ErrorCode::ClientDisconnected
+                                      : ErrorCode::Cancelled;
+                slot.req->complete(Error::make(code, "Generation cancelled"));
+                release_slot(slot);
+                return;
+            }
+
+            const auto t_end = Clock::now();
+            GenerationResult res;
+            res.model = metadata_.alias.empty() ? metadata_.id : metadata_.alias;
+            res.backend_name = "gguf";
+            res.text = std::move(slot.full_output);
+            res.finish_reason = reason;
+            res.stop_sequence_matched = matched_stop;
+            res.prompt_token_ids = slot.req->prompt_tokens;
+            res.completion_token_ids = std::move(slot.committed_tokens);
+            res.usage.prompt_tokens = static_cast<uint32_t>(slot.req->prompt_tokens.size());
+            res.usage.completion_tokens = slot.generated_count;
+            res.usage.total_tokens = res.usage.prompt_tokens + res.usage.completion_tokens;
+            res.metrics.prompt_eval_ms =
+                std::chrono::duration<double, std::milli>(slot.t_prefill_end - slot.t_prefill_start).count();
+            res.metrics.generation_ms =
+                std::chrono::duration<double, std::milli>(t_end - slot.t_gen_start).count();
+            res.metrics.total_ms =
+                std::chrono::duration<double, std::milli>(t_end - slot.req->t_req_start).count();
+            res.metrics.ttft_ms = slot.ttft_ms;
+            res.metrics.prompt_tok_per_sec =
+                res.metrics.prompt_eval_ms > 0.0
+                    ? (static_cast<double>(res.usage.prompt_tokens) * 1000.0 / res.metrics.prompt_eval_ms)
+                    : 0.0;
+            res.metrics.gen_tok_per_sec =
+                res.metrics.generation_ms > 0.0
+                    ? (static_cast<double>(res.usage.completion_tokens) * 1000.0 / res.metrics.generation_ms)
+                    : 0.0;
+            res.metrics.rss_bytes = current_process_rss_bytes();
+            res.metrics.prefix_cache_reused = false;
+            res.metrics.full_prefill_reason = "continuous_batching";
+
+            slot.req->complete(std::move(res));
+            release_slot(slot);
+        };
+
+        while (true) {
+            // 1. Check active count & admit queued requests into free slots
+            size_t active_count = 0;
+            for (const auto& s : slots) {
+                if (s.req) ++active_count;
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (active_count == 0 && pending_.empty()) {
+                    cv_.wait(lk, [&] { return stop_ || !pending_.empty(); });
+                }
+                if (stop_ && active_count == 0) {
+                    while (!pending_.empty()) {
+                        auto r = std::move(pending_.front());
+                        pending_.pop_front();
+                        r->complete(Error::make(ErrorCode::ServerShuttingDown, "Batched session stopped"));
+                    }
+                    break;
+                }
+                for (auto& slot : slots) {
+                    if (slot.req || pending_.empty()) continue;
+                    auto req = std::move(pending_.front());
+                    pending_.pop_front();
+                    lk.unlock();
+
+                    auto smpl_res = make_sampler(req->sampling);
+                    if (!smpl_res.ok()) {
+                        req->complete(smpl_res.error());
+                    } else {
+                        if (mem) llama_memory_seq_rm(mem, slot.seq_id, -1, -1);
+                        slot.req = std::move(req);
+                        slot.smpl = std::move(smpl_res.value());
+                        slot.t_prefill_start = Clock::now();
+                        for (const auto& st : slot.req->sampling.stop_sequences) {
+                            slot.max_stop_len = std::max(slot.max_stop_len, st.size());
+                        }
+                        ++active_count;
+                    }
+                    lk.lock();
+                }
+            }
+
+            if (active_count == 0) continue;
+
+            // 2. Evict cancelled or expired slots before building the batch
+            uint32_t total_used = 0;
+            for (auto& slot : slots) {
+                if (!slot.req) continue;
+                if (slot.req->cancel.is_cancelled()) {
+                    const auto code = slot.req->cancel.is_client_disconnected()
+                                          ? ErrorCode::ClientDisconnected
+                                          : ErrorCode::Cancelled;
+                    slot.req->complete(Error::make(code, "Generation cancelled"));
+                    release_slot(slot);
+                    continue;
+                }
+                if (slot.req->deadline.has_value() && Clock::now() >= *slot.req->deadline) {
+                    slot.req->complete(Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired"));
+                    release_slot(slot);
+                    continue;
+                }
+                total_used += static_cast<uint32_t>(slot.cur_pos);
+            }
+            active_tokens_.store(total_used, std::memory_order_relaxed);
+
+            // 3. Build one unified llama_batch_ext combining decode tokens + chunked prefills
+            llama_batch_ext_clear(batch_.get());
+            uint32_t tokens_in_batch = 0;
+
+            // Decode slots first (1 token each, guaranteed low-latency progress)
+            for (auto& slot : slots) {
+                slot.batch_idx = -1;
+                if (!slot.req || !slot.prefill_done) continue;
+                if (tokens_in_batch >= n_batch) break;
+                int32_t idx = llama_batch_ext_add_token(batch_.get(), slot.seq_id, slot.next_token);
+                if (idx < 0) break;
+                const llama_pos pos = slot.cur_pos++;
+                llama_batch_ext_set_pos(batch_.get(), idx, &pos);
+                llama_batch_ext_set_output_logits(batch_.get(), idx, true);
+                slot.batch_idx = idx;
+                ++tokens_in_batch;
+            }
+
+            // Fill remaining batch capacity with prefill chunks from prefilling slots
+            for (auto& slot : slots) {
+                if (!slot.req || slot.prefill_done) continue;
+                if (tokens_in_batch >= n_batch) break;
+                const uint32_t remaining_batch = n_batch - tokens_in_batch;
+                const size_t remaining_prompt = slot.req->prompt_tokens.size() - slot.prompt_offset;
+                const size_t chunk = std::min<size_t>(remaining_prompt, remaining_batch);
+                for (size_t i = 0; i < chunk; ++i) {
+                    const size_t tok_i = slot.prompt_offset + i;
+                    int32_t idx = llama_batch_ext_add_token(batch_.get(), slot.seq_id, slot.req->prompt_tokens[tok_i]);
+                    if (idx < 0) break;
+                    const llama_pos pos = slot.cur_pos++;
+                    llama_batch_ext_set_pos(batch_.get(), idx, &pos);
+                    const bool is_last = (tok_i + 1 == slot.req->prompt_tokens.size());
+                    llama_batch_ext_set_output_logits(batch_.get(), idx, is_last);
+                    if (is_last) {
+                        slot.batch_idx = idx;
+                    }
+                    ++tokens_in_batch;
+                }
+                slot.prompt_offset += chunk;
+                if (slot.prompt_offset >= slot.req->prompt_tokens.size()) {
+                    slot.t_prefill_end = Clock::now();
+                    slot.t_gen_start = slot.t_prefill_end;
+                }
+            }
+
+            if (tokens_in_batch == 0) continue;
+
+            // 4. Execute single batched forward pass for ALL active sequences
+            const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+            if (rc != 0) {
+                for (auto& slot : slots) {
+                    if (!slot.req) continue;
+                    slot.req->complete(Error::make(
+                        ErrorCode::InferenceFailed,
+                        "Batched llama_process failed (rc=" + std::to_string(rc) + ")"));
+                    release_slot(slot);
+                }
+                if (mem) llama_memory_clear(mem, false);
+                continue;
+            }
+
+            // 5. Sample next token for every slot that produced logits in this batch
+            for (auto& slot : slots) {
+                if (!slot.req || slot.batch_idx < 0) continue;
+                if (slot.req->effective_max_tokens == 0) {
+                    finish_slot_ok(slot, FinishReason::Length, {});
+                    continue;
+                }
+                const llama_token tok = llama_sampler_sample(slot.smpl.get(), ctx_.get(), slot.batch_idx);
+                if (!slot.got_first_token) {
+                    slot.ttft_ms = std::chrono::duration<double, std::milli>(
+                                       Clock::now() - slot.req->t_req_start)
+                                       .count();
+                    slot.got_first_token = true;
+                }
+                if (llama_vocab_is_eog(vocab_, tok)) {
+                    finish_slot_ok(slot, FinishReason::Stop, {});
+                    continue;
+                }
+
+                const std::string raw_piece = decode_token_piece(vocab_, tok);
+                const std::string decoded = slot.utf8.push(raw_piece);
+                slot.pending_emit += decoded;
+                slot.committed_tokens.push_back(tok);
+                ++slot.generated_count;
+
+                // Stop sequence check
+                bool hit_stop = false;
+                size_t earliest_pos = std::string::npos;
+                std::string matched_stop;
+                for (const auto& stop : slot.req->sampling.stop_sequences) {
+                    if (stop.empty()) continue;
+                    size_t pos = slot.pending_emit.find(stop);
+                    if (pos != std::string::npos && (earliest_pos == std::string::npos || pos < earliest_pos)) {
+                        earliest_pos = pos;
+                        matched_stop = stop;
+                        hit_stop = true;
+                    }
+                }
+                if (hit_stop) {
+                    std::string safe_chunk = slot.pending_emit.substr(0, earliest_pos);
+                    slot.pending_emit.clear();
+                    if (!safe_chunk.empty()) {
+                        slot.full_output += safe_chunk;
+                        if (slot.req->on_event) {
+                            GenerationEvent ev;
+                            ev.type = GenerationEventType::TextDelta;
+                            ev.text = safe_chunk;
+                            if (!slot.req->on_event(ev)) {
+                                slot.req->cancel.cancel();
+                            }
+                        }
+                    }
+                    finish_slot_ok(slot, FinishReason::Stop, matched_stop);
+                    continue;
+                }
+
+                // Stream safe prefix outside stop-sequence holdback
+                if (slot.pending_emit.size() > slot.max_stop_len) {
+                    const size_t emit_len = slot.pending_emit.size() - slot.max_stop_len;
+                    std::string chunk = slot.pending_emit.substr(0, emit_len);
+                    slot.pending_emit.erase(0, emit_len);
+                    slot.full_output += chunk;
+                    if (slot.req->on_event) {
+                        GenerationEvent ev;
+                        ev.type = GenerationEventType::TextDelta;
+                        ev.text = chunk;
+                        if (!slot.req->on_event(ev)) {
+                            slot.req->cancel.cancel();
+                            finish_slot_ok(slot, FinishReason::Cancelled, {});
+                            continue;
+                        }
+                    }
+                }
+
+                if (slot.generated_count >= slot.req->effective_max_tokens ||
+                    static_cast<uint32_t>(slot.cur_pos) >= per_slot_ctx_) {
+                    finish_slot_ok(slot, FinishReason::Length, {});
+                    continue;
+                }
+
+                slot.next_token = tok;
+                slot.prefill_done = true;
+            }
+        }
+    }
+
+    llama_model* model_ = nullptr;
+    const llama_vocab* vocab_ = nullptr;
+    ModelMetadata metadata_;
+    ModelLoadOptions opts_;
+    std::unique_ptr<llama_context, ContextDeleter> ctx_;
+    std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch_;
+    uint32_t max_sequences_ = 1;
+    uint32_t per_slot_ctx_ = 4096;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::shared_ptr<BatchedRequest>> pending_;
+    bool stop_ = false;
+    std::atomic<uint32_t> active_tokens_{0};
+    std::thread worker_;
+};
+
 class GgufBackend final : public InferenceBackend {
 public:
     ~GgufBackend() override { shutdown(); }
@@ -1102,12 +1774,12 @@ public:
         c.supports_tool_calling = true;
         c.supports_embeddings = true;
         c.supports_cancellation = true;
-        c.max_parallel_sessions = 1;
-        c.supports_simultaneous_generation = false;
+        c.max_parallel_sessions = active_parallel_sequences_;
+        c.supports_simultaneous_generation = (active_parallel_sequences_ > 1);
         c.supports_multiple_contexts = false;
-        c.supports_continuous_batching = false;
-        c.continuous_batching_capacity = 1;
-        c.requires_serialized_execution = true;
+        c.supports_continuous_batching = (active_parallel_sequences_ > 1);
+        c.continuous_batching_capacity = active_parallel_sequences_;
+        c.requires_serialized_execution = (active_parallel_sequences_ <= 1);
         for (const auto& d : discover_devices()) {
             c.supported_devices.push_back(d.id + " (" + d.name + ")");
         }
@@ -1250,6 +1922,11 @@ public:
 #endif
         }
         loaded_meta_ = meta;
+        const bool can_batch = (opts.max_parallel_sequences > 1 &&
+                                opts.mmproj_path.empty() &&
+                                opts.draft_model_path.empty() &&
+                                !opts.embeddings);
+        active_parallel_sequences_ = can_batch ? std::min<uint32_t>(opts.max_parallel_sequences, 16) : 1;
         ++model_epoch_;
         return meta;
     }
@@ -1260,6 +1937,7 @@ public:
 #endif
         model_.reset();
         loaded_meta_.reset();
+        active_parallel_sequences_ = 1;
         ++model_epoch_;
         return Result<void>::success();
     }
@@ -1279,10 +1957,17 @@ public:
 
         llama_context_params cparams = llama_context_default_params();
         const uint32_t model_ctx = loaded_meta_->context_length > 0 ? loaded_meta_->context_length : 4096;
-        cparams.n_ctx = (opts.context_size > 0) ? opts.context_size : std::min<uint32_t>(model_ctx, 8192);
-        cparams.n_batch = std::min<uint32_t>(opts.batch_size, cparams.n_ctx);
+        const bool use_batching = (opts.max_parallel_sequences > 1 &&
+                                   opts.mmproj_path.empty() &&
+                                   opts.draft_model_path.empty() &&
+                                   !opts.embeddings);
+        const uint32_t n_seq = use_batching ? std::min<uint32_t>(opts.max_parallel_sequences, 16) : 1;
+        const uint32_t per_slot_ctx = (opts.context_size > 0) ? opts.context_size : std::min<uint32_t>(model_ctx, 8192);
+        cparams.n_ctx = per_slot_ctx * n_seq;
+        cparams.n_batch = std::min<uint32_t>(std::max<uint32_t>(opts.batch_size, n_seq * 64), cparams.n_ctx);
         cparams.n_ubatch = std::min<uint32_t>(opts.microbatch_size, cparams.n_batch);
-        cparams.n_seq_max = 1;
+        cparams.n_seq_max = n_seq;
+        active_parallel_sequences_ = n_seq;
 
         const uint32_t hw_threads = std::max<uint32_t>(1, std::thread::hardware_concurrency());
         cparams.n_threads = (opts.threads > 0) ? opts.threads : static_cast<int32_t>(std::min<uint32_t>(hw_threads, 8));
@@ -1315,6 +2000,12 @@ public:
             return Error::make(ErrorCode::SessionCreateFailed, "Failed to allocate llama_batch_ext");
         }
 
+        if (use_batching) {
+            return std::unique_ptr<InferenceSession>(
+                new GgufBatchedSession(
+                    model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), n_seq, per_slot_ctx));
+        }
+
         return std::unique_ptr<InferenceSession>(
             new GgufSession(
                 model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), model_epoch_
@@ -1333,6 +2024,7 @@ private:
     std::optional<ModelMetadata> loaded_meta_;
     double last_load_ms_ = 0.0;
     uint64_t model_epoch_ = 0;
+    uint32_t active_parallel_sequences_ = 1;
 };
 
 } // namespace
