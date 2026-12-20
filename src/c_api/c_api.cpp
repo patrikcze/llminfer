@@ -1138,4 +1138,90 @@ void llminfer_result_free(llminfer_generation_result_t* res) {
     delete res;
 }
 
+llminfer_status_t llminfer_models_list_json(
+    llminfer_runtime_t* rt,
+    char** out_json,
+    llminfer_error_t** out_err) {
+    if (!rt || !rt->impl || !out_json) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and out_json must not be null");
+    }
+    try {
+        nlohmann::json j = nlohmann::json::object();
+        nlohmann::json resident = nlohmann::json::array();
+        for (const auto& m : rt->impl->list_resident_models()) {
+            resident.push_back({
+                {"id", m.id},
+                {"alias", m.alias},
+                {"backend", m.backend},
+                {"architecture", m.architecture},
+                {"quantization", m.quantization},
+                {"context_capacity", m.context_capacity},
+                {"measured_memory_bytes", m.measured_memory_bytes},
+                {"active_leases", m.active_leases},
+                {"supports_vision", m.supports_vision},
+                {"supports_embeddings", m.supports_embeddings}
+            });
+        }
+        nlohmann::json registered = nlohmann::json::array();
+        for (const auto& r : rt->impl->model_manager().list_registered()) {
+            registered.push_back({
+                {"id", r.id},
+                {"aliases", r.aliases},
+                {"state", llminfer::model_residency_state_name(r.state)},
+                {"pinned", r.pinned}
+            });
+        }
+        j["resident"] = std::move(resident);
+        j["registered"] = std::move(registered);
+        const std::string dump = j.dump();
+        char* buf = static_cast<char*>(std::malloc(dump.size() + 1));
+        if (!buf) {
+            return set_err(out_err, LLMINFER_STATUS_OUT_OF_MEMORY, "Out of memory allocating models JSON");
+        }
+        std::memcpy(buf, dump.data(), dump.size() + 1);
+        *out_json = buf;
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown error in llminfer_models_list_json");
+    }
+}
+
+llminfer_status_t llminfer_model_load_named(
+    llminfer_runtime_t* rt,
+    const char* id_or_alias,
+    llminfer_error_t** out_err) {
+    if (!rt || !rt->impl || !id_or_alias || !*id_or_alias) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and id_or_alias must not be null/empty");
+    }
+    try {
+        auto r = rt->impl->load_model_named(id_or_alias);
+        if (!r.ok()) return set_err_from(out_err, r.error());
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown error in llminfer_model_load_named");
+    }
+}
+
+llminfer_status_t llminfer_model_unload_named(
+    llminfer_runtime_t* rt,
+    const char* id_or_alias,
+    llminfer_error_t** out_err) {
+    if (!rt || !rt->impl || !id_or_alias || !*id_or_alias) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and id_or_alias must not be null/empty");
+    }
+    try {
+        auto r = rt->impl->unload_model_named(id_or_alias);
+        if (!r.ok()) return set_err_from(out_err, r.error());
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown error in llminfer_model_unload_named");
+    }
+}
+
 } /* extern "C" */

@@ -266,6 +266,20 @@ LLMINFER_API bool llminfer_result_prefix_cache_reused(const llminfer_generation_
 LLMINFER_API double llminfer_result_gen_tok_per_sec(const llminfer_generation_result_t* res);
 LLMINFER_API void llminfer_result_free(llminfer_generation_result_t* res);
 
+/* Multi-model registry & lifecycle extensions (Phase IV, strictly additive) */
+LLMINFER_API llminfer_status_t llminfer_models_list_json(
+    llminfer_runtime_t* rt,
+    char** out_json,
+    llminfer_error_t** out_err);
+LLMINFER_API llminfer_status_t llminfer_model_load_named(
+    llminfer_runtime_t* rt,
+    const char* id_or_alias,
+    llminfer_error_t** out_err);
+LLMINFER_API llminfer_status_t llminfer_model_unload_named(
+    llminfer_runtime_t* rt,
+    const char* id_or_alias,
+    llminfer_error_t** out_err);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

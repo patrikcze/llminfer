@@ -318,6 +318,13 @@ int main(void) {
             CHECK(r_unsup == NULL && err != NULL);
             llminfer_error_free(err);
             err = NULL;
+            /* Phase IV additive multi-model inspection API */
+            char* models_json = NULL;
+            CHECK(llminfer_models_list_json(rt, &models_json, &err) == LLMINFER_STATUS_OK);
+            CHECK(models_json != NULL);
+            CHECK(strstr(models_json, "\"resident\"") != NULL);
+            CHECK(strstr(models_json, "\"registered\"") != NULL);
+            llminfer_string_free(models_json);
         }
 
         CHECK(llminfer_model_unload(rt, &err) == LLMINFER_STATUS_OK);
