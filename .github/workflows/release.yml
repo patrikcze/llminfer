@@ -12,24 +12,35 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build-darwin-arm64:
     name: Build & Package macOS Darwin ARM64
     runs-on: macos-26
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Resolve Release Version
+      - name: Validate and Resolve Release Version
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
+          if ! echo "${RAW_TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid SemVer release tag: ${RAW_TAG}"
+            exit 1
+          fi
+          VER="${RAW_TAG#v}"
+          FILE_VER="$(tr -d '[:space:]' < VERSION)"
+          if [ "${VER}" != "${FILE_VER}" ]; then
+            echo "::error::Tag version (${VER}) does not match VERSION file (${FILE_VER})"
+            exit 1
+          fi
+          echo "RELEASE_TAG=${RAW_TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
 
       - name: Select latest installed Xcode and install build tools
@@ -52,6 +63,14 @@ jobs:
           cd ../..
           ctest --preset macos-arm64-mlx-release --output-on-failure
           VERSION="${RELEASE_VERSION}" ./scripts/package_macos.sh
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "dist/llminfer-${RELEASE_VERSION}-darwin-arm64.tar.gz" -C "${SMOKE_DIR}"
+          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
+          rm -rf "${SMOKE_DIR}"
+          if [ "${BIN_VER}" != "${RELEASE_VERSION}" ]; then
+            echo "::error::Packaged macOS binary version (${BIN_VER}) != RELEASE_VERSION (${RELEASE_VERSION})"
+            exit 1
+          fi
 
       - name: Upload macOS Darwin ARM64 Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -62,17 +81,30 @@ jobs:
   build-windows-x86_64:
     name: Build & Package Windows x86_64
     runs-on: windows-2022
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Resolve Release Version
+      - name: Validate and Resolve Release Version
         shell: pwsh
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ inputs.tag || github.ref_name }}"
-          $ver = $tag.TrimStart("v")
+          if ($env:RAW_TAG -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid SemVer release tag: $env:RAW_TAG"
+            exit 1
+          }
+          $ver = $env:RAW_TAG.Substring(1)
+          $fileVer = (Get-Content -Raw VERSION).Trim()
+          if ($ver -ne $fileVer) {
+            Write-Error "Tag version ($ver) does not match VERSION file ($fileVer)"
+            exit 1
+          }
+          echo "RELEASE_TAG=$env:RAW_TAG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           echo "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Setup MSVC x64 Environment
@@ -96,6 +128,16 @@ jobs:
           cmake --build --preset windows-x64-cpu-release -j
           ctest --preset windows-x64-cpu-release --output-on-failure
           .\scripts\package_windows.ps1 -Gpu cpu -Version "$env:RELEASE_VERSION"
+          $smokeDir = Join-Path $env:TEMP ("llminfer-smoke-" + [guid]::NewGuid().ToString("N"))
+          Expand-Archive -Path "dist\llminfer-$env:RELEASE_VERSION-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+          $exe = Get-ChildItem -Path $smokeDir -Recurse -Filter "llminfer.exe" | Select-Object -First 1
+          if (-not $exe) { Write-Error "Packaged Windows binary not found"; exit 1 }
+          $verOut = (& $exe.FullName version | Select-Object -First 1)
+          Remove-Item -Recurse -Force $smokeDir
+          if ($verOut -notmatch [regex]::Escape($env:RELEASE_VERSION)) {
+            Write-Error "Packaged Windows binary version ($verOut) != RELEASE_VERSION ($env:RELEASE_VERSION)"
+            exit 1
+          }
 
       - name: Upload Windows x86_64 Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -106,16 +148,29 @@ jobs:
   build-linux-x86_64:
     name: Build & Package Linux x86_64
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Resolve Release Version
+      - name: Validate and Resolve Release Version
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
+          if ! echo "${RAW_TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid SemVer release tag: ${RAW_TAG}"
+            exit 1
+          fi
+          VER="${RAW_TAG#v}"
+          FILE_VER="$(tr -d '[:space:]' < VERSION)"
+          if [ "${VER}" != "${FILE_VER}" ]; then
+            echo "::error::Tag version (${VER}) does not match VERSION file (${FILE_VER})"
+            exit 1
+          fi
+          echo "RELEASE_TAG=${RAW_TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
 
       - name: Install dependencies
@@ -130,6 +185,14 @@ jobs:
           ctest --preset linux-x64-cpu-release --output-on-failure
           chmod +x scripts/package_linux.sh
           VERSION="${RELEASE_VERSION}" ./scripts/package_linux.sh x86_64
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "dist/llminfer-${RELEASE_VERSION}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
+          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
+          rm -rf "${SMOKE_DIR}"
+          if [ "${BIN_VER}" != "${RELEASE_VERSION}" ]; then
+            echo "::error::Packaged Linux x86_64 binary version (${BIN_VER}) != RELEASE_VERSION (${RELEASE_VERSION})"
+            exit 1
+          fi
 
       - name: Upload Linux x86_64 Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -140,16 +203,29 @@ jobs:
   build-linux-arm64:
     name: Build & Package Linux ARM64
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Resolve Release Version
+      - name: Validate and Resolve Release Version
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
+          if ! echo "${RAW_TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid SemVer release tag: ${RAW_TAG}"
+            exit 1
+          fi
+          VER="${RAW_TAG#v}"
+          FILE_VER="$(tr -d '[:space:]' < VERSION)"
+          if [ "${VER}" != "${FILE_VER}" ]; then
+            echo "::error::Tag version (${VER}) does not match VERSION file (${FILE_VER})"
+            exit 1
+          fi
+          echo "RELEASE_TAG=${RAW_TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
 
       - name: Install dependencies
@@ -164,6 +240,14 @@ jobs:
           ctest --preset linux-arm64-cpu-release --output-on-failure
           chmod +x scripts/package_linux.sh
           VERSION="${RELEASE_VERSION}" ./scripts/package_linux.sh arm64
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "dist/llminfer-${RELEASE_VERSION}-linux-arm64.tar.gz" -C "${SMOKE_DIR}"
+          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
+          rm -rf "${SMOKE_DIR}"
+          if [ "${BIN_VER}" != "${RELEASE_VERSION}" ]; then
+            echo "::error::Packaged Linux arm64 binary version (${BIN_VER}) != RELEASE_VERSION (${RELEASE_VERSION})"
+            exit 1
+          fi
 
       - name: Upload Linux ARM64 Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -179,6 +263,10 @@ jobs:
       - build-linux-x86_64
       - build-linux-arm64
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout full git history (for Conventional Release Notes)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,22 +281,37 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      - name: Generate CycloneDX SBOM, unified SHA256SUMS.txt, and Conventional Release Notes
+      - name: Verify Artifacts, Generate CycloneDX SBOM, SHA256SUMS.txt & Release Notes
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
-
-          # Verify SemVer tag matches VERSION file
+          if ! echo "${RAW_TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid SemVer release tag: ${RAW_TAG}"
+            exit 1
+          fi
+          VER="${RAW_TAG#v}"
           FILE_VER="$(tr -d '[:space:]' < VERSION)"
           if [ "${VER}" != "${FILE_VER}" ]; then
-            echo "WARNING: Tag version (${VER}) differs from VERSION file (${FILE_VER})"
+            echo "::error::Tag version (${VER}) does not match VERSION file (${FILE_VER})"
+            exit 1
           fi
+          echo "RELEASE_TAG=${RAW_TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
+
+          for expected in \
+            "release-assets/llminfer-${VER}-darwin-arm64.tar.gz" \
+            "release-assets/llminfer-${VER}-windows-x86_64.zip" \
+            "release-assets/llminfer-${VER}-linux-x86_64.tar.gz" \
+            "release-assets/llminfer-${VER}-linux-arm64.tar.gz"; do
+            if [ ! -s "${expected}" ]; then
+              echo "::error::Missing or empty required release asset: ${expected}"
+              exit 1
+            fi
+          done
 
           python3 scripts/generate_sbom.py --version "${VER}" --output "release-assets/llminfer-${VER}-sbom.cdx.json"
           (cd release-assets && sha256sum llminfer-* > SHA256SUMS.txt)
-          python3 scripts/generate_release_notes.py --tag "${TAG}" --output RELEASE_NOTES.md
+          python3 scripts/generate_release_notes.py --tag "${RAW_TAG}" --output RELEASE_NOTES.md
 
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.txt
@@ -218,16 +321,15 @@ jobs:
         with:
           subject-path: "release-assets/*"
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (fail closed if tag release already exists)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
-            gh release edit "${RELEASE_TAG}" --title "llminfer ${RELEASE_TAG}" --notes-file RELEASE_NOTES.md
-          else
-            gh release create "${RELEASE_TAG}" release-assets/* \
-              --verify-tag \
-              --title "llminfer ${RELEASE_TAG}" \
-              --notes-file RELEASE_NOTES.md
+            echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite published artifacts."
+            exit 1
           fi
+          gh release create "${RELEASE_TAG}" release-assets/* \
+            --verify-tag \
+            --title "llminfer ${RELEASE_TAG}" \
+            --notes-file RELEASE_NOTES.md
