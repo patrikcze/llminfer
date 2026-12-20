@@ -20,7 +20,7 @@ struct llminfer_runtime {
     std::unique_ptr<llminfer::InferenceRuntime> impl;
     mutable std::mutex lifecycle_mu;
     mutable std::condition_variable lifecycle_cv;
-    uint64_t active_calls = 0;
+    mutable uint64_t active_calls = 0;
     bool destroying = false;
 
     bool enter_call() const noexcept {

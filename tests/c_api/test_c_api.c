@@ -68,6 +68,35 @@ int main(void) {
         llminfer_runtime_destroy(rt);
     }
 
+    /* 3b. Simultaneous multi-runtime lifecycle (verifies refcounted backend init/teardown) */
+    {
+        llminfer_runtime_options_t opts = llminfer_runtime_options_default();
+        llminfer_runtime_t* rt1 = NULL;
+        llminfer_runtime_t* rt2 = NULL;
+        llminfer_error_t* err = NULL;
+        CHECK(llminfer_runtime_create(&opts, &rt1, &err) == LLMINFER_STATUS_OK);
+        CHECK(llminfer_runtime_create(&opts, &rt2, &err) == LLMINFER_STATUS_OK);
+        /* Destroy rt1 first; rt2 must remain fully usable */
+        llminfer_runtime_destroy(rt1);
+        char* caps = NULL;
+        CHECK(llminfer_runtime_capabilities_json(rt2, false, &caps, &err) == LLMINFER_STATUS_OK);
+        CHECK(caps != NULL && strstr(caps, "gguf") != NULL);
+        llminfer_string_free(caps);
+
+        /* Reject invalid message roles explicitly (must not silently map to user) */
+        llminfer_generate_options_t bad_role = llminfer_generate_options_default();
+        bad_role.messages_json_utf8 = "[{\"role\":\"bogus_role\",\"content\":\"hi\"}]";
+        llminfer_generation_result_t* res = NULL;
+        llminfer_status_t bst = llminfer_generate(rt2, &bad_role, NULL, NULL, NULL, &res, &err);
+        CHECK(bst == LLMINFER_STATUS_INVALID_ARGUMENT);
+        CHECK(res == NULL);
+        CHECK(err != NULL && llminfer_error_code(err) == LLMINFER_STATUS_INVALID_ARGUMENT);
+        llminfer_error_free(err);
+        err = NULL;
+
+        llminfer_runtime_destroy(rt2);
+    }
+
     /* 4. Real model loading, streaming generation, cancellation, and recovery (when fixture available) */
     const char* model_path = getenv("LLMINFER_TEST_GGUF_MODEL");
     if (model_path && *model_path) {

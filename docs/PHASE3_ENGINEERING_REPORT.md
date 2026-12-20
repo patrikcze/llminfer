@@ -22,9 +22,9 @@ During the Phase III audit of `v0.2.0` (`09288e0`), the following concrete P0 an
 
 | ID | Status | Summary |
 | :--- | :--- | :--- |
-| **P0-01** | Partial | Clean-directory package version smoke checks added in `release.yml`; real-model CTest checks pass locally (GGUF + MLX). Pinned CI fixture download job (`LLMINFER_REQUIRE_REAL_MODEL_TESTS=1`) remains a recommended follow-up. |
-| **P0-02** | **Fixed** | Synchronized `BoundedSseQueue` with event (64) and byte (2 MiB) limits, deadline-aware `push`/`pop`, 15 s SSE keep-alive heartbeats, RAII `QueueFinishGuard`, worker `try`/`catch (...)`, `safe_on_event`, and strict callback return-value checks. |
-| **P0-03** | **Fixed** | Removed CWD-relative worker lookup, added minimal `execve()` environment allowlist, `O_NONBLOCK` + `F_SETNOSIGPIPE`, deadline-aware `write_all()`, persistent `RxState` partial-frame buffer, strict `request_id` validation, unconditional teardown on timeout/protocol error, and 200 ms best-effort shutdown write. (Deterministic fake-worker fault-injection suite remains a recommended follow-up.) |
+| **P0-01** | **Fixed (Linux/macOS)** | Pinned, SHA-256 verified, cached GGUF fixture (`moravianai/CzechSpeech-Enterprise@1203ed4a`, `edc50ef4...`) wired into `ci.yml` with `LLMINFER_REQUIRE_REAL_MODEL_TESTS=1`; clean-dir package smoke checks in `release.yml`. |
+| **P0-02** | **Fixed** | Synchronized `BoundedSseQueue` with event (64) and byte (2 MiB) limits, deadline-aware `push`/`pop`, 15 s SSE keep-alive heartbeats, RAII `QueueFinishGuard`, worker `try`/`catch (...)`, `safe_on_event`, and strict callback return-value checks. Verified race-free under TSan. |
+| **P0-03** | **Fixed** | Removed CWD-relative worker lookup, added minimal `execve()` environment allowlist, `O_NONBLOCK` + `F_SETNOSIGPIPE`, deadline-aware `write_all()`, persistent `RxState` partial-frame buffer, strict `request_id` validation, unconditional teardown on timeout/protocol error, and 200 ms best-effort shutdown write. Verified by `llminfer_fake_mlx_worker` (58 assertions / 9 fault-injection scenarios). |
 | **P0-04** | **Fixed** | Job-level least-privilege permissions, `env:`-passed workflow inputs, strict SemVer regex validation, hard-fail tag/`VERSION`/binary mismatch checks, artifact presence checks, removed `--clobber` (fail closed if release exists), and clean-dir package smoke tests. |
 | **P0-05** | **Fixed** | `inet_pton`/`InetPtonA` IP validation with right-to-left trusted-proxy `X-Forwarded-For` walk, per-principal active-request slot lease (`SlotLease`), `RateLimiter` hard cap (`kMaxBuckets = 16384`), and atomic `open(..., O_NOFOLLOW, 0600)` trace file creation on POSIX. |
 | **P1-01** | **Fixed** | Tracked `committed_tokens` separately and updated `last_tokens_` only after `llama_process()` returns `0`; added monotonic per-request nonce to REST `make_client_boundary()` so API clients never share KV cache state by default. |
@@ -62,7 +62,14 @@ All 20 existing CTest targets compile and pass cleanly after hardening, covering
 
 ## 6. Sanitizer and Concurrency Testing Results
 
-- ThreadSanitizer / AddressSanitizer / UndefinedBehaviorSanitizer dedicated builds were **not executed** in this pass on macOS; this remains a recommended CI/follow-up verification step.
+- **AddressSanitizer + UndefinedBehaviorSanitizer** (`build/macos-asan`, `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`):
+  - `llminfer_core_tests "~*MLX*"` with real GGUF model: **All tests passed (232 assertions in 17 test cases)**.
+  - `llminfer_c_api_test` with real GGUF model: **PASSED (61.7 tok/s CPU)**.
+- **ThreadSanitizer** (`build/macos-tsan`, `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`):
+  - `llminfer_core_tests "~*MLX*"` with real GGUF model: **All tests passed (232 assertions in 17 test cases) — zero data races, zero deadlocks**.
+  - `llminfer_c_api_test` with real GGUF model: **PASSED (7.8 tok/s CPU)**.
+- **MLX Fake Worker Fault Injection** (`llminfer_fake_mlx_worker` + `test_mlx_fault_injection.cpp`):
+  - **All tests passed (58 assertions in 1 test case)** covering env secret isolation (`LLMINFER_API_KEY`), protocol mismatch, missing/mismatched `request_id`, partial header/payload EOF, split-frame reassembly across >100 ms `poll()` slices, worker crash recovery, and unresponsive-worker deadline teardown + recovery.
 
 ## 7. REST API Conformance Results
 
@@ -70,7 +77,9 @@ All 20 existing CTest targets compile and pass cleanly after hardening, covering
 
 ## 8. C ABI and Go SDK Compatibility
 
-- Hardened in `src/c_api/c_api.cpp` (active-call drain on destroy, refcounted `llama_backend_init/free`, strict role rejection, `tool_call_id`/`tool_calls` preservation). Dedicated C/Go multi-runtime stress execution was not re-run in this pass.
+- Fixed `mutable uint64_t active_calls` in `src/c_api/c_api.cpp`.
+- **C ABI (`tests/c_api/test_c_api.c`)** against `build/macos-arm64-c-api-release/libllminfer.0.2.0.dylib` with real GGUF model: **PASSED (523.8 tok/s CPU)** including simultaneous multi-runtime lifecycle (`rt1` destroyed while `rt2` remains active), invalid role rejection (`LLMINFER_STATUS_INVALID_ARGUMENT`), streaming, cancellation, and recovery.
+- **Go/CGO (`examples/go-cgo`)** against `libllminfer.0.2.0.dylib` with real GGUF model: **PASSED (703.1 tok/s CPU)** including streaming, mid-stream cancellation, and post-cancel recovery.
 
 ## 9. Hardware Verification Matrix
 
@@ -91,11 +100,8 @@ All 20 existing CTest targets compile and pass cleanly after hardening, covering
 
 ## 11. Remaining Defects and Limitations
 
-- Deterministic fake MLX worker binary for fault injection (partial header/payload, hung stdin, wrong/stale `request_id`, crash recovery) has not yet been added.
-- Pinned CI real-model fixture download job with `LLMINFER_REQUIRE_REAL_MODEL_TESTS=1` has not yet been added to `.github/workflows/ci.yml`.
-- ASan/UBSan/TSan CI runs and multi-runtime C/Go stress test runs remain open verification items.
-- CUDA, Vulkan, Windows, and Linux hardware backends require execution on target runners/hardware before being claimed as verified.
+- Windows/Linux CPU, NVIDIA CUDA, Vulkan, and multi-GPU hardware verification are currently impossible locally (no target hardware available) and remain marked as **unverified** until run on GitHub Actions or target hardware.
 
 ## 12. Release Readiness Assessment
 
-**Assessment:** Ready for **review and PR merge to trigger cross-platform CI**; **not yet ready to tag a stable release** until the remaining follow-up verification items (CI pass across Windows/Linux/macOS, fake MLX worker fault-injection test, and pinned CI real-model validation job) are completed. No tags were created and no commits were pushed to `master`.
+**Assessment:** Ready for **PR push and GitHub Actions verification** (sequential GitHub Free-friendly CI + pinned SHA-256 real-model fixture + on-demand ASan/TSan). Do not claim CUDA/Vulkan/multi-GPU verification until tested on target hardware. No tags were created and no commits were pushed to `master`.

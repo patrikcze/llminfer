@@ -4,12 +4,34 @@ add_executable(llminfer_core_tests
     unit/test_templates_and_tools.cpp
     integration/test_runtime_integration.cpp
     integration/test_mlx_integration.cpp
+    integration/test_mlx_fault_injection.cpp
 )
+
+if(APPLE AND LLMINFER_ENABLE_MLX)
+    add_executable(llminfer_fake_mlx_worker
+        integration/fake_mlx_worker.cpp
+    )
+    target_link_libraries(llminfer_fake_mlx_worker
+        PRIVATE
+            nlohmann_json::nlohmann_json
+    )
+    target_compile_options(llminfer_fake_mlx_worker PRIVATE -Wall -Wextra -Wpedantic)
+    add_dependencies(llminfer_core_tests llminfer_fake_mlx_worker)
+    target_compile_definitions(llminfer_core_tests
+        PRIVATE
+            LLMINFER_FAKE_MLX_WORKER_PATH="$<TARGET_FILE:llminfer_fake_mlx_worker>"
+    )
+endif()
 
 target_link_libraries(llminfer_core_tests
     PRIVATE
         llminfer_core
         Catch2::Catch2WithMain
+)
+
+target_include_directories(llminfer_core_tests
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src"
 )
 
 if(MSVC)
