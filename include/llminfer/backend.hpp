@@ -38,6 +38,7 @@ struct SessionGenerateOptions {
     bool add_bos = true;
     PrefixCachePolicy prefix_cache_policy = PrefixCachePolicy::SessionScoped;
     std::optional<std::chrono::steady_clock::time_point> deadline;
+    std::vector<std::shared_ptr<const ImagePayload>> images;
 };
 
 // Thread-safety: Each InferenceSession instance is owned by a single active request

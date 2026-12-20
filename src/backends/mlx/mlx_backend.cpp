@@ -14,6 +14,7 @@
 #include "llminfer/context_manager.hpp"
 #include "llminfer/hardware.hpp"
 #include "llminfer/logging.hpp"
+#include "llminfer/media.hpp"
 #include "llminfer/model_manager.hpp"
 #include "llminfer/utf8.hpp"
 #include "llminfer/version.hpp"
@@ -731,6 +732,15 @@ public:
             {"response_format_json", sampling.response_format_json}
         };
         if (sampling.seed.has_value()) req["seed"] = *sampling.seed;
+        if (!gen_opts.images.empty()) {
+            nlohmann::json imgs = nlohmann::json::array();
+            for (const auto& img : gen_opts.images) {
+                if (img && !img->bytes.empty()) {
+                    imgs.push_back(encode_base64(img->bytes.data(), img->bytes.size()));
+                }
+            }
+            req["images"] = std::move(imgs);
+        }
         if (!sampling.json_schema.empty()) req["json_schema"] = sampling.json_schema;
 
         auto invalidate_after_failure = [&]() {

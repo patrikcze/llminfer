@@ -6,6 +6,8 @@
 #include <set>
 #include <sstream>
 
+#include "llminfer/media.hpp"
+
 namespace llminfer::api::openai {
 
 namespace {
@@ -188,11 +190,15 @@ Result<void> parse_response_format(const nlohmann::json& rf, SamplingParams& sp)
                        "Unsupported response_format type: '" + type + "'", {}, "response_format");
 }
 
-Result<std::string> extract_message_text(const nlohmann::json& content) {
-    if (content.is_null()) return std::string{};
-    if (content.is_string()) return content.get<std::string>();
+Result<void> extract_message_content(const nlohmann::json& content, Message& m) {
+    if (content.is_null()) return Result<void>::success();
+    if (content.is_string()) {
+        m.content = content.get<std::string>();
+        return Result<void>::success();
+    }
     if (content.is_array()) {
-        std::string out;
+        bool has_image = false;
+        std::string plain_text;
         for (const auto& part : content) {
             if (!part.is_object()) {
                 return Error::make(ErrorCode::InvalidArgument, "Each content part must be an object", {}, "messages");
@@ -202,21 +208,68 @@ Result<std::string> extract_message_text(const nlohmann::json& content) {
             }
             const std::string ptype = part["type"].get<std::string>();
             if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
+                std::string txt;
                 if (part.contains("text") && !part["text"].is_null()) {
                     if (!part["text"].is_string()) {
                         return Error::make(ErrorCode::InvalidArgument, "Content part 'text' must be a string", {}, "messages");
                     }
-                    out += part["text"].get<std::string>();
+                    txt = part["text"].get<std::string>();
                 }
+                plain_text += txt;
+                ContentBlock cb;
+                cb.type = ContentBlockType::Text;
+                cb.text = std::move(txt);
+                m.blocks.push_back(std::move(cb));
+            } else if (ptype == "image_url" || ptype == "input_image") {
+                std::string url;
+                std::string detail = "auto";
+                if (part.contains("image_url") && part["image_url"].is_object()) {
+                    const auto& iu = part["image_url"];
+                    if (!iu.contains("url") || !iu["url"].is_string()) {
+                        return Error::make(ErrorCode::InvalidArgument, "image_url.url must be a string", {}, "messages");
+                    }
+                    url = iu["url"].get<std::string>();
+                    if (iu.contains("detail") && iu["detail"].is_string()) {
+                        detail = iu["detail"].get<std::string>();
+                    }
+                } else if (part.contains("image_url") && part["image_url"].is_string()) {
+                    url = part["image_url"].get<std::string>();
+                } else {
+                    return Error::make(ErrorCode::InvalidArgument, "Image content part requires 'image_url'", {}, "messages");
+                }
+                if (part.contains("detail") && part["detail"].is_string()) {
+                    detail = part["detail"].get<std::string>();
+                }
+                auto img_res = parse_image_data_uri(url, detail);
+                if (!img_res.ok()) return img_res.error();
+                ContentBlock cb;
+                cb.type = ContentBlockType::Image;
+                cb.image = std::move(img_res.value());
+                m.blocks.push_back(std::move(cb));
+                has_image = true;
             } else {
                 return Error::make(ErrorCode::UnsupportedFeature,
-                                   "Unsupported multimodal content part type '" + ptype + "' (text-only runtime)",
+                                   "Unsupported content part type '" + ptype + "'",
                                    {}, "messages");
             }
         }
-        return out;
+        if (!has_image) {
+            m.content = std::move(plain_text);
+            m.blocks.clear();
+        }
+        return Result<void>::success();
     }
-    return Error::make(ErrorCode::InvalidArgument, "Message content must be a string or array of text parts", {}, "messages");
+    return Error::make(ErrorCode::InvalidArgument, "Message content must be a string or array of content parts", {}, "messages");
+}
+
+Result<std::string> extract_message_text(const nlohmann::json& content) {
+    Message tmp;
+    auto r = extract_message_content(content, tmp);
+    if (!r.ok()) return r.error();
+    if (!tmp.blocks.empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "Image content parts are not supported in this field");
+    }
+    return tmp.content;
 }
 
 } // namespace
@@ -392,9 +445,8 @@ Result<GenerationRequest> parse_chat_completions_request(
             return Error::make(ErrorCode::InvalidArgument, "Unsupported message role: '" + r + "'", {}, "messages");
         }
         if (jm.contains("content")) {
-            auto txt = extract_message_text(jm["content"]);
-            if (!txt.ok()) return txt.error();
-            m.content = std::move(txt.value());
+            auto cr = extract_message_content(jm["content"], m);
+            if (!cr.ok()) return cr.error();
         }
         if (jm.contains("name") && !jm["name"].is_null()) {
             if (!jm["name"].is_string()) {
@@ -805,9 +857,8 @@ Result<ParsedResponsesRequest> parse_responses_request(
                     return Error::make(ErrorCode::InvalidArgument, "Unsupported input message role: '" + r + "'", {}, "input");
                 }
                 if (item.contains("content")) {
-                    auto txt = extract_message_text(item["content"]);
-                    if (!txt.ok()) return txt.error();
-                    m.content = std::move(txt.value());
+                    auto cr = extract_message_content(item["content"], m);
+                    if (!cr.ok()) return cr.error();
                 }
                 out.gen_req.messages.push_back(std::move(m));
             }

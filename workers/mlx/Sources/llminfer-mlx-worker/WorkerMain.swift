@@ -1,8 +1,10 @@
+import CoreImage
 import Foundation
 import MLX
 import MLXGuidedGeneration
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import Tokenizers
 
 private struct LocalTokenizerBridge: MLXLMCommon.Tokenizer, @unchecked Sendable {
@@ -456,10 +458,25 @@ struct LLminferMlxWorker {
                         MLX.Memory.clearCache()
                     }
                     let dirUrl = URL(fileURLWithPath: path, isDirectory: true)
-                    let container = try await LLMModelFactory.shared.loadContainer(
-                        from: dirUrl,
-                        using: LocalTokenizerLoader()
-                    )
+                    let cfgUrl = dirUrl.appendingPathComponent("config.json")
+                    var isVisionModel = false
+                    if let cfgData = try? Data(contentsOf: cfgUrl),
+                       let cfgObj = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any],
+                       cfgObj["vision_config"] != nil {
+                        isVisionModel = true
+                    }
+                    let container: ModelContainer
+                    if isVisionModel {
+                        container = try await VLMModelFactory.shared.loadContainer(
+                            from: dirUrl,
+                            using: LocalTokenizerLoader()
+                        )
+                    } else {
+                        container = try await LLMModelFactory.shared.loadContainer(
+                            from: dirUrl,
+                            using: LocalTokenizerLoader()
+                        )
+                    }
                     state.container = container
                     state.loadedPath = path
                     channel.sendFrame([
@@ -585,6 +602,7 @@ struct LLminferMlxWorker {
                 let jsonSchema = (req["json_schema"] as? String) ?? ""
                 let responseFormatJson = (req["response_format_json"] as? Bool) ?? false
                 let gbnfGrammar = (req["gbnf_grammar"] as? String) ?? ""
+                let imageB64s = (req["images"] as? [String]) ?? []
 
                 state.clearCancelled(reqId)
 
@@ -604,6 +622,84 @@ struct LLminferMlxWorker {
                                 throw WorkerGenerationError.invalidSchema(
                                     "Raw GBNF grammar is not supported on MLX; use json_schema or response_format_json"
                                 )
+                            }
+
+                            // Multimodal VLM path via MLXVLM / UserInput when images are attached
+                            if !imageB64s.isEmpty {
+                                var ciImages: [UserInput.Image] = []
+                                ciImages.reserveCapacity(imageB64s.count)
+                                for b64 in imageB64s {
+                                    guard let rawData = Data(base64Encoded: b64),
+                                          let ci = CIImage(data: rawData) else {
+                                        throw WorkerGenerationError.invalidArgument(
+                                            "Failed to decode base64 image payload in MLX VLM worker"
+                                        )
+                                    }
+                                    ciImages.append(.ciImage(ci))
+                                }
+                                let cleanPrompt = prompt.replacingOccurrences(of: "<__media__>", with: "")
+                                let userInput = UserInput(prompt: .text(cleanPrompt), images: ciImages)
+                                let lmInput = try await context.processor.prepare(input: userInput)
+                                let vlmParams = GenerateParameters(
+                                    maxTokens: maxTokens,
+                                    temperature: temperature,
+                                    topP: topP
+                                )
+                                let tGenStart = DispatchTime.now().uptimeNanoseconds
+                                var emittedText = ""
+                                var compTokens = 0
+                                var wasCancelled = false
+                                let stream = try MLXLMCommon.generate(
+                                    input: lmInput,
+                                    parameters: vlmParams,
+                                    context: context
+                                )
+                                for await item in stream {
+                                    if state.isCancelled(reqId) || Task.isCancelled {
+                                        wasCancelled = true
+                                        break
+                                    }
+                                    switch item {
+                                    case .chunk(let chunkText):
+                                        if !chunkText.isEmpty {
+                                            emittedText += chunkText
+                                            compTokens += 1
+                                            channel.sendFrame([
+                                                "op": "token",
+                                                "request_id": reqId,
+                                                "text": chunkText
+                                            ])
+                                        }
+                                    case .info(let info):
+                                        compTokens = info.generationTokenCount
+                                    case .toolCall:
+                                        break
+                                    default:
+                                        break
+                                    }
+                                }
+                                let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - tGenStart) / 1_000_000.0
+                                if wasCancelled {
+                                    return [
+                                        "op": "cancelled",
+                                        "request_id": reqId,
+                                        "text": emittedText,
+                                        "prompt_tokens": lmInput.text.tokens.size,
+                                        "completion_tokens": compTokens
+                                    ]
+                                }
+                                return [
+                                    "op": "done",
+                                    "request_id": reqId,
+                                    "text": emittedText,
+                                    "finish_reason": compTokens >= maxTokens ? "length" : "stop",
+                                    "prompt_tokens": lmInput.text.tokens.size,
+                                    "completion_tokens": compTokens,
+                                    "cached_tokens": 0,
+                                    "prefix_cache_reused": false,
+                                    "full_prefill_reason": "multimodal_input",
+                                    "generation_ms": elapsedMs
+                                ]
                             }
 
                             var effectiveAddBos = addBos

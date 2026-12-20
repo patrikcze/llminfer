@@ -58,6 +58,7 @@ endfunction()
 # ==============================================================================
 add_library(llminfer_core STATIC
     src/core/utf8.cpp
+    src/core/media.cpp
     src/telemetry/logging.cpp
     src/config/config.cpp
     src/hardware/hardware.cpp
@@ -86,6 +87,12 @@ target_link_libraries(llminfer_core
         tomlplusplus::tomlplusplus
         llama
 )
+if(TARGET mtmd)
+    target_link_libraries(llminfer_core PUBLIC mtmd)
+    target_compile_definitions(llminfer_core PUBLIC LLMINFER_ENABLE_MTMD=1)
+else()
+    target_compile_definitions(llminfer_core PUBLIC LLMINFER_ENABLE_MTMD=0)
+endif()
 
 target_compile_definitions(llminfer_core PUBLIC
     LLMINFER_VERSION_STR="${PROJECT_VERSION}"

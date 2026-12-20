@@ -396,6 +396,9 @@ Result<ModelMetadata> inspect_mlx_directory(const std::string& dir_path) {
     meta.file_size_bytes = total_size;
     meta.id = dir.filename().string();
 
+    if (cfg.contains("vision_config") && cfg["vision_config"].is_object()) {
+        meta.supports_vision = true;
+    }
     if (cfg.contains("model_type") && cfg["model_type"].is_string()) {
         meta.architecture = cfg["model_type"].get<std::string>();
     }

@@ -79,6 +79,11 @@ std::string format_message_body(const Message& m) {
                 has_output = true;
                 need_newline_before_text = false;
             }
+        } else if (b.type == ContentBlockType::Image) {
+            if (need_newline_before_text) oss << "\n";
+            oss << "<__media__>";
+            has_output = true;
+            need_newline_before_text = false;
         } else if (b.type == ContentBlockType::ToolUse) {
             if (has_output) oss << "\n";
             oss << "<tool_call>\n{\"name\": " << nlohmann::json(b.tool_name).dump()

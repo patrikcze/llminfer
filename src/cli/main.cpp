@@ -16,6 +16,7 @@
 #include "llminfer/config.hpp"
 #include "llminfer/hardware.hpp"
 #include "llminfer/logging.hpp"
+#include "llminfer/media.hpp"
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/security.hpp"
@@ -97,6 +98,12 @@ struct CommonCliOpts {
     std::string log_level = "warn";
     std::string mlx_worker;
     std::vector<std::string> model_dirs;
+    std::string mmproj_path;
+    bool mmproj_no_gpu = false;
+    std::vector<std::string> image_files;
+    std::string draft_model_path;
+    int32_t draft_max_tokens = 5;
+    uint32_t max_parallel_sequences = 1;
 };
 
 void add_model_cli_options(CLI::App* sub, CommonCliOpts& o) {
@@ -136,6 +143,12 @@ void add_model_cli_options(CLI::App* sub, CommonCliOpts& o) {
     sub->add_option("--log-level", o.log_level, "Log level: trace, debug, info, warn, error, off");
     sub->add_option("--mlx-worker", o.mlx_worker, "Explicit path to llminfer-mlx-worker executable");
     sub->add_option("--model-dir", o.model_dirs, "Additional local model search directory (repeatable)");
+    sub->add_option("--mmproj", o.mmproj_path, "Path to GGUF multimodal vision projector (mmproj.gguf)");
+    sub->add_flag("--mmproj-no-gpu", o.mmproj_no_gpu, "Run multimodal vision projector on CPU");
+    sub->add_option("--image", o.image_files, "Local image file path for multimodal inference (repeatable)");
+    sub->add_option("--draft-model", o.draft_model_path, "Draft GGUF model path for native speculative decoding");
+    sub->add_option("--draft-max-tokens", o.draft_max_tokens, "Max draft tokens per speculative verification step");
+    sub->add_option("--parallel", o.max_parallel_sequences, "GGUF continuous batching parallel sequence slots (1..16)");
 }
 
 Result<AppConfig> build_effective_config(const CLI::App* sub, const CommonCliOpts& o) {
@@ -154,6 +167,14 @@ Result<AppConfig> build_effective_config(const CLI::App* sub, const CommonCliOpt
     };
 
     set_if_passed("--model", [&] { cfg.model.path = o.model; });
+    set_if_passed("--mmproj", [&] { cfg.model.mmproj_path = o.mmproj_path; });
+    set_if_passed("--mmproj-no-gpu", [&] { cfg.model.mmproj_use_gpu = !o.mmproj_no_gpu; });
+    set_if_passed("--draft-model", [&] { cfg.model.draft_model_path = o.draft_model_path; });
+    set_if_passed("--draft-max-tokens", [&] { cfg.model.draft_max_tokens = o.draft_max_tokens; });
+    set_if_passed("--parallel", [&] {
+        cfg.model.max_parallel_sequences = std::clamp<uint32_t>(o.max_parallel_sequences, 1, 16);
+        cfg.runtime.max_parallel_requests = std::max(cfg.runtime.max_parallel_requests, cfg.model.max_parallel_sequences);
+    });
     set_if_passed("--backend", [&] {
         auto b = parse_backend_type(o.backend);
         if (b.ok()) cfg.runtime.backend = b.value();
@@ -496,7 +517,28 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
         if (!o.system_prompt.empty()) {
             req.messages.push_back(Message{Role::System, o.system_prompt, {}, {}, {}, {}});
         }
-        req.messages.push_back(Message{Role::User, prompt, {}, {}, {}, {}});
+        Message user_msg;
+        user_msg.role = Role::User;
+        if (o.image_files.empty()) {
+            user_msg.content = prompt;
+        } else {
+            for (const auto& img_path : o.image_files) {
+                auto img_res = load_local_image_file(img_path);
+                if (!img_res.ok()) {
+                    std::cerr << "Error loading image '" << img_path << "': " << img_res.error().format() << "\n";
+                    return 2;
+                }
+                ContentBlock ib;
+                ib.type = ContentBlockType::Image;
+                ib.image = std::move(img_res.value());
+                user_msg.blocks.push_back(std::move(ib));
+            }
+            ContentBlock tb;
+            tb.type = ContentBlockType::Text;
+            tb.text = prompt;
+            user_msg.blocks.push_back(std::move(tb));
+        }
+        req.messages.push_back(std::move(user_msg));
     }
 
     g_sigint_received.store(false);

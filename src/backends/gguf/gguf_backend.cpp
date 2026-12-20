@@ -10,6 +10,10 @@
 
 #include <ggml-backend.h>
 #include <llama.h>
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+#include <mtmd.h>
+#include <mtmd-helper.h>
+#endif
 
 #include "llminfer/context_manager.hpp"
 #include "llminfer/hardware.hpp"
@@ -132,6 +136,26 @@ struct SamplerDeleter {
     }
 };
 
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+struct MtmdContextDeleter {
+    void operator()(mtmd_context* c) const noexcept {
+        if (c) mtmd_free(c);
+    }
+};
+
+struct MtmdBitmapDeleter {
+    void operator()(mtmd_bitmap* b) const noexcept {
+        if (b) mtmd_bitmap_free(b);
+    }
+};
+
+struct MtmdChunksDeleter {
+    void operator()(mtmd_input_chunks* c) const noexcept {
+        if (c) mtmd_input_chunks_free(c);
+    }
+};
+#endif
+
 class GgufSession final : public InferenceSession {
 public:
     GgufSession(
@@ -140,14 +164,22 @@ public:
         ModelLoadOptions opts,
         std::unique_ptr<llama_context, ContextDeleter> ctx,
         std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch,
-        uint64_t model_epoch)
+        uint64_t model_epoch
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+        , mtmd_context* mtmd_ctx = nullptr
+#endif
+        )
         : model_(model),
           vocab_(llama_model_get_vocab(model)),
           metadata_(std::move(metadata)),
           opts_(std::move(opts)),
           ctx_(std::move(ctx)),
           batch_(std::move(batch)),
-          model_epoch_(model_epoch) {}
+          model_epoch_(model_epoch)
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+          , mtmd_ctx_(mtmd_ctx)
+#endif
+    {}
 
     Result<std::vector<int32_t>> tokenize(
         const std::string& text, bool add_special, bool parse_special) override {
@@ -372,44 +404,134 @@ public:
             ~AbortCleanup() { llama_set_abort_callback(ctx, nullptr, nullptr); }
         } abort_guard{ctx_.get()};
 
-        // 4. Prefill prompt tokens in n_batch chunks
+        // 4. Prefill prompt tokens (or multimodal image+text chunks via libmtmd)
         const auto t_prefill_start = Clock::now();
-        const uint32_t tokens_to_eval = static_cast<uint32_t>(prompt_tokens.size() - common_prefix);
-        for (size_t offset = common_prefix; offset < prompt_tokens.size(); offset += n_batch) {
+        double image_preprocess_ms = 0.0;
+        uint32_t effective_prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+        llama_pos prefill_end_pos = static_cast<llama_pos>(prompt_tokens.size());
+        uint32_t tokens_to_eval = static_cast<uint32_t>(prompt_tokens.size() - common_prefix);
+
+        if (!gen_opts.images.empty()) {
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+            if (!mtmd_ctx_) {
+                return Error::make(
+                    ErrorCode::UnsupportedFeature,
+                    "Model was loaded without a multimodal projector (--mmproj)",
+                    "Provide --mmproj <projector.gguf> to enable GGUF vision inference");
+            }
+            reset_context();
+            common_prefix = 0;
+            full_prefill_reason = "multimodal_input";
+
+            const auto t_img_start = Clock::now();
+            std::vector<std::unique_ptr<mtmd_bitmap, MtmdBitmapDeleter>> bitmaps;
+            std::vector<const mtmd_bitmap*> raw_bitmaps;
+            bitmaps.reserve(gen_opts.images.size());
+            raw_bitmaps.reserve(gen_opts.images.size());
+            const auto init_opt = mtmd_helper_init_opt_default();
+            for (const auto& img : gen_opts.images) {
+                auto wrap = mtmd_helper_bitmap_init_from_buf(
+                    mtmd_ctx_, img->bytes.data(), img->bytes.size(), false, init_opt);
+                if (!wrap.bitmap) {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "libmtmd failed to decode image payload into bitmap");
+                }
+                if (!img->sha256_hex.empty()) {
+                    mtmd_bitmap_set_id(wrap.bitmap, img->sha256_hex.c_str());
+                }
+                bitmaps.emplace_back(wrap.bitmap);
+                raw_bitmaps.push_back(wrap.bitmap);
+            }
+
+            std::unique_ptr<mtmd_input_chunks, MtmdChunksDeleter> chunks(mtmd_input_chunks_init());
+            if (!chunks) {
+                return Error::make(ErrorCode::InternalError, "Failed to allocate mtmd_input_chunks");
+            }
+            mtmd_input_text inp_txt{};
+            inp_txt.text = formatted_prompt.c_str();
+            inp_txt.text_len = formatted_prompt.size();
+            inp_txt.add_special = effective_add_bos;
+            inp_txt.parse_special = true;
+
+            const int32_t tok_rc = mtmd_tokenize(
+                mtmd_ctx_, chunks.get(), &inp_txt, raw_bitmaps.data(), raw_bitmaps.size());
+            if (tok_rc != 0) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "mtmd_tokenize failed (rc=" + std::to_string(tok_rc) + ")",
+                                   "Verify image marker count matches attached image count");
+            }
+
+            const size_t mm_tokens = mtmd_helper_get_n_tokens(chunks.get());
+            if (mm_tokens >= n_ctx) {
+                return Error::make(
+                    ErrorCode::ContextOverflow,
+                    "Multimodal prompt (" + std::to_string(mm_tokens) +
+                        " tokens including images) exceeds context limit (" + std::to_string(n_ctx) + ")");
+            }
+            effective_prompt_tokens = static_cast<uint32_t>(mm_tokens);
+            tokens_to_eval = effective_prompt_tokens;
+            image_preprocess_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - t_img_start).count();
+
+            llama_pos new_n_past = 0;
+            const int32_t eval_rc = mtmd_helper_eval_chunks(
+                mtmd_ctx_, ctx_.get(), chunks.get(),
+                0, 0, static_cast<int32_t>(n_batch), true, &new_n_past);
+            if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                reset_context();
+                return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during multimodal evaluation");
+            }
             if (cancel.is_cancelled()) {
                 reset_context();
                 return cancel_err();
             }
-            if (deadline_exceeded()) {
-                reset_context();
-                return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during prompt prefill");
-            }
-            const size_t chunk_end = std::min(prompt_tokens.size(), offset + static_cast<size_t>(n_batch));
-            llama_batch_ext_clear(batch_.get());
-            for (size_t i = offset; i < chunk_end; ++i) {
-                int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, prompt_tokens[i]);
-                if (idx < 0) {
-                    reset_context();
-                    return Error::make(ErrorCode::InferenceFailed, "Failed to add token to llama_batch_ext");
-                }
-                const llama_pos pos = static_cast<llama_pos>(i);
-                llama_batch_ext_set_pos(batch_.get(), idx, &pos);
-                const bool need_logits = (i + 1 == prompt_tokens.size());
-                llama_batch_ext_set_output_logits(batch_.get(), idx, need_logits);
-            }
-            const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
-            if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
-                reset_context();
-                return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during prompt prefill");
-            }
-            if (rc == 2 || cancel.is_cancelled()) {
-                reset_context();
-                return cancel_err();
-            }
-            if (rc != 0) {
+            if (eval_rc != 0) {
                 reset_context();
                 return Error::make(ErrorCode::InferenceFailed,
-                                   "llama_process failed during prompt prefill (rc=" + std::to_string(rc) + ")");
+                                   "mtmd_helper_eval_chunks failed (rc=" + std::to_string(eval_rc) + ")");
+            }
+            prefill_end_pos = new_n_past;
+#else
+            return Error::make(ErrorCode::UnsupportedFeature,
+                               "This binary was compiled without libmtmd GGUF vision support");
+#endif
+        } else {
+            for (size_t offset = common_prefix; offset < prompt_tokens.size(); offset += n_batch) {
+                if (cancel.is_cancelled()) {
+                    reset_context();
+                    return cancel_err();
+                }
+                if (deadline_exceeded()) {
+                    reset_context();
+                    return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during prompt prefill");
+                }
+                const size_t chunk_end = std::min(prompt_tokens.size(), offset + static_cast<size_t>(n_batch));
+                llama_batch_ext_clear(batch_.get());
+                for (size_t i = offset; i < chunk_end; ++i) {
+                    int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, prompt_tokens[i]);
+                    if (idx < 0) {
+                        reset_context();
+                        return Error::make(ErrorCode::InferenceFailed, "Failed to add token to llama_batch_ext");
+                    }
+                    const llama_pos pos = static_cast<llama_pos>(i);
+                    llama_batch_ext_set_pos(batch_.get(), idx, &pos);
+                    const bool need_logits = (i + 1 == prompt_tokens.size());
+                    llama_batch_ext_set_output_logits(batch_.get(), idx, need_logits);
+                }
+                const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+                if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                    reset_context();
+                    return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired during prompt prefill");
+                }
+                if (rc == 2 || cancel.is_cancelled()) {
+                    reset_context();
+                    return cancel_err();
+                }
+                if (rc != 0) {
+                    reset_context();
+                    return Error::make(ErrorCode::InferenceFailed,
+                                       "llama_process failed during prompt prefill (rc=" + std::to_string(rc) + ")");
+                }
             }
         }
         // Synchronize GPU/accelerator queue so prompt_eval_ms accurately measures
@@ -494,7 +616,7 @@ public:
         std::string matched_stop;
         double ttft_ms = 0.0;
         bool got_first_token = false;
-        llama_pos cur_pos = static_cast<llama_pos>(prompt_tokens.size());
+        llama_pos cur_pos = prefill_end_pos;
 
         const auto t_gen_start = Clock::now();
         for (uint32_t step = 0; step < effective_max_tokens; ++step) {
@@ -703,8 +825,8 @@ public:
         const double gen_ms = std::chrono::duration<double, std::milli>(t_end - t_gen_start).count();
         const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_req_start).count();
 
-        // Update KV cache tracking state (never retain shifted, cancelled, timed-out, or disabled KV state)
-        if (finish_reason == FinishReason::Cancelled || timed_out || kv_shifted ||
+        // Update KV cache tracking state (never retain shifted, cancelled, timed-out, multimodal, or disabled KV state)
+        if (finish_reason == FinishReason::Cancelled || timed_out || kv_shifted || !gen_opts.images.empty() ||
             gen_opts.prefix_cache_policy == PrefixCachePolicy::Off || gen_opts.boundary_id.empty()) {
             reset_context();
         } else {
@@ -754,10 +876,11 @@ public:
         result.text = std::move(full_output);
         result.finish_reason = finish_reason;
         result.stop_sequence_matched = matched_stop;
-        result.usage.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+        result.usage.prompt_tokens = effective_prompt_tokens;
         result.usage.completion_tokens = static_cast<uint32_t>(emitted_completion_tokens.size());
         result.usage.total_tokens = result.usage.prompt_tokens + result.usage.completion_tokens;
         result.usage.cached_tokens = static_cast<uint32_t>(common_prefix);
+        result.metrics.image_preprocess_ms = image_preprocess_ms;
         result.prompt_token_ids = prompt_tokens;
         result.completion_token_ids = std::move(emitted_completion_tokens);
 
@@ -884,6 +1007,9 @@ private:
     std::vector<int32_t> last_tokens_;
     uint32_t context_used_ = 0;
     uint64_t model_epoch_ = 0;
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+    mtmd_context* mtmd_ctx_ = nullptr;
+#endif
 };
 
 class GgufBackend final : public InferenceBackend {
@@ -1091,12 +1217,47 @@ public:
             meta.chat_template = tmpl;
             meta.has_chat_template = true;
         }
+        if (!opts.mmproj_path.empty()) {
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+            mtmd_helper_log_set(llama_log_bridge, nullptr);
+            mtmd_context_params mp = mtmd_context_params_default();
+            mp.use_gpu = opts.mmproj_use_gpu && (opts.gpu_layers != 0);
+            mp.n_threads = (opts.threads > 0) ? opts.threads : 4;
+            mp.print_timings = false;
+            mtmd_context* raw_mtmd = mtmd_init_from_file(opts.mmproj_path.c_str(), model_.get(), mp);
+            if (!raw_mtmd) {
+                unload_model();
+                return Error::make(
+                    ErrorCode::ModelLoadFailed,
+                    "Failed to initialize multimodal projector (mmproj): " + opts.mmproj_path,
+                    "Verify the mmproj file matches the selected model architecture");
+            }
+            if (!mtmd_support_vision(raw_mtmd)) {
+                mtmd_free(raw_mtmd);
+                unload_model();
+                return Error::make(
+                    ErrorCode::ModelInvalid,
+                    "Loaded multimodal projector does not support vision inputs: " + opts.mmproj_path);
+            }
+            mtmd_ctx_.reset(raw_mtmd);
+            meta.supports_vision = true;
+            meta.mmproj_path = opts.mmproj_path;
+#else
+            unload_model();
+            return Error::make(
+                ErrorCode::UnsupportedFeature,
+                "Multimodal projector requested, but this binary was compiled without libmtmd support");
+#endif
+        }
         loaded_meta_ = meta;
         ++model_epoch_;
         return meta;
     }
 
     Result<void> unload_model() override {
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+        mtmd_ctx_.reset();
+#endif
         model_.reset();
         loaded_meta_.reset();
         ++model_epoch_;
@@ -1155,12 +1316,20 @@ public:
         }
 
         return std::unique_ptr<InferenceSession>(
-            new GgufSession(model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), model_epoch_));
+            new GgufSession(
+                model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), model_epoch_
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+                , mtmd_ctx_.get()
+#endif
+            ));
     }
 
 private:
     bool initialized_ = false;
     std::unique_ptr<llama_model, ModelDeleter> model_;
+#if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
+    std::unique_ptr<mtmd_context, MtmdContextDeleter> mtmd_ctx_;
+#endif
     std::optional<ModelMetadata> loaded_meta_;
     double last_load_ms_ = 0.0;
     uint64_t model_epoch_ = 0;

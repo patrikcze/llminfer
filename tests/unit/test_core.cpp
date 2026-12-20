@@ -11,6 +11,7 @@
 #include "llminfer/context_manager.hpp"
 #include "llminfer/hardware.hpp"
 #include "llminfer/logging.hpp"
+#include "llminfer/media.hpp"
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/scheduler.hpp"
@@ -441,4 +442,76 @@ TEST_CASE("Hardware discovery reports sensible host values", "[hardware]") {
     REQUIRE(hw.logical_cores >= 1);
     REQUIRE(hw.total_ram_bytes > 0);
     REQUIRE_FALSE(hw.os_name.empty());
+}
+
+TEST_CASE("Media validation guards base64, headers, decompression bombs, and SSRF URLs", "[media]") {
+    // 1x1 red PNG
+    const std::string png_1x1_b64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    auto decoded = decode_base64_bounded(png_1x1_b64, 1024);
+    REQUIRE(decoded.ok());
+    REQUIRE(encode_base64(decoded.value().data(), decoded.value().size()) == png_1x1_b64);
+
+    // Reject size cap overflow
+    auto capped = decode_base64_bounded(png_1x1_b64, 8);
+    REQUIRE_FALSE(capped.ok());
+    REQUIRE(capped.error().code == ErrorCode::PayloadTooLarge);
+
+    // Reject invalid base64 characters
+    auto bad_b64 = decode_base64_bounded("not!valid@base64###", 1024);
+    REQUIRE_FALSE(bad_b64.ok());
+    REQUIRE(bad_b64.error().code == ErrorCode::InvalidArgument);
+
+    // Valid PNG data URI
+    auto valid_uri = parse_image_data_uri("data:image/png;base64," + png_1x1_b64);
+    REQUIRE(valid_uri.ok());
+    REQUIRE(valid_uri.value()->media_type == "image/png");
+    REQUIRE(valid_uri.value()->width == 1);
+    REQUIRE(valid_uri.value()->height == 1);
+    REQUIRE_FALSE(valid_uri.value()->sha256_hex.empty());
+
+    // Declared MIME mismatch rejected
+    auto mime_mismatch = parse_image_base64(png_1x1_b64, "image/jpeg");
+    REQUIRE_FALSE(mime_mismatch.ok());
+    REQUIRE(mime_mismatch.error().code == ErrorCode::InvalidArgument);
+
+    // Non-image magic bytes rejected
+    std::vector<uint8_t> text_bytes = {'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd', '!'};
+    auto bad_magic = validate_image_bytes(text_bytes, "image/png");
+    REQUIRE_FALSE(bad_magic.ok());
+
+    // Decompression bomb (PNG IHDR claiming 10000 x 10000 = 100 MP > 16 MP limit)
+    std::vector<uint8_t> bomb_png = decoded.value();
+    REQUIRE(bomb_png.size() >= 24);
+    bomb_png[16] = 0x00; bomb_png[17] = 0x00; bomb_png[18] = 0x27; bomb_png[19] = 0x10; // 10000
+    bomb_png[20] = 0x00; bomb_png[21] = 0x00; bomb_png[22] = 0x27; bomb_png[23] = 0x10; // 10000
+    auto bomb_res = validate_image_bytes(bomb_png, "image/png");
+    REQUIRE_FALSE(bomb_res.ok());
+    REQUIRE(bomb_res.error().code == ErrorCode::PayloadTooLarge);
+
+    // SSRF remote URL validator
+    REQUIRE(validate_remote_image_url("https://example.com/images/cat.png").ok());
+    REQUIRE_FALSE(validate_remote_image_url("http://example.com/cat.png").ok());
+    REQUIRE_FALSE(validate_remote_image_url("file:///etc/passwd").ok());
+    REQUIRE_FALSE(validate_remote_image_url("https://127.0.0.1/secret.png").ok());
+    REQUIRE_FALSE(validate_remote_image_url("https://localhost/secret.png").ok());
+    REQUIRE_FALSE(validate_remote_image_url("https://169.254.169.254/latest/meta-data").ok());
+    REQUIRE_FALSE(validate_remote_image_url("https://10.0.0.5/internal.png").ok());
+    REQUIRE_FALSE(validate_remote_image_url("https://[::1]/loopback.png").ok());
+
+    // Per-request image count limit
+    MediaLimits strict_limits;
+    strict_limits.max_images_per_request = 2;
+    Message msg;
+    msg.role = Role::User;
+    for (int i = 0; i < 3; ++i) {
+        ContentBlock blk;
+        blk.type = ContentBlockType::Image;
+        blk.image = valid_uri.value();
+        msg.blocks.push_back(std::move(blk));
+    }
+    auto too_many = collect_and_validate_request_images({msg}, strict_limits);
+    REQUIRE_FALSE(too_many.ok());
+    REQUIRE(too_many.error().code == ErrorCode::PayloadTooLarge);
 }

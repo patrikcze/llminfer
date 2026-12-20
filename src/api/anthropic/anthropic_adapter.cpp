@@ -4,6 +4,8 @@
 #include <iomanip>
 #include <sstream>
 
+#include "llminfer/media.hpp"
+
 namespace llminfer::api::anthropic {
 
 namespace {
@@ -174,6 +176,31 @@ Result<GenerationRequest> parse_messages_request(
                         cb.text = blk["text"].get<std::string>();
                     }
                     m.blocks.push_back(std::move(cb));
+                } else if (btype == "image") {
+                    if (!blk.contains("source") || !blk["source"].is_object()) {
+                        return Error::make(ErrorCode::InvalidArgument, "Anthropic image block requires 'source' object", {}, "messages");
+                    }
+                    const auto& src = blk["source"];
+                    const std::string stype = src.value("type", "");
+                    if (stype == "base64") {
+                        if (!src.contains("data") || !src["data"].is_string()) {
+                            return Error::make(ErrorCode::InvalidArgument, "Anthropic base64 image source requires string 'data'", {}, "messages");
+                        }
+                        const std::string mtype = src.value("media_type", "");
+                        auto img_res = parse_image_base64(src["data"].get<std::string>(), mtype);
+                        if (!img_res.ok()) return img_res.error();
+                        ContentBlock cb;
+                        cb.type = ContentBlockType::Image;
+                        cb.image = std::move(img_res.value());
+                        m.blocks.push_back(std::move(cb));
+                    } else if (stype == "url") {
+                        return Error::make(ErrorCode::Forbidden,
+                                           "Remote image URL fetching is disabled by default; supply source.type = \"base64\"",
+                                           {}, "messages");
+                    } else {
+                        return Error::make(ErrorCode::UnsupportedFeature,
+                                           "Unsupported Anthropic image source type '" + stype + "'", {}, "messages");
+                    }
                 } else if (btype == "thinking") {
                     ContentBlock cb;
                     cb.type = ContentBlockType::Thinking;

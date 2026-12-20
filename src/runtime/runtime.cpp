@@ -17,6 +17,7 @@
 #include "llminfer/chat_template.hpp"
 #include "llminfer/context_manager.hpp"
 #include "llminfer/logging.hpp"
+#include "llminfer/media.hpp"
 #include "llminfer/security.hpp"
 #include "llminfer/tool_parser.hpp"
 #include "backends/gguf/gguf_backend.hpp"
@@ -618,7 +619,8 @@ Result<InferenceRuntime::ModelLease> InferenceRuntime::acquire_model_lease(const
             }
         }
         if (active_state_ && active_state_->session &&
-            (active_state_->model_alias == key || active_state_->metadata.id == key || active_state_->model_id == key)) {
+            (active_state_->model_alias == key || active_state_->metadata.id == key ||
+             active_state_->model_id == key || active_state_->metadata.path == key)) {
             active_state_->active_executions.fetch_add(1, std::memory_order_acq_rel);
             active_state_->last_access = std::chrono::steady_clock::now();
             return active_state_;
@@ -1133,8 +1135,25 @@ Result<GenerationResult> InferenceRuntime::generate(
                 effective_cb = [&filter](const GenerationEvent& ev) { return filter.push(ev); };
             }
 
+            auto imgs_res = collect_and_validate_request_images(req.messages);
+            if (!imgs_res.ok()) {
+                final_result = imgs_res.error();
+                return final_result.error();
+            }
+            auto req_images = std::move(imgs_res.value());
+            if (!req_images.empty() && !state->metadata.supports_vision && state->load_opts.mmproj_path.empty()) {
+                final_result = Error::make(
+                    ErrorCode::UnsupportedFeature,
+                    "Model '" + state->model_alias + "' does not support multimodal image inputs",
+                    "Load a vision-capable model (with --mmproj for GGUF or a VLM model for MLX)");
+                return final_result.error();
+            }
+
+            // Disable KV prefix cache by default for multimodal requests to prevent media-position contamination.
             const PrefixCachePolicy effective_policy =
-                req.prefix_cache_policy.value_or(state->load_opts.prefix_cache_policy);
+                !req_images.empty()
+                    ? PrefixCachePolicy::Off
+                    : req.prefix_cache_policy.value_or(state->load_opts.prefix_cache_policy);
 
             SessionGenerateOptions s_opts;
             s_opts.boundary_id = (effective_policy == PrefixCachePolicy::Off) ? std::string() : req.session_boundary_id;
@@ -1142,6 +1161,7 @@ Result<GenerationResult> InferenceRuntime::generate(
             s_opts.add_bos = add_bos;
             s_opts.prefix_cache_policy = effective_policy;
             s_opts.deadline = unified_deadline;
+            s_opts.images = std::move(req_images);
 
             auto gen_res = state->session->generate_prompt(
                 formatted_prompt, eff_sampling, req.cancel, effective_cb, s_opts);
