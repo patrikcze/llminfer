@@ -74,7 +74,7 @@ jobs:
           VERSION="${RELEASE_VERSION}" ./scripts/package_macos.sh
           SMOKE_DIR="$(mktemp -d)"
           tar -xzf "dist/llminfer-${RELEASE_VERSION}-darwin-arm64.tar.gz" -C "${SMOKE_DIR}"
-          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
+          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/bin/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
           rm -rf "${SMOKE_DIR}"
           if [ "${BIN_VER}" != "${RELEASE_VERSION}" ]; then
             echo "::error::Packaged macOS binary version (${BIN_VER}) != RELEASE_VERSION (${RELEASE_VERSION})"
@@ -199,7 +199,7 @@ jobs:
           VERSION="${RELEASE_VERSION}" ./scripts/package_linux.sh x86_64
           SMOKE_DIR="$(mktemp -d)"
           tar -xzf "dist/llminfer-${RELEASE_VERSION}-linux-x86_64.tar.gz" -C "${SMOKE_DIR}"
-          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
+          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/bin/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
           rm -rf "${SMOKE_DIR}"
           if [ "${BIN_VER}" != "${RELEASE_VERSION}" ]; then
             echo "::error::Packaged Linux x86_64 binary version (${BIN_VER}) != RELEASE_VERSION (${RELEASE_VERSION})"
@@ -256,7 +256,7 @@ jobs:
           VERSION="${RELEASE_VERSION}" ./scripts/package_linux.sh arm64
           SMOKE_DIR="$(mktemp -d)"
           tar -xzf "dist/llminfer-${RELEASE_VERSION}-linux-arm64.tar.gz" -C "${SMOKE_DIR}"
-          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
+          BIN_VER="$("${SMOKE_DIR}"/llminfer-*/bin/llminfer version | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?')"
           rm -rf "${SMOKE_DIR}"
           if [ "${BIN_VER}" != "${RELEASE_VERSION}" ]; then
             echo "::error::Packaged Linux arm64 binary version (${BIN_VER}) != RELEASE_VERSION (${RELEASE_VERSION})"
