@@ -12,20 +12,22 @@
       "size_bytes": 136688032,
       "architecture": "gpt2",
       "quantization": "Q8_0",
-      "license": "Apache-2.0 / OSCAR-derived (small reference fixture)"
+      "license": "Apache-2.0 / OSCAR-derived (small reference fixture)",
+      "enabled_for_fetch": false,
+      "notes": "Returns HTTP 401 anonymously in CI; local-only fixture."
     },
     {
-      "id": "tiny-stories-q8_0",
+      "id": "tiny-stories-q4_0",
       "backend": "gguf",
-      "source_repo": "https://huggingface.co/ggml-org/models",
-      "revision": "main-pin-required",
+      "source_repo": "https://huggingface.co/ggml-org/models-moved",
+      "revision": "499bc8821c6b12b4e53c5bffcb21ec206f212d81",
       "filename": "tinyllamas/stories15M-q4_0.gguf",
-      "sha256": "verify-before-enabling-in-ci",
-      "size_bytes": 0,
+      "sha256": "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739",
+      "size_bytes": 19077344,
       "architecture": "llama",
       "quantization": "Q4_0",
       "license": "MIT",
-      "enabled_for_fetch": false
+      "enabled_for_fetch": true
     }
   ]
 }

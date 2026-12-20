@@ -61,24 +61,24 @@ jobs:
         id: cache-gguf-fixture
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: .ci-fixtures/ggml-czech-gpt2-oscar-q8_0.gguf
-          key: gguf-fixture-1203ed4a-edc50ef42cd9
+          path: .ci-fixtures/stories15M-q4_0.gguf
+          key: gguf-fixture-499bc882-66967fbece6d
 
       - name: Download & verify pinned GGUF fixture (immutable revision + SHA-256)
         if: steps.cache-gguf-fixture.outputs.cache-hit != 'true'
         run: |
           mkdir -p .ci-fixtures
           curl -fsSL --retry 3 \
-            -o .ci-fixtures/ggml-czech-gpt2-oscar-q8_0.gguf \
-            "https://huggingface.co/moravianai/CzechSpeech-Enterprise/resolve/1203ed4a54be5fda2d242e83a225477db54444bc/ggml-czech-gpt2-oscar-q8_0.gguf"
-          echo "edc50ef42cd9497fb175533094bcce7253a698ad598da9181430651c27ae5701  .ci-fixtures/ggml-czech-gpt2-oscar-q8_0.gguf" | sha256sum -c -
+            -o .ci-fixtures/stories15M-q4_0.gguf \
+            "https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M-q4_0.gguf"
+          echo "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  .ci-fixtures/stories15M-q4_0.gguf" | sha256sum -c -
 
       - name: Verify cached GGUF fixture SHA-256 & Run mandatory real-model tests
         env:
           LLMINFER_REQUIRE_REAL_MODEL_TESTS: "1"
         run: |
-          echo "edc50ef42cd9497fb175533094bcce7253a698ad598da9181430651c27ae5701  .ci-fixtures/ggml-czech-gpt2-oscar-q8_0.gguf" | sha256sum -c -
-          export LLMINFER_TEST_GGUF_MODEL="${GITHUB_WORKSPACE}/.ci-fixtures/ggml-czech-gpt2-oscar-q8_0.gguf"
+          echo "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  .ci-fixtures/stories15M-q4_0.gguf" | sha256sum -c -
+          export LLMINFER_TEST_GGUF_MODEL="${GITHUB_WORKSPACE}/.ci-fixtures/stories15M-q4_0.gguf"
           ctest --preset linux-x64-cpu-release --output-on-failure -E "MLX"
 
       - name: Build & Test with ASan/UBSan (on demand)
