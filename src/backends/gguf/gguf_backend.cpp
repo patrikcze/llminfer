@@ -139,13 +139,15 @@ public:
         ModelMetadata metadata,
         ModelLoadOptions opts,
         std::unique_ptr<llama_context, ContextDeleter> ctx,
-        std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch)
+        std::unique_ptr<llama_batch_ext, BatchExtDeleter> batch,
+        uint64_t model_epoch)
         : model_(model),
           vocab_(llama_model_get_vocab(model)),
           metadata_(std::move(metadata)),
           opts_(std::move(opts)),
           ctx_(std::move(ctx)),
-          batch_(std::move(batch)) {}
+          batch_(std::move(batch)),
+          model_epoch_(model_epoch) {}
 
     Result<std::vector<int32_t>> tokenize(
         const std::string& text, bool add_special, bool parse_special) override {
@@ -254,9 +256,11 @@ public:
         };
 
         if (cancel.is_cancelled()) {
+            reset_context();
             return cancel_err();
         }
         if (deadline_exceeded()) {
+            reset_context();
             return Error::make(ErrorCode::InferenceTimeout, "Inference deadline expired before tokenization");
         }
 
@@ -302,7 +306,7 @@ public:
         if (!budget_res.ok()) return budget_res.error();
         const uint32_t effective_max_tokens = budget_res.value().available_output_tokens;
 
-        // 3. Safe KV cache prefix reuse ONLY within same security boundary, template, and KV config
+        // 3. Safe KV cache prefix reuse ONLY when explicitly enabled and within same boundary, template, and KV config
         const std::string effective_tmpl = gen_opts.template_id.empty() ? metadata_.chat_template : gen_opts.template_id;
         const std::string kv_cfg = opts_.kv_cache_type_k + "/" + opts_.kv_cache_type_v;
         CacheCompatibilityKey cur_key{
@@ -312,41 +316,47 @@ public:
             gen_opts.boundary_id,
             n_ctx,
             kv_cfg,
-            session_id_
+            session_id_,
+            effective_add_bos,
+            model_epoch_
         };
 
         std::string full_prefill_reason;
         size_t common_prefix = 0;
-        if (gen_opts.boundary_id.empty()) {
-            full_prefill_reason = "no_session_boundary";
-        } else if (last_tokens_.empty()) {
-            full_prefill_reason = "cold_kv_cache";
-        } else if (!(last_cache_key_ == cur_key)) {
-            full_prefill_reason = (last_cache_key_.boundary_id != cur_key.boundary_id)
-                                      ? "security_boundary_changed"
-                                      : "cache_key_mismatch";
+        if (gen_opts.prefix_cache_policy == PrefixCachePolicy::Off) {
+            reset_context();
+            full_prefill_reason = "prefix_cache_disabled";
         } else {
             common_prefix = ContextManager::compatible_prefix_length(
-                last_cache_key_, last_tokens_, cur_key, prompt_tokens);
+                gen_opts.prefix_cache_policy, last_cache_key_, last_tokens_, cur_key, prompt_tokens);
+            // Keep at least 1 token to evaluate so logits for the last prompt token are always produced
+            common_prefix = ContextManager::cap_prefix_for_eval(common_prefix, prompt_tokens.size());
             if (common_prefix == 0) {
-                full_prefill_reason = "no_common_token_prefix";
+                full_prefill_reason = ContextManager::classify_prefill_miss_reason(
+                    gen_opts.prefix_cache_policy, last_cache_key_, last_tokens_, cur_key);
             }
-        }
 
-        // Keep at least 1 token to evaluate so logits for the last prompt token are always produced
-        if (common_prefix >= prompt_tokens.size()) {
-            common_prefix = prompt_tokens.size() - 1;
-        }
-
-        if (mem) {
-            if (common_prefix > 0) {
-                if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_prefix), -1)) {
+            if (mem) {
+                if (common_prefix > 0) {
+                    if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_prefix), -1)) {
+                        reset_context();
+                        common_prefix = 0;
+                        full_prefill_reason = "kv_partial_eviction_unsupported";
+                    }
+                } else {
                     llama_memory_clear(mem, false);
-                    common_prefix = 0;
-                    full_prefill_reason = "kv_partial_eviction_unsupported";
+                    last_tokens_.clear();
+                    last_cache_key_ = {};
+                    context_used_ = 0;
                 }
             } else {
-                llama_memory_clear(mem, false);
+                common_prefix = 0;
+                last_tokens_.clear();
+                last_cache_key_ = {};
+                context_used_ = 0;
+                if (full_prefill_reason.empty()) {
+                    full_prefill_reason = "kv_partial_eviction_unsupported";
+                }
             }
         }
 
@@ -408,17 +418,19 @@ public:
         const auto t_prefill_end = Clock::now();
         const double prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
 
-        // 5. Build sampler chain
+        // 5. Build fresh sampler chain per call for deterministic cached-vs-fresh parity
         auto sparams = llama_sampler_chain_default_params();
         sparams.no_perf = true;
         std::unique_ptr<llama_sampler, SamplerDeleter> smpl(llama_sampler_chain_init(sparams));
         if (!smpl) {
+            reset_context();
             return Error::make(ErrorCode::InternalError, "Failed to initialize llama sampler chain");
         }
 
         if (!sampling.gbnf_grammar.empty()) {
             llama_sampler* grm = llama_sampler_init_grammar(vocab_, sampling.gbnf_grammar.c_str(), "root");
             if (!grm) {
+                reset_context();
                 return Error::make(ErrorCode::InvalidArgument,
                                    "Failed to compile GBNF grammar for structured generation");
             }
@@ -459,17 +471,26 @@ public:
             max_stop_len = std::max(max_stop_len, s.size());
         }
 
+        struct EmittedTokenSpan {
+            int32_t token_id = 0;
+            size_t byte_start = 0;
+            size_t byte_end = 0;
+        };
+
         StreamingUtf8Decoder utf8;
         std::string full_output;
         std::string pending_emit;
-        std::vector<int32_t> generated_tokens;
+        std::vector<EmittedTokenSpan> token_spans;
+        std::vector<int32_t> pending_utf8_tokens;
         std::vector<int32_t> committed_tokens;
-        generated_tokens.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
+        token_spans.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
         committed_tokens.reserve(std::min<uint32_t>(effective_max_tokens, 4096));
+        size_t total_decoded_bytes = 0;
 
         FinishReason finish_reason = FinishReason::Length;
         bool timed_out = false;
         bool kv_shifted = false;
+        bool stopped_by_sequence = false;
         std::string matched_stop;
         double ttft_ms = 0.0;
         bool got_first_token = false;
@@ -497,8 +518,6 @@ public:
                 finish_reason = FinishReason::Stop;
                 break;
             }
-
-            generated_tokens.push_back(tok);
 
             // Convert token to raw bytes; preserve semantic reasoning & tool-call control delimiters
             char piece_buf[256];
@@ -528,6 +547,18 @@ public:
             }
 
             std::string decoded = utf8.push(raw_piece);
+            if (decoded.empty()) {
+                pending_utf8_tokens.push_back(tok);
+            } else {
+                const size_t span_start = total_decoded_bytes;
+                const size_t span_end = total_decoded_bytes + decoded.size();
+                total_decoded_bytes = span_end;
+                for (int32_t pt : pending_utf8_tokens) {
+                    token_spans.push_back({pt, span_start, span_end});
+                }
+                pending_utf8_tokens.clear();
+                token_spans.push_back({tok, span_start, span_end});
+            }
             pending_emit += decoded;
 
             // Check stop sequences against pending_emit
@@ -559,6 +590,7 @@ public:
                     }
                 }
                 pending_emit.clear();
+                stopped_by_sequence = true;
                 finish_reason = FinishReason::Stop;
                 break;
             }
@@ -639,14 +671,31 @@ public:
         }
 
         // Flush remaining UTF-8 & stop-sequence holdback buffer
-        pending_emit += utf8.flush();
-        if (!pending_emit.empty() && finish_reason != FinishReason::Cancelled && !timed_out) {
-            full_output += pending_emit;
-            if (on_event) {
-                GenerationEvent ev;
-                ev.type = GenerationEventType::TextDelta;
-                ev.text = pending_emit;
-                on_event(ev);
+        if (!stopped_by_sequence) {
+            std::string flushed = utf8.flush();
+            if (!flushed.empty()) {
+                const size_t span_start = total_decoded_bytes;
+                const size_t span_end = total_decoded_bytes + flushed.size();
+                total_decoded_bytes = span_end;
+                for (int32_t pt : pending_utf8_tokens) {
+                    token_spans.push_back({pt, span_start, span_end});
+                }
+                pending_utf8_tokens.clear();
+                pending_emit += flushed;
+            } else if (!pending_utf8_tokens.empty()) {
+                for (int32_t pt : pending_utf8_tokens) {
+                    token_spans.push_back({pt, total_decoded_bytes, total_decoded_bytes});
+                }
+                pending_utf8_tokens.clear();
+            }
+            if (!pending_emit.empty() && finish_reason != FinishReason::Cancelled && !timed_out) {
+                full_output += pending_emit;
+                if (on_event) {
+                    GenerationEvent ev;
+                    ev.type = GenerationEventType::TextDelta;
+                    ev.text = pending_emit;
+                    on_event(ev);
+                }
             }
         }
 
@@ -654,15 +703,10 @@ public:
         const double gen_ms = std::chrono::duration<double, std::milli>(t_end - t_gen_start).count();
         const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_req_start).count();
 
-        // Update KV cache tracking state (never retain shifted, cancelled, or timed-out KV state)
-        if (finish_reason == FinishReason::Cancelled || timed_out) {
+        // Update KV cache tracking state (never retain shifted, cancelled, timed-out, or disabled KV state)
+        if (finish_reason == FinishReason::Cancelled || timed_out || kv_shifted ||
+            gen_opts.prefix_cache_policy == PrefixCachePolicy::Off || gen_opts.boundary_id.empty()) {
             reset_context();
-        } else if (kv_shifted) {
-            // Shifted KV cache positions no longer correspond to raw prompt_tokens indices;
-            // invalidate prefix tracking so next turn performs clean reconstruction.
-            last_tokens_.clear();
-            last_cache_key_ = {};
-            context_used_ = static_cast<uint32_t>(cur_pos);
         } else {
             last_cache_key_ = cur_key;
             last_tokens_ = prompt_tokens;
@@ -677,6 +721,33 @@ public:
             return cancel_err();
         }
 
+        std::vector<int32_t> emitted_completion_tokens;
+        if (!stopped_by_sequence) {
+            emitted_completion_tokens.reserve(token_spans.size());
+            for (const auto& sp : token_spans) {
+                emitted_completion_tokens.push_back(sp.token_id);
+            }
+        } else {
+            const size_t emitted_bytes = full_output.size();
+            size_t covered_bytes = 0;
+            emitted_completion_tokens.reserve(token_spans.size());
+            for (const auto& sp : token_spans) {
+                if (sp.byte_end <= emitted_bytes && sp.byte_start < emitted_bytes) {
+                    emitted_completion_tokens.push_back(sp.token_id);
+                    covered_bytes = std::max(covered_bytes, sp.byte_end);
+                } else if (sp.byte_end > emitted_bytes) {
+                    break;
+                }
+            }
+            if (covered_bytes < emitted_bytes) {
+                auto rem = tokenize(full_output.substr(covered_bytes), false, false);
+                if (rem.ok()) {
+                    emitted_completion_tokens.insert(
+                        emitted_completion_tokens.end(), rem.value().begin(), rem.value().end());
+                }
+            }
+        }
+
         GenerationResult result;
         result.model = metadata_.alias.empty() ? metadata_.id : metadata_.alias;
         result.backend_name = "gguf";
@@ -684,9 +755,11 @@ public:
         result.finish_reason = finish_reason;
         result.stop_sequence_matched = matched_stop;
         result.usage.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
-        result.usage.completion_tokens = static_cast<uint32_t>(generated_tokens.size());
+        result.usage.completion_tokens = static_cast<uint32_t>(emitted_completion_tokens.size());
         result.usage.total_tokens = result.usage.prompt_tokens + result.usage.completion_tokens;
         result.usage.cached_tokens = static_cast<uint32_t>(common_prefix);
+        result.prompt_token_ids = prompt_tokens;
+        result.completion_token_ids = std::move(emitted_completion_tokens);
 
         result.metrics.ttft_ms = got_first_token ? ttft_ms : total_ms;
         result.metrics.prompt_eval_ms = prompt_eval_ms;
@@ -699,8 +772,8 @@ public:
                 ? (static_cast<double>(tokens_to_eval) / (prompt_eval_ms / 1000.0))
                 : 0.0;
         result.metrics.gen_tok_per_sec =
-            (gen_ms > 0.0 && !generated_tokens.empty())
-                ? (static_cast<double>(generated_tokens.size()) / (gen_ms / 1000.0))
+            (gen_ms > 0.0 && !result.completion_token_ids.empty())
+                ? (static_cast<double>(result.completion_token_ids.size()) / (gen_ms / 1000.0))
                 : 0.0;
         result.metrics.rss_bytes = current_process_rss_bytes();
         return result;
@@ -747,12 +820,14 @@ public:
                                    ? LLAMA_PROCESS_TYPE_ENCODE
                                    : LLAMA_PROCESS_TYPE_DECODE;
             if (llama_process(ctx_.get(), ptype, batch_.get()) != 0) {
+                reset_context();
                 return Error::make(ErrorCode::InferenceFailed, "Failed to compute embeddings");
             }
             const float* emb = (pooling != LLAMA_POOLING_TYPE_NONE)
                                    ? llama_get_embeddings_seq(ctx_.get(), 0)
                                    : llama_get_embeddings_ith(ctx_.get(), -1);
             if (!emb) {
+                reset_context();
                 return Error::make(ErrorCode::UnsupportedFeature,
                                    "Loaded model did not produce embedding vectors");
             }
@@ -808,6 +883,7 @@ private:
     CacheCompatibilityKey last_cache_key_;
     std::vector<int32_t> last_tokens_;
     uint32_t context_used_ = 0;
+    uint64_t model_epoch_ = 0;
 };
 
 class GgufBackend final : public InferenceBackend {
@@ -893,6 +969,9 @@ public:
         c.supports_flash_attention = true;
         c.supports_kv_quantization = true;
         c.supports_context_shift = true;
+        c.supports_prefix_cache = true;
+        c.supports_structured_output = true;
+        c.supports_native_json_schema = false;
         c.supports_grammar = true;
         c.supports_tool_calling = true;
         c.supports_embeddings = true;
@@ -1013,12 +1092,14 @@ public:
             meta.has_chat_template = true;
         }
         loaded_meta_ = meta;
+        ++model_epoch_;
         return meta;
     }
 
     Result<void> unload_model() override {
         model_.reset();
         loaded_meta_.reset();
+        ++model_epoch_;
         return Result<void>::success();
     }
 
@@ -1074,7 +1155,7 @@ public:
         }
 
         return std::unique_ptr<InferenceSession>(
-            new GgufSession(model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch)));
+            new GgufSession(model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), model_epoch_));
     }
 
 private:
@@ -1082,6 +1163,7 @@ private:
     std::unique_ptr<llama_model, ModelDeleter> model_;
     std::optional<ModelMetadata> loaded_meta_;
     double last_load_ms_ = 0.0;
+    uint64_t model_epoch_ = 0;
 };
 
 } // namespace

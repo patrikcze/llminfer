@@ -1,5 +1,6 @@
 #include "llminfer/c_api.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "llminfer/chat_template.hpp"
 #include "llminfer/config.hpp"
 #include "llminfer/error.hpp"
 #include "llminfer/logging.hpp"
@@ -62,6 +64,8 @@ struct llminfer_generation_result {
     std::string json_repr;
     uint32_t prompt_tokens = 0;
     uint32_t completion_tokens = 0;
+    uint32_t cached_tokens = 0;
+    bool prefix_cache_reused = false;
     double gen_tok_per_sec = 0.0;
 };
 
@@ -150,6 +154,329 @@ llminfer_event_type_t map_event_type(llminfer::GenerationEventType t) noexcept {
     return LLMINFER_EVENT_ERROR;
 }
 
+llminfer_status_t parse_messages_json(
+    const char* messages_json_utf8,
+    std::vector<llminfer::Message>& out_msgs,
+    llminfer_error_t** out_err) {
+
+    nlohmann::json jmsgs;
+    try {
+        jmsgs = nlohmann::json::parse(messages_json_utf8);
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                       std::string("Invalid messages_json_utf8 JSON: ") + e.what());
+    }
+    if (!jmsgs.is_array() || jmsgs.empty()) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "messages_json_utf8 must be a non-empty JSON array");
+    }
+    for (const auto& jm : jmsgs) {
+        if (!jm.is_object()) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Each message entry must be a JSON object");
+        }
+        if (!jm.contains("role") || !jm["role"].is_string()) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Message entry must include a string 'role' field");
+        }
+        llminfer::Message m;
+        const std::string r = jm["role"].get<std::string>();
+        if (r == "system") m.role = llminfer::Role::System;
+        else if (r == "developer") m.role = llminfer::Role::Developer;
+        else if (r == "assistant") m.role = llminfer::Role::Assistant;
+        else if (r == "tool") m.role = llminfer::Role::Tool;
+        else if (r == "user") m.role = llminfer::Role::User;
+        else {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                           "Unsupported message role '" + r + "' (expected system, developer, user, assistant, or tool)");
+        }
+        if (jm.contains("content") && !jm["content"].is_null()) {
+            if (jm["content"].is_string()) {
+                m.content = jm["content"].get<std::string>();
+            } else if (jm["content"].is_array()) {
+                for (const auto& part : jm["content"]) {
+                    if (!part.is_object() || !part.contains("type") || !part["type"].is_string()) {
+                        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                                       "Message content array parts must be objects with string 'type'");
+                    }
+                    const std::string ptype = part["type"].get<std::string>();
+                    if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
+                        if (part.contains("text") && part["text"].is_string()) {
+                            m.content += part["text"].get<std::string>();
+                        }
+                    } else {
+                        return set_err(out_err, LLMINFER_STATUS_UNSUPPORTED,
+                                       "Unsupported content part type '" + ptype + "'");
+                    }
+                }
+            } else {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                               "Message 'content' must be a string, null, or array of text parts");
+            }
+        }
+        if (jm.contains("name") && jm["name"].is_string()) {
+            m.name = jm["name"].get<std::string>();
+        }
+        if (jm.contains("tool_call_id") && jm["tool_call_id"].is_string()) {
+            m.tool_call_id = jm["tool_call_id"].get<std::string>();
+        }
+        if (jm.contains("tool_calls") && !jm["tool_calls"].is_null()) {
+            if (!jm["tool_calls"].is_array()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Message 'tool_calls' must be an array");
+            }
+            for (const auto& jtc : jm["tool_calls"]) {
+                if (!jtc.is_object()) {
+                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Each tool_call entry must be an object");
+                }
+                llminfer::ToolCall tc;
+                if (jtc.contains("id") && jtc["id"].is_string()) {
+                    tc.id = jtc["id"].get<std::string>();
+                }
+                if (jtc.contains("function") && jtc["function"].is_object()) {
+                    const auto& fn = jtc["function"];
+                    if (fn.contains("name") && fn["name"].is_string()) {
+                        tc.name = fn["name"].get<std::string>();
+                    }
+                    if (fn.contains("arguments") && !fn["arguments"].is_null()) {
+                        if (fn["arguments"].is_string()) {
+                            tc.arguments_json = fn["arguments"].get<std::string>();
+                        } else if (fn["arguments"].is_object() || fn["arguments"].is_array()) {
+                            tc.arguments_json = fn["arguments"].dump();
+                        } else {
+                            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                                           "tool_call.function.arguments must be a string or JSON object");
+                        }
+                    }
+                } else {
+                    if (jtc.contains("name") && jtc["name"].is_string()) {
+                        tc.name = jtc["name"].get<std::string>();
+                    }
+                    if (jtc.contains("arguments_json") && jtc["arguments_json"].is_string()) {
+                        tc.arguments_json = jtc["arguments_json"].get<std::string>();
+                    } else if (jtc.contains("arguments") && !jtc["arguments"].is_null()) {
+                        if (jtc["arguments"].is_string()) {
+                            tc.arguments_json = jtc["arguments"].get<std::string>();
+                        } else if (jtc["arguments"].is_object() || jtc["arguments"].is_array()) {
+                            tc.arguments_json = jtc["arguments"].dump();
+                        } else {
+                            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                                           "tool_call.arguments must be a string or JSON object");
+                        }
+                    }
+                }
+                if (!tc.name.empty()) {
+                    tc.status = llminfer::ToolCallStatus::Valid;
+                    m.tool_calls.push_back(std::move(tc));
+                }
+            }
+        }
+        out_msgs.push_back(std::move(m));
+    }
+    return LLMINFER_STATUS_OK;
+}
+
+llminfer_status_t parse_tools_json(
+    const char* tools_json_utf8,
+    std::vector<llminfer::ToolDefinition>& out_tools,
+    llminfer_error_t** out_err) {
+
+    nlohmann::json jtools;
+    try {
+        jtools = nlohmann::json::parse(tools_json_utf8);
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                       std::string("Invalid tools_json_utf8 JSON: ") + e.what());
+    }
+    if (!jtools.is_array()) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "tools_json_utf8 must be a JSON array");
+    }
+    for (const auto& jt : jtools) {
+        if (!jt.is_object()) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Each tool entry in tools_json_utf8 must be an object");
+        }
+        const auto& fn = (jt.contains("function") && jt["function"].is_object()) ? jt["function"] : jt;
+        if (!fn.contains("name") || !fn["name"].is_string() || fn["name"].get<std::string>().empty()) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Each tool definition must include a non-empty string 'name'");
+        }
+        llminfer::ToolDefinition td;
+        td.name = fn["name"].get<std::string>();
+        if (fn.contains("description") && !fn["description"].is_null()) {
+            if (!fn["description"].is_string()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Tool 'description' must be a string");
+            }
+            td.description = fn["description"].get<std::string>();
+        }
+        if (fn.contains("parameters") && !fn["parameters"].is_null()) {
+            if (!fn["parameters"].is_object()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Tool 'parameters' must be a JSON object");
+            }
+            td.parameters_json = fn["parameters"].dump();
+        } else {
+            td.parameters_json = "{}";
+        }
+        out_tools.push_back(std::move(td));
+    }
+    return LLMINFER_STATUS_OK;
+}
+
+llminfer_status_t parse_tool_choice_json(
+    const char* tool_choice_json_utf8,
+    const std::vector<llminfer::ToolDefinition>& tools,
+    llminfer::ToolChoice& out_choice,
+    llminfer_error_t** out_err) {
+
+    if (!tool_choice_json_utf8 || !*tool_choice_json_utf8) {
+        out_choice.mode = llminfer::ToolChoiceMode::Auto;
+        out_choice.specific_name.clear();
+        return LLMINFER_STATUS_OK;
+    }
+
+    const std::string raw = tool_choice_json_utf8;
+    if (raw == "auto") {
+        out_choice.mode = llminfer::ToolChoiceMode::Auto;
+        return LLMINFER_STATUS_OK;
+    }
+    if (raw == "none") {
+        out_choice.mode = llminfer::ToolChoiceMode::None;
+        return LLMINFER_STATUS_OK;
+    }
+    if (raw == "required") {
+        out_choice.mode = llminfer::ToolChoiceMode::Required;
+        return LLMINFER_STATUS_OK;
+    }
+
+    nlohmann::json jtc;
+    try {
+        jtc = nlohmann::json::parse(raw);
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                       std::string("Invalid tool_choice_json_utf8: ") + e.what());
+    }
+
+    if (jtc.is_string()) {
+        const std::string mode = jtc.get<std::string>();
+        if (mode == "auto") out_choice.mode = llminfer::ToolChoiceMode::Auto;
+        else if (mode == "none") out_choice.mode = llminfer::ToolChoiceMode::None;
+        else if (mode == "required") out_choice.mode = llminfer::ToolChoiceMode::Required;
+        else {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                           "Unsupported tool_choice mode '" + mode + "'");
+        }
+        return LLMINFER_STATUS_OK;
+    }
+
+    if (jtc.is_object()) {
+        if (!jtc.contains("type") || !jtc["type"].is_string() ||
+            jtc["type"].get<std::string>() != "function") {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                           "tool_choice object must specify type \"function\"");
+        }
+        std::string fn_name;
+        if (jtc.contains("function") && jtc["function"].is_object() &&
+            jtc["function"].contains("name") && jtc["function"]["name"].is_string()) {
+            fn_name = jtc["function"]["name"].get<std::string>();
+        } else if (jtc.contains("name") && jtc["name"].is_string()) {
+            fn_name = jtc["name"].get<std::string>();
+        }
+        if (fn_name.empty()) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                           "tool_choice function object missing non-empty string 'name'");
+        }
+        bool declared = false;
+        for (const auto& td : tools) {
+            if (td.name == fn_name) {
+                declared = true;
+                break;
+            }
+        }
+        if (!declared) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                           "tool_choice specifies undeclared tool '" + fn_name + "'");
+        }
+        out_choice.mode = llminfer::ToolChoiceMode::Specific;
+        out_choice.specific_name = std::move(fn_name);
+        return LLMINFER_STATUS_OK;
+    }
+
+    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                   "tool_choice_json_utf8 must be \"auto\", \"none\", \"required\", or a function object");
+}
+
+llminfer_status_t execute_generate_request(
+    llminfer_runtime_t* rt,
+    const llminfer::GenerationRequest& req,
+    llminfer_event_callback_t callback,
+    void* user_data,
+    llminfer_generation_result_t** out_result,
+    llminfer_error_t** out_err) {
+
+    llminfer::StreamCallback cb = nullptr;
+    if (callback) {
+        cb = [callback, user_data](const llminfer::GenerationEvent& ev) -> bool {
+            llminfer_event_t cev{};
+            cev.type = map_event_type(ev.type);
+            cev.text_utf8 = ev.text.c_str();
+            cev.text_len = ev.text.size();
+            cev.tool_call_index = ev.tool_call_index;
+            cev.tool_call_id = ev.tool_call_id.empty() ? nullptr : ev.tool_call_id.c_str();
+            cev.tool_call_name = ev.tool_call_name.empty() ? nullptr : ev.tool_call_name.c_str();
+            cev.arguments_delta_utf8 = ev.arguments_delta.empty() ? nullptr : ev.arguments_delta.c_str();
+            return callback(&cev, user_data);
+        };
+    }
+
+    auto res = rt->impl->generate(req, cb);
+    if (!res.ok()) {
+        return set_err_from(out_err, res.error());
+    }
+
+    if (out_result) {
+        const auto& out = res.value();
+        nlohmann::json tcs = nlohmann::json::array();
+        for (const auto& tc : out.tool_calls) {
+            tcs.push_back({
+                {"id", tc.id},
+                {"name", tc.name},
+                {"arguments_json", tc.arguments_json},
+                {"valid", tc.status == llminfer::ToolCallStatus::Valid}
+            });
+        }
+        nlohmann::json j = {
+            {"request_id", out.request_id},
+            {"model", out.model},
+            {"backend", out.backend_name},
+            {"template_used", out.template_used},
+            {"text", out.text},
+            {"reasoning", out.reasoning},
+            {"tool_calls", std::move(tcs)},
+            {"finish_reason", llminfer::finish_reason_openai(out.finish_reason)},
+            {"usage", {
+                {"prompt_tokens", out.usage.prompt_tokens},
+                {"completion_tokens", out.usage.completion_tokens},
+                {"total_tokens", out.usage.total_tokens},
+                {"cached_tokens", out.usage.cached_tokens}
+            }},
+            {"metrics", {
+                {"ttft_ms", out.metrics.ttft_ms},
+                {"prompt_eval_ms", out.metrics.prompt_eval_ms},
+                {"generation_ms", out.metrics.generation_ms},
+                {"total_ms", out.metrics.total_ms},
+                {"gen_tok_per_sec", out.metrics.gen_tok_per_sec},
+                {"prefix_cache_reused", out.metrics.prefix_cache_reused},
+                {"full_prefill_reason", out.metrics.full_prefill_reason}
+            }}
+        };
+
+        auto* r = new llminfer_generation_result();
+        r->text = out.text;
+        r->json_repr = j.dump();
+        r->prompt_tokens = out.usage.prompt_tokens;
+        r->completion_tokens = out.usage.completion_tokens;
+        r->cached_tokens = out.usage.cached_tokens;
+        r->prefix_cache_reused = out.metrics.prefix_cache_reused;
+        r->gen_tok_per_sec = out.metrics.gen_tok_per_sec;
+        *out_result = r;
+    }
+    return LLMINFER_STATUS_OK;
+}
+
 } // namespace
 
 extern "C" {
@@ -226,6 +553,33 @@ llminfer_generate_options_t llminfer_generate_options_default(void) {
     o.timeout_ms = 0;
     o.has_seed = false;
     o.seed = 0;
+    return o;
+}
+
+llminfer_generate_v2_options_t llminfer_generate_v2_options_default(void) {
+    llminfer_generate_v2_options_t o{};
+    o.struct_size = static_cast<uint32_t>(sizeof(llminfer_generate_v2_options_t));
+    o.abi_version = LLMINFER_C_ABI_VERSION_PACKED;
+    o.prompt_utf8 = nullptr;
+    o.prompt_len = 0;
+    o.system_prompt_utf8 = nullptr;
+    o.messages_json_utf8 = nullptr;
+    o.tools_json_utf8 = nullptr;
+    o.session_boundary_id = nullptr;
+    o.is_raw_completion = false;
+    o.expose_reasoning = false;
+    o.max_tokens = 256;
+    o.temperature = 0.7f;
+    o.top_p = 0.95f;
+    o.top_k = 40;
+    o.timeout_ms = 0;
+    o.has_seed = false;
+    o.seed = 0;
+    o.prefix_cache_policy = LLMINFER_PREFIX_CACHE_OFF;
+    o.response_format_json = false;
+    o.json_schema_utf8 = nullptr;
+    o.tool_choice_json_utf8 = nullptr;
+    o.chat_template_override = nullptr;
     return o;
 }
 
@@ -314,6 +668,9 @@ llminfer_status_t llminfer_runtime_capabilities_json(
                 {"supports_streaming", c.supports_streaming},
                 {"supports_gpu_offload", c.supports_gpu_offload},
                 {"supports_multi_gpu", c.supports_multi_gpu},
+                {"supports_prefix_cache", c.supports_prefix_cache},
+                {"supports_structured_output", c.supports_structured_output},
+                {"supports_native_json_schema", c.supports_native_json_schema},
                 {"supports_grammar", c.supports_grammar},
                 {"supports_tool_calling", c.supports_tool_calling},
                 {"supports_embeddings", c.supports_embeddings},
@@ -407,6 +764,41 @@ llminfer_status_t llminfer_runtime_status_json(
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
     } catch (...) {
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception");
+    }
+}
+
+llminfer_status_t llminfer_runtime_count_tokens_json(
+    llminfer_runtime_t* rt,
+    const char* messages_json_utf8,
+    const char* tools_json_utf8,
+    uint32_t* out_tokens,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (out_tokens) *out_tokens = 0;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !messages_json_utf8 || !*messages_json_utf8 || !out_tokens) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid arguments");
+        }
+
+        std::vector<llminfer::Message> messages;
+        const llminfer_status_t mst = parse_messages_json(messages_json_utf8, messages, out_err);
+        if (mst != LLMINFER_STATUS_OK) return mst;
+
+        std::vector<llminfer::ToolDefinition> tools;
+        if (tools_json_utf8 && *tools_json_utf8) {
+            const llminfer_status_t tst = parse_tools_json(tools_json_utf8, tools, out_err);
+            if (tst != LLMINFER_STATUS_OK) return tst;
+        }
+
+        auto r = rt->impl->count_tokens(messages, tools);
+        if (!r.ok()) return set_err_from(out_err, r.error());
+        *out_tokens = r.value();
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception in llminfer_runtime_count_tokens_json");
     }
 }
 
@@ -564,64 +956,8 @@ llminfer_status_t llminfer_generate(
             const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
             req.raw_prompt.assign(opts->prompt_utf8, len);
         } else if (opts->messages_json_utf8 && *opts->messages_json_utf8) {
-            auto jmsgs = nlohmann::json::parse(opts->messages_json_utf8);
-            if (!jmsgs.is_array() || jmsgs.empty()) {
-                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "messages_json_utf8 must be a non-empty JSON array");
-            }
-            for (const auto& jm : jmsgs) {
-                if (!jm.is_object()) {
-                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Each message entry must be a JSON object");
-                }
-                if (!jm.contains("role") || !jm["role"].is_string()) {
-                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Message entry must include a string 'role' field");
-                }
-                llminfer::Message m;
-                const std::string r = jm["role"].get<std::string>();
-                if (r == "system") m.role = llminfer::Role::System;
-                else if (r == "developer") m.role = llminfer::Role::Developer;
-                else if (r == "assistant") m.role = llminfer::Role::Assistant;
-                else if (r == "tool") m.role = llminfer::Role::Tool;
-                else if (r == "user") m.role = llminfer::Role::User;
-                else {
-                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
-                                   "Unsupported message role '" + r + "' (expected system, developer, user, assistant, or tool)");
-                }
-                if (jm.contains("content") && jm["content"].is_string()) {
-                    m.content = jm["content"].get<std::string>();
-                }
-                if (jm.contains("tool_call_id") && jm["tool_call_id"].is_string()) {
-                    m.tool_call_id = jm["tool_call_id"].get<std::string>();
-                }
-                if (jm.contains("tool_calls") && jm["tool_calls"].is_array()) {
-                    for (const auto& jtc : jm["tool_calls"]) {
-                        if (!jtc.is_object()) continue;
-                        llminfer::ToolCall tc;
-                        tc.id = jtc.value("id", "");
-                        if (jtc.contains("function") && jtc["function"].is_object()) {
-                            tc.name = jtc["function"].value("name", "");
-                            if (jtc["function"].contains("arguments")) {
-                                tc.arguments_json = jtc["function"]["arguments"].is_string()
-                                                        ? jtc["function"]["arguments"].get<std::string>()
-                                                        : jtc["function"]["arguments"].dump();
-                            }
-                        } else {
-                            tc.name = jtc.value("name", "");
-                            if (jtc.contains("arguments_json") && jtc["arguments_json"].is_string()) {
-                                tc.arguments_json = jtc["arguments_json"].get<std::string>();
-                            } else if (jtc.contains("arguments")) {
-                                tc.arguments_json = jtc["arguments"].is_string()
-                                                        ? jtc["arguments"].get<std::string>()
-                                                        : jtc["arguments"].dump();
-                            }
-                        }
-                        if (!tc.name.empty()) {
-                            tc.status = llminfer::ToolCallStatus::Valid;
-                            m.tool_calls.push_back(std::move(tc));
-                        }
-                    }
-                }
-                req.messages.push_back(std::move(m));
-            }
+            const llminfer_status_t mst = parse_messages_json(opts->messages_json_utf8, req.messages, out_err);
+            if (mst != LLMINFER_STATUS_OK) return mst;
         } else {
             if (opts->system_prompt_utf8 && *opts->system_prompt_utf8) {
                 req.messages.push_back(llminfer::Message{llminfer::Role::System, opts->system_prompt_utf8, {}, {}, {}, {}});
@@ -634,87 +970,139 @@ llminfer_status_t llminfer_generate(
         }
 
         if (opts->tools_json_utf8 && *opts->tools_json_utf8) {
-            auto jtools = nlohmann::json::parse(opts->tools_json_utf8);
-            if (!jtools.is_array()) {
-                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "tools_json_utf8 must be a JSON array");
-            }
-            for (const auto& jt : jtools) {
-                llminfer::ToolDefinition td;
-                td.name = jt.value("name", "");
-                td.description = jt.value("description", "");
-                td.parameters_json = jt.contains("parameters") ? jt["parameters"].dump() : "{}";
-                req.tools.push_back(std::move(td));
-            }
+            const llminfer_status_t tst = parse_tools_json(opts->tools_json_utf8, req.tools, out_err);
+            if (tst != LLMINFER_STATUS_OK) return tst;
         }
 
-        llminfer::StreamCallback cb = nullptr;
-        if (callback) {
-            cb = [callback, user_data](const llminfer::GenerationEvent& ev) -> bool {
-                llminfer_event_t cev{};
-                cev.type = map_event_type(ev.type);
-                cev.text_utf8 = ev.text.c_str();
-                cev.text_len = ev.text.size();
-                cev.tool_call_index = ev.tool_call_index;
-                cev.tool_call_id = ev.tool_call_id.empty() ? nullptr : ev.tool_call_id.c_str();
-                cev.tool_call_name = ev.tool_call_name.empty() ? nullptr : ev.tool_call_name.c_str();
-                cev.arguments_delta_utf8 = ev.arguments_delta.empty() ? nullptr : ev.arguments_delta.c_str();
-                return callback(&cev, user_data);
-            };
-        }
-
-        auto res = rt->impl->generate(req, cb);
-        if (!res.ok()) {
-            return set_err_from(out_err, res.error());
-        }
-
-        if (out_result) {
-            const auto& out = res.value();
-            nlohmann::json tcs = nlohmann::json::array();
-            for (const auto& tc : out.tool_calls) {
-                tcs.push_back({
-                    {"id", tc.id},
-                    {"name", tc.name},
-                    {"arguments_json", tc.arguments_json},
-                    {"valid", tc.status == llminfer::ToolCallStatus::Valid}
-                });
-            }
-            nlohmann::json j = {
-                {"request_id", out.request_id},
-                {"model", out.model},
-                {"backend", out.backend_name},
-                {"template_used", out.template_used},
-                {"text", out.text},
-                {"reasoning", out.reasoning},
-                {"tool_calls", std::move(tcs)},
-                {"finish_reason", llminfer::finish_reason_openai(out.finish_reason)},
-                {"usage", {
-                    {"prompt_tokens", out.usage.prompt_tokens},
-                    {"completion_tokens", out.usage.completion_tokens},
-                    {"total_tokens", out.usage.total_tokens},
-                    {"cached_tokens", out.usage.cached_tokens}
-                }},
-                {"metrics", {
-                    {"ttft_ms", out.metrics.ttft_ms},
-                    {"prompt_eval_ms", out.metrics.prompt_eval_ms},
-                    {"generation_ms", out.metrics.generation_ms},
-                    {"total_ms", out.metrics.total_ms},
-                    {"gen_tok_per_sec", out.metrics.gen_tok_per_sec}
-                }}
-            };
-
-            auto* r = new llminfer_generation_result();
-            r->text = out.text;
-            r->json_repr = j.dump();
-            r->prompt_tokens = out.usage.prompt_tokens;
-            r->completion_tokens = out.usage.completion_tokens;
-            r->gen_tok_per_sec = out.metrics.gen_tok_per_sec;
-            *out_result = r;
-        }
-        return LLMINFER_STATUS_OK;
+        return execute_generate_request(rt, req, callback, user_data, out_result, out_err);
     } catch (const std::exception& e) {
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
     } catch (...) {
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception in llminfer_generate");
+    }
+}
+
+llminfer_status_t llminfer_generate_ex(
+    llminfer_runtime_t* rt,
+    const llminfer_generate_v2_options_t* opts,
+    llminfer_cancel_token_t* cancel,
+    llminfer_event_callback_t callback,
+    void* user_data,
+    llminfer_generation_result_t** out_result,
+    llminfer_error_t** out_err) {
+    try {
+        if (out_err) *out_err = nullptr;
+        if (out_result) *out_result = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !opts) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid runtime or opts");
+        }
+        if (opts->struct_size != sizeof(llminfer_generate_v2_options_t) ||
+            opts->abi_version != LLMINFER_C_ABI_VERSION_PACKED) {
+            return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH,
+                           "llminfer_generate_v2_options_t struct_size or abi_version mismatch");
+        }
+        // Read raw enum representation via memcpy so invalid caller values (e.g. 99) are
+        // cleanly rejected without triggering UBSan -fsanitize=enum on load.
+        int raw_policy = 0;
+        static_assert(sizeof(raw_policy) == sizeof(opts->prefix_cache_policy));
+        std::memcpy(&raw_policy, &opts->prefix_cache_policy, sizeof(raw_policy));
+        if (raw_policy != static_cast<int>(LLMINFER_PREFIX_CACHE_OFF) &&
+            raw_policy != static_cast<int>(LLMINFER_PREFIX_CACHE_SESSION_SCOPED)) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid prefix_cache_policy value");
+        }
+
+        llminfer::GenerationRequest req;
+        req.is_raw_completion = opts->is_raw_completion;
+        req.expose_reasoning = opts->expose_reasoning;
+        req.stream = (callback != nullptr);
+        if (opts->session_boundary_id && *opts->session_boundary_id) {
+            req.session_boundary_id = opts->session_boundary_id;
+        }
+        req.prefix_cache_policy =
+            (raw_policy == static_cast<int>(LLMINFER_PREFIX_CACHE_SESSION_SCOPED))
+                ? llminfer::PrefixCachePolicy::SessionScoped
+                : llminfer::PrefixCachePolicy::Off;
+        if (opts->timeout_ms > 0) {
+            req.timeout_ms = opts->timeout_ms;
+        }
+        if (cancel) {
+            req.cancel = cancel->token;
+        }
+
+        req.sampling.max_tokens = opts->max_tokens > 0 ? opts->max_tokens : 256;
+        req.sampling.temperature = opts->temperature;
+        req.sampling.top_p = opts->top_p;
+        req.sampling.top_k = opts->top_k;
+        if (opts->has_seed) req.sampling.seed = opts->seed;
+        req.sampling.response_format_json = opts->response_format_json;
+        if (opts->json_schema_utf8 && *opts->json_schema_utf8) {
+            req.sampling.json_schema = opts->json_schema_utf8;
+            req.sampling.response_format_json = true;
+        }
+
+        if (opts->is_raw_completion) {
+            if (!opts->prompt_utf8) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "prompt_utf8 is required for raw completion");
+            }
+            const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
+            req.raw_prompt.assign(opts->prompt_utf8, len);
+        } else if (opts->messages_json_utf8 && *opts->messages_json_utf8) {
+            const llminfer_status_t mst = parse_messages_json(opts->messages_json_utf8, req.messages, out_err);
+            if (mst != LLMINFER_STATUS_OK) return mst;
+        } else {
+            if (opts->system_prompt_utf8 && *opts->system_prompt_utf8) {
+                req.messages.push_back(llminfer::Message{llminfer::Role::System, opts->system_prompt_utf8, {}, {}, {}, {}});
+            }
+            if (!opts->prompt_utf8) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Either prompt_utf8 or messages_json_utf8 is required");
+            }
+            const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
+            req.messages.push_back(llminfer::Message{llminfer::Role::User, std::string(opts->prompt_utf8, len), {}, {}, {}, {}});
+        }
+
+        if (opts->tools_json_utf8 && *opts->tools_json_utf8) {
+            const llminfer_status_t tst = parse_tools_json(opts->tools_json_utf8, req.tools, out_err);
+            if (tst != LLMINFER_STATUS_OK) return tst;
+        }
+
+        const llminfer_status_t tcst = parse_tool_choice_json(opts->tool_choice_json_utf8, req.tools, req.tool_choice, out_err);
+        if (tcst != LLMINFER_STATUS_OK) return tcst;
+
+        if (opts->chat_template_override && *opts->chat_template_override) {
+            const std::string ov = opts->chat_template_override;
+            if (req.is_raw_completion) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT,
+                               "chat_template_override cannot be combined with is_raw_completion=true");
+            }
+            if (ov.find("{{") != std::string::npos || !req.tools.empty() || req.expose_reasoning) {
+                return set_err(out_err, LLMINFER_STATUS_UNSUPPORTED,
+                               "Per-request chat_template_override with Jinja/tools/reasoning requires llminfer_model_options_t.chat_template_override");
+            }
+            const auto st = rt->impl->status();
+            if (!st.model_loaded) {
+                return set_err(out_err, LLMINFER_STATUS_MODEL_NOT_FOUND, "No model is currently loaded");
+            }
+            auto rendered = llminfer::ChatTemplateEngine::render(
+                st.model_metadata, req.messages, {}, {}, ov, true, nullptr);
+            if (!rendered.ok()) {
+                return set_err_from(out_err, rendered.error());
+            }
+            req.is_raw_completion = true;
+            req.raw_prompt = std::move(rendered.value().prompt);
+            for (const auto& s : rendered.value().default_stop_sequences) {
+                if (std::find(req.sampling.stop_sequences.begin(), req.sampling.stop_sequences.end(), s) ==
+                    req.sampling.stop_sequences.end()) {
+                    req.sampling.stop_sequences.push_back(s);
+                }
+            }
+        }
+
+        return execute_generate_request(rt, req, callback, user_data, out_result, out_err);
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception in llminfer_generate_ex");
     }
 }
 
@@ -732,6 +1120,14 @@ uint32_t llminfer_result_prompt_tokens(const llminfer_generation_result_t* res) 
 
 uint32_t llminfer_result_completion_tokens(const llminfer_generation_result_t* res) {
     return res ? res->completion_tokens : 0;
+}
+
+uint32_t llminfer_result_cached_tokens(const llminfer_generation_result_t* res) {
+    return res ? res->cached_tokens : 0;
+}
+
+bool llminfer_result_prefix_cache_reused(const llminfer_generation_result_t* res) {
+    return res ? res->prefix_cache_reused : false;
 }
 
 double llminfer_result_gen_tok_per_sec(const llminfer_generation_result_t* res) {

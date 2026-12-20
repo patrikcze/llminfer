@@ -3,7 +3,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -333,3 +335,353 @@ TEST_CASE("REST API server: HTTPS TLS 1.2/1.3 with OpenSSL certificate verificat
     fs::remove_all(tmp);
 }
 #endif
+
+TEST_CASE("REST API server: v0.3.0 protocol conformance, structured outputs, error containment, and opt-in X-LLMinfer-Cache-Session", "[integration][api][v030]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
+        SKIP("No local GGUF test model found");
+    }
+
+    const fs::path key_file = fs::temp_directory_path() / "llminfer_test_api_v030.key";
+    const std::string key_a = "llminfer-v030-key-alpha-0123456789";
+    const std::string key_b = "llminfer-v030-key-bravo-0123456789";
+    {
+        std::ofstream ofs(key_file);
+        ofs << key_a << "\n" << key_b << "\n";
+    }
+
+    const fs::path trace_file = fs::temp_directory_path() / "llminfer_test_api_v030_trace.jsonl";
+    fs::remove(trace_file);
+    setenv("LLMINFER_DIAGNOSTIC_TRACE_FILE", trace_file.string().c_str(), 1);
+    struct TraceCleanup {
+        fs::path path;
+        ~TraceCleanup() {
+            unsetenv("LLMINFER_DIAGNOSTIC_TRACE_FILE");
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } trace_cleanup{trace_file};
+
+    auto read_trace_lines = [&]() -> std::vector<nlohmann::json> {
+        std::vector<nlohmann::json> lines;
+        std::ifstream ifs(trace_file);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty()) {
+                lines.push_back(nlohmann::json::parse(line));
+            }
+        }
+        return lines;
+    };
+
+    // --- Part A: Default server (enable_prefix_cache = false) ---
+    {
+        AppConfig cfg;
+        cfg.model.path = model_path;
+        cfg.model.alias = "test-v030";
+        cfg.model.gpu_layers = 0;
+        cfg.model.context_size = 512;
+        cfg.server.enabled = true;
+        cfg.server.host = "127.0.0.1";
+        cfg.server.port = 0;
+        cfg.server.rate_limit_rpm = 1200;
+        cfg.server.rate_limit_burst = 200;
+        cfg.security.authentication = "required";
+        cfg.security.api_key_file = key_file.string();
+
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.load_model("test-v030", cfg.to_load_options(), true).ok());
+        ApiServer srv(rt, cfg);
+        REQUIRE(srv.start_async().ok());
+
+        httplib::Client cli("127.0.0.1", srv.bound_port());
+        cli.set_read_timeout(30, 0);
+        const httplib::Headers hdrs_a = {{"Authorization", "Bearer " + key_a}};
+        const httplib::Headers anth_hdrs = {{"x-api-key", key_a}, {"anthropic-version", "2023-06-01"}};
+
+        // 1. /v1/completions: non-streaming, SSE streaming with include_usage & [DONE], and 400 rejections
+        {
+            auto rc = cli.Post("/v1/completions", hdrs_a,
+                R"({"model":"test-v030","prompt":"Praha je","max_tokens":8,"temperature":0})",
+                "application/json");
+            REQUIRE(rc);
+            REQUIRE(rc->status == 200);
+            auto jc = nlohmann::json::parse(rc->body);
+            REQUIRE(jc["object"] == "text_completion");
+            REQUIRE(jc["choices"].size() == 1);
+            REQUIRE(jc["usage"]["completion_tokens"] == 8);
+
+            auto rcs = cli.Post("/v1/completions", hdrs_a,
+                R"({"model":"test-v030","prompt":"Praha je","max_tokens":6,"temperature":0,"stream":true,"stream_options":{"include_usage":true}})",
+                "application/json");
+            REQUIRE(rcs);
+            REQUIRE(rcs->status == 200);
+            REQUIRE(rcs->body.find("text_completion") != std::string::npos);
+            REQUIRE(rcs->body.find("\"usage\"") != std::string::npos);
+            REQUIRE(rcs->body.find("data: [DONE]") != std::string::npos);
+
+            auto r_echo = cli.Post("/v1/completions", hdrs_a,
+                R"({"model":"test-v030","prompt":"hi","echo":true,"max_tokens":4})", "application/json");
+            REQUIRE(r_echo);
+            REQUIRE(r_echo->status == 400);
+
+            auto r_n = cli.Post("/v1/completions", hdrs_a,
+                R"({"model":"test-v030","prompt":"hi","n":2,"max_tokens":4})", "application/json");
+            REQUIRE(r_n);
+            REQUIRE(r_n->status == 400);
+
+            auto r_lp = cli.Post("/v1/completions", hdrs_a,
+                R"({"model":"test-v030","prompt":"hi","logprobs":1,"max_tokens":4})", "application/json");
+            REQUIRE(r_lp);
+            REQUIRE(r_lp->status == 400);
+        }
+
+        // 2. /v1/chat/completions: non-string arguments safety, undeclared tool_choice -> 400, response_format, SSE tools
+        {
+            // Object arguments in assistant tool_calls history must succeed (not throw json::type_error)
+            auto r_obj_args = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[
+                    {"role":"user","content":"Weather?"},
+                    {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_w","arguments":{"city":"Praha"}}}]},
+                    {"role":"tool","tool_call_id":"c1","content":"20C"}
+                ],"max_tokens":6,"temperature":0})",
+                "application/json");
+            REQUIRE(r_obj_args);
+            REQUIRE(r_obj_args->status == 200);
+
+            // Invalid type for arguments -> 400 invalid_request_error (never 500)
+            auto r_bad_args = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[
+                    {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_w","arguments":42}}]}
+                ],"max_tokens":6})",
+                "application/json");
+            REQUIRE(r_bad_args);
+            REQUIRE(r_bad_args->status == 400);
+
+            // Undeclared tool_choice -> 400
+            auto r_undecl = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[{"role":"user","content":"hi"}],
+                    "tools":[{"type":"function","function":{"name":"alpha","parameters":{"type":"object"}}}],
+                    "tool_choice":{"type":"function","function":{"name":"missing_tool"}},"max_tokens":6})",
+                "application/json");
+            REQUIRE(r_undecl);
+            REQUIRE(r_undecl->status == 400);
+            auto ej = nlohmann::json::parse(r_undecl->body);
+            REQUIRE(ej["error"]["type"] == "invalid_request_error");
+            REQUIRE(ej["error"]["param"] == "tool_choice");
+
+            // response_format: json_object & json_schema & invalid schema -> 400
+            auto r_jobj = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[{"role":"user","content":"JSON"}],
+                    "response_format":{"type":"json_object"},"max_tokens":24,"temperature":0})",
+                "application/json");
+            REQUIRE(r_jobj);
+            REQUIRE(r_jobj->status == 200);
+            auto jj = nlohmann::json::parse(r_jobj->body);
+            REQUIRE(nlohmann::json::parse(jj["choices"][0]["message"]["content"].get<std::string>()).is_object());
+
+            auto r_jschema = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[{"role":"user","content":"JSON"}],
+                    "response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}},
+                    "max_tokens":24,"temperature":0})",
+                "application/json");
+            REQUIRE(r_jschema);
+            REQUIRE(r_jschema->status == 200);
+            auto jsp = nlohmann::json::parse(
+                nlohmann::json::parse(r_jschema->body)["choices"][0]["message"]["content"].get<std::string>());
+            REQUIRE(jsp.is_object());
+            REQUIRE(jsp["ok"].is_boolean());
+
+            auto r_bad_schema = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[{"role":"user","content":"JSON"}],
+                    "response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"type":42}}},
+                    "max_tokens":8})",
+                "application/json");
+            REQUIRE(r_bad_schema);
+            REQUIRE(r_bad_schema->status == 400);
+
+            // Chat completions SSE with tools declared
+            auto r_sse_tools = cli.Post("/v1/chat/completions", hdrs_a,
+                R"({"model":"test-v030","messages":[{"role":"user","content":"Praha"}],
+                    "tools":[{"type":"function","function":{"name":"get_w","parameters":{"type":"object"}}}],
+                    "max_tokens":8,"temperature":0,"stream":true})",
+                "application/json");
+            REQUIRE(r_sse_tools);
+            REQUIRE(r_sse_tools->status == 200);
+            REQUIRE(r_sse_tools->body.find("data: [DONE]") != std::string::npos);
+        }
+
+        // 3. /v1/responses: empty input:[] -> 400, function_call_output safe parsing, text.format
+        {
+            auto r_empty = cli.Post("/v1/responses", hdrs_a,
+                R"({"model":"test-v030","input":[],"max_output_tokens":8})", "application/json");
+            REQUIRE(r_empty);
+            REQUIRE(r_empty->status == 400);
+            REQUIRE(nlohmann::json::parse(r_empty->body)["error"]["param"] == "input");
+
+            // Valid with instructions
+            auto r_instr = cli.Post("/v1/responses", hdrs_a,
+                R"({"model":"test-v030","instructions":"Say ok.","input":[],"max_output_tokens":6,"temperature":0})",
+                "application/json");
+            REQUIRE(r_instr);
+            REQUIRE(r_instr->status == 200);
+
+            // function_call_output with array of text parts + non-string rejection
+            auto r_fco = cli.Post("/v1/responses", hdrs_a,
+                R"({"model":"test-v030","input":[
+                    {"type":"function_call","call_id":"fc1","name":"get_w","arguments":{"city":"Praha"}},
+                    {"type":"function_call_output","call_id":"fc1","output":[{"type":"output_text","text":"20C"}]}
+                ],"max_output_tokens":6,"temperature":0})",
+                "application/json");
+            REQUIRE(r_fco);
+            REQUIRE(r_fco->status == 200);
+
+            auto r_fco_bad = cli.Post("/v1/responses", hdrs_a,
+                R"({"model":"test-v030","input":[
+                    {"type":"function_call_output","call_id":"fc1","output":12345}
+                ],"max_output_tokens":6})",
+                "application/json");
+            REQUIRE(r_fco_bad);
+            REQUIRE(r_fco_bad->status == 400);
+
+            // text.format json_schema & invalid schema -> 400
+            auto r_tf = cli.Post("/v1/responses", hdrs_a,
+                R"({"model":"test-v030","input":"JSON","text":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}},"max_output_tokens":24,"temperature":0})",
+                "application/json");
+            REQUIRE(r_tf);
+            REQUIRE(r_tf->status == 200);
+            auto r_tf_out = nlohmann::json::parse(
+                nlohmann::json::parse(r_tf->body)["output_text"].get<std::string>());
+            REQUIRE(r_tf_out["n"].is_number_integer());
+
+            auto r_tf_bad = cli.Post("/v1/responses", hdrs_a,
+                R"({"model":"test-v030","input":"JSON","text":{"format":{"type":"json_schema","schema":{"type":"bogus"}}},"max_output_tokens":8})",
+                "application/json");
+            REQUIRE(r_tf_bad);
+            REQUIRE(r_tf_bad->status == 400);
+        }
+
+        // 4. /v1/messages: thinking toggle (valid + invalid), tool_result.is_error, streaming vs non-streaming
+        {
+            auto r_bad_think = cli.Post("/v1/messages", anth_hdrs,
+                R"({"model":"test-v030","max_tokens":8,"thinking":{"type":"always"},"messages":[{"role":"user","content":"hi"}]})",
+                "application/json");
+            REQUIRE(r_bad_think);
+            REQUIRE(r_bad_think->status == 400);
+            auto ej = nlohmann::json::parse(r_bad_think->body);
+            REQUIRE(ej["type"] == "error");
+            REQUIRE(ej["error"]["type"] == "invalid_request_error");
+
+            auto r_tool_err = cli.Post("/v1/messages", anth_hdrs,
+                R"({"model":"test-v030","max_tokens":8,"temperature":0,"messages":[
+                    {"role":"user","content":"Check"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"get_w","input":{"city":"Praha"}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"timeout"}]}
+                ]})",
+                "application/json");
+            REQUIRE(r_tool_err);
+            REQUIRE(r_tool_err->status == 200);
+
+            auto r_th_sync = cli.Post("/v1/messages", anth_hdrs,
+                R"({"model":"test-v030","max_tokens":8,"temperature":0,"thinking":{"type":"enabled","budget_tokens":16},"messages":[{"role":"user","content":"Praha"}]})",
+                "application/json");
+            REQUIRE(r_th_sync);
+            REQUIRE(r_th_sync->status == 200);
+
+            auto r_th_sse = cli.Post("/v1/messages", anth_hdrs,
+                R"({"model":"test-v030","max_tokens":8,"temperature":0,"stream":true,"thinking":{"type":"enabled","budget_tokens":16},"messages":[{"role":"user","content":"Praha"}]})",
+                "application/json");
+            REQUIRE(r_th_sse);
+            REQUIRE(r_th_sse->status == 200);
+            REQUIRE(r_th_sse->body.find("event: message_start") != std::string::npos);
+            REQUIRE(r_th_sse->body.find("event: content_block_stop") != std::string::npos);
+            REQUIRE(r_th_sse->body.find("event: message_stop") != std::string::npos);
+        }
+
+        // 5a. Prefix cache disabled by default even when X-LLMinfer-Cache-Session header is sent
+        {
+            const size_t before_count = read_trace_lines().size();
+            httplib::Headers cache_hdrs = {
+                {"Authorization", "Bearer " + key_a},
+                {"X-LLMinfer-Cache-Session", "sess-disabled-default"}
+            };
+            const std::string payload =
+                R"({"model":"test-v030","prompt":"Praha je hlavni a soucasne nejvetsi mesto Ceske republiky.","max_tokens":4,"temperature":0})";
+            REQUIRE(cli.Post("/v1/completions", cache_hdrs, payload, "application/json")->status == 200);
+            REQUIRE(cli.Post("/v1/completions", cache_hdrs, payload, "application/json")->status == 200);
+            auto traces = read_trace_lines();
+            REQUIRE(traces.size() >= before_count + 2);
+            const auto& last_trace = traces.back();
+            REQUIRE_FALSE(last_trace["prefix_cache_reused"].get<bool>());
+            REQUIRE(last_trace["full_prefill_reason"] == "prefix_cache_disabled");
+        }
+
+        srv.stop();
+    }
+
+    // --- Part B: Opt-in server.enable_prefix_cache = true with principal isolation ---
+    {
+        fs::remove(trace_file);
+
+        AppConfig cfg;
+        cfg.model.path = model_path;
+        cfg.model.alias = "test-v030-cache";
+        cfg.model.gpu_layers = 0;
+        cfg.model.context_size = 512;
+        cfg.server.enabled = true;
+        cfg.server.host = "127.0.0.1";
+        cfg.server.port = 0;
+        cfg.server.enable_prefix_cache = true;
+        cfg.server.rate_limit_rpm = 1200;
+        cfg.server.rate_limit_burst = 200;
+        cfg.security.authentication = "required";
+        cfg.security.api_key_file = key_file.string();
+
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.load_model("test-v030-cache", cfg.to_load_options(), true).ok());
+        ApiServer srv(rt, cfg);
+        REQUIRE(srv.start_async().ok());
+
+        httplib::Client cli("127.0.0.1", srv.bound_port());
+        cli.set_read_timeout(30, 0);
+
+        const std::string base_prompt =
+            "Praha je hlavni a soucasne nejvetsi mesto Ceske republiky a lezi na rece Vltave.";
+        const std::string body_p1 = nlohmann::json({
+            {"model", "test-v030-cache"}, {"prompt", base_prompt}, {"max_tokens", 4}, {"temperature", 0}
+        }).dump();
+        const std::string body_p2 = nlohmann::json({
+            {"model", "test-v030-cache"}, {"prompt", base_prompt + " Karel IV."}, {"max_tokens", 4}, {"temperature", 0}
+        }).dump();
+
+        httplib::Headers hdrs_a_valid = {{"Authorization", "Bearer " + key_a}, {"X-LLMinfer-Cache-Session", "alice-1.a_b"}};
+        httplib::Headers hdrs_b_same_sess = {{"Authorization", "Bearer " + key_b}, {"X-LLMinfer-Cache-Session", "alice-1.a_b"}};
+        httplib::Headers hdrs_a_invalid = {{"Authorization", "Bearer " + key_a}, {"X-LLMinfer-Cache-Session", "bad session/hdr!"}};
+
+        // 1. Principal A turn 1 -> cold_kv_cache
+        REQUIRE(cli.Post("/v1/completions", hdrs_a_valid, body_p1, "application/json")->status == 200);
+        // 2. Principal A turn 2 with same session header -> prefix_cache_reused == true
+        REQUIRE(cli.Post("/v1/completions", hdrs_a_valid, body_p2, "application/json")->status == 200);
+        // 3. Principal B with SAME session header -> isolated (security_boundary_changed, no reuse)
+        REQUIRE(cli.Post("/v1/completions", hdrs_b_same_sess, body_p2, "application/json")->status == 200);
+        // 4. Invalid header -> ignored/treated as disabled (prefix_cache_disabled)
+        REQUIRE(cli.Post("/v1/completions", hdrs_a_invalid, body_p2, "application/json")->status == 200);
+
+        auto traces = read_trace_lines();
+        REQUIRE(traces.size() == 4);
+        REQUIRE_FALSE(traces[0]["prefix_cache_reused"].get<bool>());
+        REQUIRE(traces[0]["full_prefill_reason"] == "cold_kv_cache");
+        REQUIRE(traces[1]["prefix_cache_reused"].get<bool>());
+        REQUIRE_FALSE(traces[2]["prefix_cache_reused"].get<bool>());
+        REQUIRE(traces[2]["full_prefill_reason"] == "security_boundary_changed");
+        REQUIRE_FALSE(traces[3]["prefix_cache_reused"].get<bool>());
+        REQUIRE(traces[3]["full_prefill_reason"] == "prefix_cache_disabled");
+
+        srv.stop();
+    }
+
+    fs::remove(key_file);
+}

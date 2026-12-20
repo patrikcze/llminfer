@@ -63,7 +63,71 @@ int main(void) {
         char* caps = NULL;
         CHECK(llminfer_runtime_capabilities_json(rt, false, &caps, &err) == LLMINFER_STATUS_OK);
         CHECK(caps != NULL && strstr(caps, "gguf") != NULL);
+        CHECK(strstr(caps, "supports_prefix_cache") != NULL);
+        CHECK(strstr(caps, "supports_structured_output") != NULL);
+        CHECK(strstr(caps, "supports_native_json_schema") != NULL);
+        CHECK(strstr(caps, "supports_grammar") != NULL);
         llminfer_string_free(caps);
+
+        /* v2 options default & ABI / validation checks without a loaded model */
+        llminfer_generate_v2_options_t v2def = llminfer_generate_v2_options_default();
+        CHECK(v2def.struct_size == sizeof(llminfer_generate_v2_options_t));
+        CHECK(v2def.abi_version == LLMINFER_C_ABI_VERSION_PACKED);
+        CHECK(v2def.prefix_cache_policy == LLMINFER_PREFIX_CACHE_OFF);
+        CHECK(v2def.response_format_json == false);
+        CHECK(v2def.json_schema_utf8 == NULL);
+        CHECK(v2def.tool_choice_json_utf8 == NULL);
+        CHECK(v2def.chat_template_override == NULL);
+
+        llminfer_generate_v2_options_t bad_v2 = llminfer_generate_v2_options_default();
+        bad_v2.struct_size = 4;
+        llminfer_generation_result_t* v2_res = NULL;
+        CHECK(llminfer_generate_ex(rt, &bad_v2, NULL, NULL, NULL, &v2_res, &err) == LLMINFER_STATUS_ABI_MISMATCH);
+        CHECK(v2_res == NULL && err != NULL && llminfer_error_code(err) == LLMINFER_STATUS_ABI_MISMATCH);
+        llminfer_error_free(err);
+        err = NULL;
+
+        bad_v2 = llminfer_generate_v2_options_default();
+        bad_v2.abi_version = 0xDEADBEEFU;
+        CHECK(llminfer_generate_ex(rt, &bad_v2, NULL, NULL, NULL, &v2_res, &err) == LLMINFER_STATUS_ABI_MISMATCH);
+        CHECK(err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
+
+        bad_v2 = llminfer_generate_v2_options_default();
+        bad_v2.prompt_utf8 = "hi";
+        bad_v2.is_raw_completion = true;
+        bad_v2.prefix_cache_policy = (llminfer_prefix_cache_policy_t)99;
+        CHECK(llminfer_generate_ex(rt, &bad_v2, NULL, NULL, NULL, &v2_res, &err) == LLMINFER_STATUS_INVALID_ARGUMENT);
+        CHECK(err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
+
+        bad_v2 = llminfer_generate_v2_options_default();
+        bad_v2.prompt_utf8 = "hi";
+        bad_v2.is_raw_completion = true;
+        bad_v2.tool_choice_json_utf8 = "{bad json";
+        CHECK(llminfer_generate_ex(rt, &bad_v2, NULL, NULL, NULL, &v2_res, &err) == LLMINFER_STATUS_INVALID_ARGUMENT);
+        CHECK(err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
+
+        bad_v2.tool_choice_json_utf8 = "{\"type\":\"function\",\"function\":{\"name\":\"undeclared_fn\"}}";
+        CHECK(llminfer_generate_ex(rt, &bad_v2, NULL, NULL, NULL, &v2_res, &err) == LLMINFER_STATUS_INVALID_ARGUMENT);
+        CHECK(err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
+
+        uint32_t tok_cnt = 0;
+        CHECK(llminfer_runtime_count_tokens_json(rt, "[{\"role\":\"user\",\"content\":\"hi\"}]", NULL, &tok_cnt, &err) == LLMINFER_STATUS_MODEL_NOT_FOUND);
+        CHECK(err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
+
+        CHECK(llminfer_runtime_count_tokens_json(rt, "{bad", NULL, &tok_cnt, &err) == LLMINFER_STATUS_INVALID_ARGUMENT);
+        CHECK(err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
 
         llminfer_runtime_destroy(rt);
     }
@@ -107,7 +171,7 @@ int main(void) {
 
         llminfer_model_options_t mopts = llminfer_model_options_default();
         mopts.gpu_layers = 0; /* deterministic CPU path works everywhere */
-        mopts.context_size = 256;
+        mopts.context_size = 512;
         CHECK(llminfer_model_load(rt, model_path, &mopts, &err) == LLMINFER_STATUS_OK);
         CHECK(llminfer_runtime_is_ready(rt));
 
@@ -152,6 +216,109 @@ int main(void) {
         CHECK(llminfer_generate(rt, &gopts, NULL, on_event, &fctx, &res, &err) == LLMINFER_STATUS_OK);
         CHECK(res != NULL && llminfer_result_completion_tokens(res) == 6);
         llminfer_result_free(res);
+
+        /* 4b. Additive v2 C ABI: count_tokens_json, generate_ex (prefix cache, json_object, json_schema, tool_choice, chat_template_override) */
+        {
+            uint32_t n_toks = 0;
+            const char* msgs_json = "[{\"role\":\"user\",\"content\":\"Praha je hlavni mesto.\"}]";
+            const char* tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+            CHECK(llminfer_runtime_count_tokens_json(rt, msgs_json, tools_json, &n_toks, &err) == LLMINFER_STATUS_OK);
+            CHECK(n_toks > 0);
+
+            /* Reset context and test v2 prefix cache policy Off vs SessionScoped */
+            CHECK(llminfer_session_reset(rt, &err) == LLMINFER_STATUS_OK);
+
+            llminfer_generate_v2_options_t v2 = llminfer_generate_v2_options_default();
+            v2.prompt_utf8 = "Praha je hlavni a soucasne nejvetsi mesto Ceske republiky.";
+            v2.is_raw_completion = true;
+            v2.max_tokens = 4;
+            v2.temperature = 0.0f;
+            v2.session_boundary_id = "c-api-v2-boundary";
+            v2.prefix_cache_policy = LLMINFER_PREFIX_CACHE_OFF;
+
+            llminfer_generation_result_t* r_off = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2, NULL, NULL, NULL, &r_off, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_off != NULL);
+            CHECK(llminfer_result_cached_tokens(r_off) == 0);
+            CHECK(llminfer_result_prefix_cache_reused(r_off) == false);
+            llminfer_result_free(r_off);
+
+            v2.prefix_cache_policy = LLMINFER_PREFIX_CACHE_SESSION_SCOPED;
+            llminfer_generation_result_t* r_seed = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2, NULL, NULL, NULL, &r_seed, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_seed != NULL);
+            CHECK(llminfer_result_cached_tokens(r_seed) == 0);
+            CHECK(llminfer_result_prefix_cache_reused(r_seed) == false);
+            llminfer_result_free(r_seed);
+
+            v2.prompt_utf8 = "Praha je hlavni a soucasne nejvetsi mesto Ceske republiky. Lezi na Vltave.";
+            llminfer_generation_result_t* r_warm = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2, NULL, NULL, NULL, &r_warm, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_warm != NULL);
+            CHECK(llminfer_result_cached_tokens(r_warm) > 0);
+            CHECK(llminfer_result_prefix_cache_reused(r_warm) == true);
+            llminfer_result_free(r_warm);
+
+            /* response_format_json = true */
+            llminfer_generate_v2_options_t v2_json = llminfer_generate_v2_options_default();
+            v2_json.prompt_utf8 = "JSON:";
+            v2_json.is_raw_completion = true;
+            v2_json.max_tokens = 24;
+            v2_json.temperature = 0.0f;
+            v2_json.response_format_json = true;
+            llminfer_generation_result_t* r_json = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2_json, NULL, NULL, NULL, &r_json, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_json != NULL);
+            CHECK(strchr(llminfer_result_text(r_json), '{') != NULL);
+            llminfer_result_free(r_json);
+
+            /* json_schema_utf8 */
+            llminfer_generate_v2_options_t v2_sch = llminfer_generate_v2_options_default();
+            v2_sch.prompt_utf8 = "JSON:";
+            v2_sch.is_raw_completion = true;
+            v2_sch.max_tokens = 32;
+            v2_sch.temperature = 0.0f;
+            v2_sch.json_schema_utf8 = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}";
+            llminfer_generation_result_t* r_sch = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2_sch, NULL, NULL, NULL, &r_sch, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_sch != NULL);
+            CHECK(strstr(llminfer_result_text(r_sch), "\"ok\"") != NULL);
+            llminfer_result_free(r_sch);
+
+            /* tool_choice_json_utf8 */
+            llminfer_generate_v2_options_t v2_chat = llminfer_generate_v2_options_default();
+            v2_chat.prompt_utf8 = "Praha";
+            v2_chat.is_raw_completion = false;
+            v2_chat.max_tokens = 6;
+            v2_chat.temperature = 0.0f;
+            v2_chat.tools_json_utf8 = tools_json;
+            v2_chat.tool_choice_json_utf8 = "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}";
+            llminfer_generation_result_t* r_chat = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2_chat, NULL, NULL, NULL, &r_chat, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_chat != NULL);
+            llminfer_result_free(r_chat);
+
+            /* chat_template_override (without tools) */
+            llminfer_generate_v2_options_t v2_ov = llminfer_generate_v2_options_default();
+            v2_ov.prompt_utf8 = "Praha";
+            v2_ov.is_raw_completion = false;
+            v2_ov.max_tokens = 6;
+            v2_ov.temperature = 0.0f;
+            v2_ov.chat_template_override = "chatml";
+            llminfer_generation_result_t* r_ov = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2_ov, NULL, NULL, NULL, &r_ov, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_ov != NULL);
+            CHECK(llminfer_result_completion_tokens(r_ov) > 0);
+            llminfer_result_free(r_ov);
+
+            /* chat_template_override combined with tools returns UNSUPPORTED explicitly */
+            v2_chat.chat_template_override = "chatml";
+            llminfer_generation_result_t* r_unsup = NULL;
+            CHECK(llminfer_generate_ex(rt, &v2_chat, NULL, NULL, NULL, &r_unsup, &err) == LLMINFER_STATUS_UNSUPPORTED);
+            CHECK(r_unsup == NULL && err != NULL);
+            llminfer_error_free(err);
+            err = NULL;
+        }
 
         CHECK(llminfer_model_unload(rt, &err) == LLMINFER_STATUS_OK);
         CHECK(!llminfer_runtime_is_ready(rt));

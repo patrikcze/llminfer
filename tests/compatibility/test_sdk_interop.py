@@ -123,22 +123,23 @@ def main() -> int:
             assert "".join(stream_chunks).strip(), "Empty OpenAI stream"
             print(f"[OK] OpenAI SDK chat.completions (stream): {''.join(stream_chunks)!r}")
 
-            # 1c. Chat Completions (tool calling)
+            # 1c. Chat Completions (tool calling - non-streaming + streaming deduplication)
+            tools_spec = [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather for a city",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }]
             tc_resp = oai.chat.completions.create(
                 model=model_id,
                 messages=[{"role": "user", "content": "Call get_weather for Prague."}],
-                tools=[{
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "description": "Get weather for a city",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"city": {"type": "string"}},
-                            "required": ["city"],
-                        },
-                    },
-                }],
+                tools=tools_spec,
                 tool_choice="required",
                 max_tokens=96,
                 temperature=0.0,
@@ -151,7 +152,84 @@ def main() -> int:
             assert "city" in parsed_args
             print(f"[OK] OpenAI SDK tool call preserved: {tc0.function.name}({parsed_args})")
 
-            # 1d. OpenAI Responses API (non-streaming + streaming)
+            streamed_tc_by_idx: dict[int, dict[str, str]] = {}
+            with oai.chat.completions.create(
+                model=model_id,
+                messages=[{"role": "user", "content": "Call get_weather for Brno."}],
+                tools=tools_spec,
+                tool_choice="required",
+                max_tokens=96,
+                temperature=0.0,
+                stream=True,
+            ) as tc_stream:
+                for chunk in tc_stream:
+                    if not chunk.choices:
+                        continue
+                    tcs = chunk.choices[0].delta.tool_calls or []
+                    for tc_delta in tcs:
+                        entry = streamed_tc_by_idx.setdefault(tc_delta.index, {"id": "", "name": "", "args": ""})
+                        if tc_delta.id:
+                            assert not entry["id"], f"Duplicate tool call id for index {tc_delta.index}"
+                            entry["id"] = tc_delta.id
+                        if tc_delta.function and tc_delta.function.name:
+                            entry["name"] += tc_delta.function.name
+                        if tc_delta.function and tc_delta.function.arguments:
+                            entry["args"] += tc_delta.function.arguments
+            assert len(streamed_tc_by_idx) == 1, f"Expected exactly 1 streamed tool call, got {streamed_tc_by_idx}"
+            assert streamed_tc_by_idx[0]["name"] == "get_weather"
+            assert "city" in json.loads(streamed_tc_by_idx[0]["args"])
+            print(f"[OK] OpenAI SDK tool call SSE deduplicated: {streamed_tc_by_idx[0]}")
+
+            # 1c-2. Chat Completions structured output (json_schema)
+            rf_resp = oai.chat.completions.create(
+                model=model_id,
+                messages=[{"role": "user", "content": "Return JSON with city=Prague and ok=true."}],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "city_check",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "ok": {"type": "boolean"},
+                            },
+                            "required": ["city", "ok"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                max_tokens=48,
+                temperature=0.0,
+            )
+            rf_obj = json.loads(rf_resp.choices[0].message.content or "")
+            assert isinstance(rf_obj.get("city"), str) and isinstance(rf_obj.get("ok"), bool), rf_obj
+            print(f"[OK] OpenAI SDK structured json_schema: {rf_obj}")
+
+            # 1c-3. Legacy /v1/completions (non-streaming + SSE)
+            cmpl = oai.completions.create(
+                model=model_id,
+                prompt="The capital of Czech Republic is",
+                max_tokens=12,
+                temperature=0.0,
+            )
+            assert cmpl.choices and cmpl.choices[0].text is not None
+            cmpl_chunks = []
+            with oai.completions.create(
+                model=model_id,
+                prompt="1, 2, 3,",
+                max_tokens=8,
+                temperature=0.0,
+                stream=True,
+                stream_options={"include_usage": True},
+            ) as cstream:
+                for ch in cstream:
+                    if ch.choices and ch.choices[0].text:
+                        cmpl_chunks.append(ch.choices[0].text)
+            assert "".join(cmpl_chunks), "Empty /v1/completions SSE stream"
+            print(f"[OK] OpenAI SDK /v1/completions (sync + SSE): {''.join(cmpl_chunks)!r}")
+
+            # 1d. OpenAI Responses API (non-streaming + streaming + structured text.format)
             resp = oai.responses.create(
                 model=model_id,
                 input="Say hello in 3 words.",
@@ -160,6 +238,27 @@ def main() -> int:
             )
             assert resp.output_text.strip(), resp
             print(f"[OK] OpenAI SDK responses.create(): {resp.output_text!r}")
+
+            resp_struct = oai.responses.create(
+                model=model_id,
+                input="Return JSON with status='ok'.",
+                text={
+                    "format": {
+                        "type": "json_schema",
+                        "name": "status_obj",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"status": {"const": "ok"}},
+                            "required": ["status"],
+                            "additionalProperties": False,
+                        },
+                    }
+                },
+                max_output_tokens=32,
+                temperature=0.0,
+            )
+            assert json.loads(resp_struct.output_text)["status"] == "ok", resp_struct.output_text
+            print(f"[OK] OpenAI SDK responses.create(text.format=json_schema): {resp_struct.output_text!r}")
 
             resp_deltas = []
             with oai.responses.create(
@@ -215,27 +314,54 @@ def main() -> int:
             assert "".join(anth_text).strip(), "Empty Anthropic stream"
             print(f"[OK] Anthropic SDK messages.stream(): {''.join(anth_text)!r}")
 
-            # 2d. Anthropic tool use
+            # 2d. Anthropic tool use (non-streaming + streaming deduplication + thinking toggle)
+            anth_tools = [{
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            }]
             anth_tool = anth.messages.create(
                 model=model_id,
                 max_tokens=96,
                 temperature=0.0,
-                tools=[{
-                    "name": "get_weather",
-                    "description": "Get weather for a city",
-                    "input_schema": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                        "required": ["city"],
-                    },
-                }],
+                tools=anth_tools,
                 tool_choice={"type": "any"},
                 messages=[{"role": "user", "content": "Call get_weather for Vienna."}],
             )
             assert anth_tool.stop_reason == "tool_use", anth_tool
             tool_blocks = [b for b in anth_tool.content if b.type == "tool_use"]
-            assert tool_blocks and tool_blocks[0].name == "get_weather"
+            assert len(tool_blocks) == 1 and tool_blocks[0].name == "get_weather"
             print(f"[OK] Anthropic SDK tool_use preserved: {tool_blocks[0].name}({tool_blocks[0].input})")
+
+            with anth.messages.stream(
+                model=model_id,
+                max_tokens=96,
+                temperature=0.0,
+                tools=anth_tools,
+                tool_choice={"type": "any"},
+                messages=[{"role": "user", "content": "Call get_weather for Ostrava."}],
+            ) as anth_tstream:
+                final_tmsg = anth_tstream.get_final_message()
+                assert final_tmsg.stop_reason == "tool_use", final_tmsg
+                stream_tool_blocks = [b for b in final_tmsg.content if b.type == "tool_use"]
+                assert len(stream_tool_blocks) == 1, f"Duplicate or missing tool_use in SSE: {final_tmsg.content}"
+                assert stream_tool_blocks[0].name == "get_weather"
+            print(f"[OK] Anthropic SDK streaming tool_use deduplicated: {stream_tool_blocks[0].input}")
+
+            with anth.messages.stream(
+                model=model_id,
+                max_tokens=32,
+                temperature=0.0,
+                thinking={"type": "enabled", "budget_tokens": 16},
+                messages=[{"role": "user", "content": "What is 3 + 4? Reply concisely."}],
+            ) as anth_think_stream:
+                final_think = anth_think_stream.get_final_message()
+                assert final_think.content and final_think.stop_reason in ("end_turn", "max_tokens")
+            print("[OK] Anthropic SDK thinking={type:'enabled'} SSE completed cleanly")
 
             print("\nALL OFFICIAL OPENAI & ANTHROPIC SDK INTEROP TESTS PASSED OVER HTTPS!")
             return 0

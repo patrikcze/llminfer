@@ -11,6 +11,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "llminfer/context_manager.hpp"
 #include "llminfer/hardware.hpp"
 #include "llminfer/logging.hpp"
 #include "llminfer/model_manager.hpp"
@@ -42,6 +43,37 @@ constexpr uint32_t kMaxIpcFrameBytes = 16U * 1024U * 1024U; // 16 MiB hard cap
 constexpr int kStartupTimeoutMs = 15000;
 constexpr int kControlTimeoutMs = 30000;
 constexpr int kLoadTimeoutMs = 300000;
+
+std::atomic<uint64_t> g_mlx_session_seq{1};
+
+ErrorCode map_worker_error_code(const nlohmann::json& msg) {
+    const std::string ec = msg.value("error_code", std::string());
+    if (ec == "invalid_schema" || ec == "invalid_argument") {
+        return ErrorCode::InvalidArgument;
+    }
+    if (ec == "context_overflow") {
+        return ErrorCode::ContextOverflow;
+    }
+    if (ec == "unsupported_feature") {
+        return ErrorCode::UnsupportedFeature;
+    }
+    return ErrorCode::InferenceFailed;
+}
+
+std::string serialize_cache_key(const CacheCompatibilityKey& key) {
+    if (key.boundary_id.empty()) return {};
+    return nlohmann::json::array({
+        key.model_id,
+        key.tokenizer_id,
+        key.chat_template,
+        key.boundary_id,
+        key.context_size,
+        key.kv_cache_config,
+        key.session_id,
+        key.add_bos,
+        key.model_epoch
+    }).dump();
+}
 
 std::string find_worker_binary(const std::string& explicit_path) {
     std::error_code ec;
@@ -110,6 +142,8 @@ public:
     uint64_t epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
     const std::string& worker_path() const noexcept { return worker_path_; }
     const std::string& worker_version() const noexcept { return worker_version_; }
+    bool supports_prefix_cache() const noexcept { return worker_supports_prefix_cache_; }
+    bool supports_guided_generation() const noexcept { return worker_supports_guided_generation_; }
 
     Result<void> start() {
         std::lock_guard<std::mutex> lock(io_mu_);
@@ -202,6 +236,13 @@ public:
                                "MLX worker protocol version mismatch or invalid hello_ack");
         }
         worker_version_ = ack.value("worker_version", "unknown");
+        worker_supports_prefix_cache_ = false;
+        worker_supports_guided_generation_ = false;
+        if (ack.contains("capabilities") && ack["capabilities"].is_object()) {
+            const auto& caps = ack["capabilities"];
+            worker_supports_prefix_cache_ = caps.value("prefix_cache", false);
+            worker_supports_guided_generation_ = caps.value("guided_generation", false);
+        }
         return Result<void>::success();
     }
 
@@ -237,7 +278,7 @@ public:
         }
         if (resp.value("op", "") == "error") {
             return Error::make(
-                ErrorCode::InferenceFailed,
+                map_worker_error_code(resp),
                 resp.value("message", "MLX worker error"),
                 resp.value("detail", ""));
         }
@@ -347,7 +388,7 @@ public:
             }
             if (op == "error") {
                 return Error::make(
-                    ErrorCode::InferenceFailed,
+                    map_worker_error_code(msg),
                     msg.value("message", "MLX generation error"),
                     msg.value("detail", ""));
             }
@@ -513,10 +554,14 @@ private:
             pid_.store(-1, std::memory_order_release);
             epoch_.fetch_add(1, std::memory_order_acq_rel);
         }
+        worker_supports_prefix_cache_ = false;
+        worker_supports_guided_generation_ = false;
     }
 
     std::string worker_path_;
     std::string worker_version_;
+    bool worker_supports_prefix_cache_ = false;
+    bool worker_supports_guided_generation_ = false;
     std::atomic<pid_t> pid_{-1};
     std::atomic<uint64_t> epoch_{0};
     int tx_fd_ = -1;
@@ -529,7 +574,11 @@ private:
 class MlxSession final : public InferenceSession {
 public:
     MlxSession(PipeIpcClient* client, uint64_t expected_epoch, ModelMetadata meta, ModelLoadOptions opts)
-        : client_(client), expected_epoch_(expected_epoch), meta_(std::move(meta)), opts_(std::move(opts)) {
+        : client_(client),
+          expected_epoch_(expected_epoch),
+          meta_(std::move(meta)),
+          opts_(std::move(opts)),
+          session_id_("mlx-sess-" + std::to_string(g_mlx_session_seq.fetch_add(1, std::memory_order_relaxed))) {
         ctx_capacity_ = (opts_.context_size > 0)
                             ? opts_.context_size
                             : (meta_.context_length > 0 ? std::min<uint32_t>(meta_.context_length, 32768) : 8192);
@@ -572,10 +621,35 @@ public:
         const std::string& override_template) override {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto& m : messages) {
-            arr.push_back({
+            nlohmann::json jm = {
                 {"role", m.role == Role::Developer ? "system" : role_name(m.role)},
                 {"content", m.content}
-            });
+            };
+            if (!m.name.empty()) jm["name"] = m.name;
+            if (!m.tool_call_id.empty()) jm["tool_call_id"] = m.tool_call_id;
+            if (!m.tool_calls.empty()) {
+                nlohmann::json tcs = nlohmann::json::array();
+                for (const auto& tc : m.tool_calls) {
+                    nlohmann::json args_val = tc.arguments_json;
+                    if (!tc.arguments_json.empty()) {
+                        try {
+                            args_val = nlohmann::json::parse(tc.arguments_json);
+                        } catch (...) {
+                            args_val = tc.arguments_json;
+                        }
+                    }
+                    tcs.push_back({
+                        {"id", tc.id},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", tc.name},
+                            {"arguments", std::move(args_val)}
+                        }}
+                    });
+                }
+                jm["tool_calls"] = std::move(tcs);
+            }
+            arr.push_back(std::move(jm));
         }
         auto r = client_->call({
             {"op", "apply_chat_template"},
@@ -606,6 +680,33 @@ public:
         if (gen_opts.deadline.has_value() && Clock::now() >= *gen_opts.deadline) {
             return Error::make(ErrorCode::InferenceTimeout, "MLX inference deadline expired before dispatch");
         }
+        if (!sampling.gbnf_grammar.empty()) {
+            return Error::make(
+                ErrorCode::InvalidArgument,
+                "Raw GBNF grammar is not supported on MLX; use json_schema or response_format_json",
+                {},
+                "gbnf_grammar");
+        }
+
+        const std::string effective_tmpl =
+            gen_opts.template_id.empty() ? meta_.chat_template : gen_opts.template_id;
+        const std::string kv_cfg = opts_.kv_cache_type_k + "/" + opts_.kv_cache_type_v;
+        CacheCompatibilityKey cur_key{
+            meta_.id,
+            std::to_string(meta_.vocab_size),
+            effective_tmpl,
+            gen_opts.boundary_id,
+            ctx_capacity_,
+            kv_cfg,
+            session_id_,
+            gen_opts.add_bos,
+            expected_epoch_
+        };
+        const bool is_guided = !sampling.json_schema.empty() || sampling.response_format_json;
+        const std::string cache_key =
+            (gen_opts.prefix_cache_policy == PrefixCachePolicy::SessionScoped && !is_guided)
+                ? serialize_cache_key(cur_key)
+                : std::string();
 
         const auto t_start = Clock::now();
         nlohmann::json req = {
@@ -618,10 +719,32 @@ public:
             {"top_k", sampling.top_k},
             {"min_p", sampling.min_p},
             {"repeat_penalty", sampling.repeat_penalty},
+            {"repeat_last_n", sampling.repeat_last_n},
+            {"frequency_penalty", sampling.frequency_penalty},
+            {"presence_penalty", sampling.presence_penalty},
             {"stop_sequences", sampling.stop_sequences},
-            {"context_limit", ctx_capacity_}
+            {"context_limit", ctx_capacity_},
+            {"add_bos", gen_opts.add_bos},
+            {"prefix_cache_policy", prefix_cache_policy_name(gen_opts.prefix_cache_policy)},
+            {"cache_key", cache_key},
+            {"boundary_id", gen_opts.boundary_id},
+            {"response_format_json", sampling.response_format_json}
         };
         if (sampling.seed.has_value()) req["seed"] = *sampling.seed;
+        if (!sampling.json_schema.empty()) req["json_schema"] = sampling.json_schema;
+
+        auto invalidate_after_failure = [&]() {
+            last_cache_key_ = {};
+            has_last_cache_key_ = false;
+            kv_cache_bytes_ = 0;
+            context_used_ = 0;
+            if (is_healthy() && client_->supports_prefix_cache()) {
+                (void)client_->call({
+                    {"op", "reset_context"},
+                    {"request_id", client_->next_req_id()}
+                });
+            }
+        };
 
         std::string full_text;
         double ttft_ms = 0.0;
@@ -642,10 +765,14 @@ public:
             }
             return true;
         });
-        if (!r.ok()) return r.error();
+        if (!r.ok()) {
+            invalidate_after_failure();
+            return r.error();
+        }
 
         const auto& done = r.value();
         if (done.value("op", "") == "cancelled") {
+            invalidate_after_failure();
             const auto code = cancel.is_client_disconnected() ? ErrorCode::ClientDisconnected : ErrorCode::Cancelled;
             return Error::make(code, "MLX generation cancelled");
         }
@@ -665,14 +792,51 @@ public:
         out.usage.prompt_tokens = done.value("prompt_tokens", 0U);
         out.usage.completion_tokens = done.value("completion_tokens", 0U);
         out.usage.total_tokens = out.usage.prompt_tokens + out.usage.completion_tokens;
+        out.usage.cached_tokens = done.value("cached_tokens", 0U);
         context_used_ = out.usage.total_tokens;
+        kv_cache_bytes_ = done.value("kv_cache_bytes", 0ULL);
+
+        if (done.contains("prompt_token_ids") && done["prompt_token_ids"].is_array()) {
+            out.prompt_token_ids = done["prompt_token_ids"].get<std::vector<int32_t>>();
+        }
+        if (done.contains("completion_token_ids") && done["completion_token_ids"].is_array()) {
+            out.completion_token_ids = done["completion_token_ids"].get<std::vector<int32_t>>();
+        }
 
         out.metrics.ttft_ms = got_first ? ttft_ms : total_ms;
         out.metrics.prompt_eval_ms = done.value("prompt_eval_ms", 0.0);
         out.metrics.generation_ms = done.value("generation_ms", 0.0);
         out.metrics.total_ms = total_ms;
-        out.metrics.prefix_cache_reused = false;
-        out.metrics.full_prefill_reason = "mlx_stateless_prompt_eval";
+        out.metrics.prefix_cache_reused = done.value("prefix_cache_reused", false);
+        out.metrics.full_prefill_reason = done.value("full_prefill_reason", std::string());
+
+        if (out.metrics.prefix_cache_reused) {
+            out.metrics.full_prefill_reason.clear();
+        } else {
+            if (gen_opts.prefix_cache_policy == PrefixCachePolicy::Off) {
+                out.metrics.full_prefill_reason = "prefix_cache_disabled";
+            } else if (is_guided) {
+                out.metrics.full_prefill_reason = "guided_generation_cold_prefill";
+            } else if (gen_opts.boundary_id.empty()) {
+                out.metrics.full_prefill_reason = "no_session_boundary";
+            } else if (has_last_cache_key_ && last_cache_key_.boundary_id != cur_key.boundary_id) {
+                out.metrics.full_prefill_reason = "security_boundary_changed";
+            } else if (out.metrics.full_prefill_reason.empty()) {
+                out.metrics.full_prefill_reason = has_last_cache_key_
+                    ? ((last_cache_key_ == cur_key) ? "no_common_token_prefix" : "cache_key_mismatch")
+                    : "cold_kv_cache";
+            }
+        }
+
+        if (gen_opts.prefix_cache_policy == PrefixCachePolicy::SessionScoped &&
+            !gen_opts.boundary_id.empty() && !is_guided) {
+            last_cache_key_ = std::move(cur_key);
+            has_last_cache_key_ = true;
+        } else {
+            last_cache_key_ = {};
+            has_last_cache_key_ = false;
+        }
+
         out.metrics.prompt_tok_per_sec = done.value("prompt_tok_per_sec", 0.0);
         out.metrics.gen_tok_per_sec = done.value("gen_tok_per_sec", 0.0);
         out.metrics.rss_bytes = current_process_rss_bytes();
@@ -690,6 +854,16 @@ public:
 
     Result<void> reset_context() override {
         context_used_ = 0;
+        kv_cache_bytes_ = 0;
+        last_cache_key_ = {};
+        has_last_cache_key_ = false;
+        if (is_healthy() && client_->supports_prefix_cache()) {
+            auto r = client_->call({
+                {"op", "reset_context"},
+                {"request_id", client_->next_req_id()}
+            });
+            if (!r.ok()) return r.error();
+        }
         return Result<void>::success();
     }
 
@@ -699,6 +873,7 @@ public:
     SessionMemoryStats memory_stats() const override {
         SessionMemoryStats s;
         s.model_bytes = meta_.file_size_bytes;
+        s.kv_cache_bytes = kv_cache_bytes_;
         s.total_rss_bytes = current_process_rss_bytes();
         s.context_used_tokens = context_used_;
         s.context_capacity_tokens = ctx_capacity_;
@@ -710,8 +885,12 @@ private:
     uint64_t expected_epoch_ = 0;
     ModelMetadata meta_;
     ModelLoadOptions opts_;
+    std::string session_id_;
     uint32_t ctx_capacity_ = 8192;
     uint32_t context_used_ = 0;
+    uint64_t kv_cache_bytes_ = 0;
+    CacheCompatibilityKey last_cache_key_;
+    bool has_last_cache_key_ = false;
 };
 
 class MlxBackend final : public InferenceBackend {
@@ -766,6 +945,9 @@ public:
         c.supports_flash_attention = true;
         c.supports_kv_quantization = false;
         c.supports_context_shift = false;
+        c.supports_prefix_cache = true;
+        c.supports_structured_output = true;
+        c.supports_native_json_schema = true;
         c.supports_grammar = false;
         c.supports_tool_calling = true;
         c.supports_embeddings = false;

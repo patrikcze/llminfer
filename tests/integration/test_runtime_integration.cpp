@@ -93,7 +93,8 @@ TEST_CASE("GGUF real model: generation, streaming, GBNF JSON constraint, context
         req.raw_prompt = "JSON:";
         req.sampling.temperature = 0.0f;
         req.sampling.max_tokens = 64;
-        req.sampling.json_schema = R"({"type":"object","properties":{"ok":{"type":"boolean"},"count":{"type":"integer"}}})";
+        req.sampling.json_schema =
+            R"({"type":"object","properties":{"ok":{"type":"boolean"},"count":{"type":"integer"}},"required":["ok","count"],"additionalProperties":false})";
         req.session_boundary_id = "test-session-json";
 
         auto res = rt.generate(req);
@@ -104,6 +105,45 @@ TEST_CASE("GGUF real model: generation, streaming, GBNF JSON constraint, context
         REQUIRE(parsed["ok"].is_boolean());
         REQUIRE(parsed.contains("count"));
         REQUIRE(parsed["count"].is_number_integer());
+    }
+
+    // 2b. Optional-only schema, response_format_json, and invalid schema rejection
+    {
+        GenerationRequest opt_req;
+        opt_req.is_raw_completion = true;
+        opt_req.raw_prompt = "JSON:";
+        opt_req.sampling.temperature = 0.0f;
+        opt_req.sampling.max_tokens = 48;
+        opt_req.sampling.json_schema =
+            R"({"type":"object","properties":{"ok":{"type":"boolean"},"count":{"type":"integer"}},"additionalProperties":false})";
+        auto opt_res = rt.generate(opt_req);
+        REQUIRE(opt_res.ok());
+        auto opt_parsed = nlohmann::json::parse(opt_res.value().text);
+        REQUIRE(opt_parsed.is_object());
+        for (auto it = opt_parsed.begin(); it != opt_parsed.end(); ++it) {
+            REQUIRE((it.key() == "ok" || it.key() == "count"));
+            if (it.key() == "ok") REQUIRE(it.value().is_boolean());
+            if (it.key() == "count") REQUIRE(it.value().is_number_integer());
+        }
+
+        GenerationRequest jobj_req;
+        jobj_req.is_raw_completion = true;
+        jobj_req.raw_prompt = "JSON object:";
+        jobj_req.sampling.temperature = 0.0f;
+        jobj_req.sampling.max_tokens = 32;
+        jobj_req.sampling.response_format_json = true;
+        auto jobj_res = rt.generate(jobj_req);
+        REQUIRE(jobj_res.ok());
+        REQUIRE(nlohmann::json::parse(jobj_res.value().text).is_object());
+
+        GenerationRequest bad_schema;
+        bad_schema.is_raw_completion = true;
+        bad_schema.raw_prompt = "JSON:";
+        bad_schema.sampling.max_tokens = 16;
+        bad_schema.sampling.json_schema = R"({"type":42})";
+        auto bad_res = rt.generate(bad_schema);
+        REQUIRE_FALSE(bad_res.ok());
+        REQUIRE(bad_res.error().code == ErrorCode::InvalidArgument);
     }
 
     // 3. Context overflow is explicitly rejected (never silently truncated)
@@ -336,4 +376,207 @@ TEST_CASE("Phase A hardening: non-blocking status during inference, unified dead
         REQUIRE_FALSE(rt.is_ready());
         gen_thr.join();
     }
+}
+
+TEST_CASE("GGUF deterministic cached-vs-fresh token-ID parity, invalidation, stop-turn invariant, and penalty parity", "[integration][gguf][kv_parity]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
+        SKIP("No local GGUF test model found (set LLMINFER_TEST_GGUF_MODEL)");
+    }
+
+    AppConfig cfg;
+    cfg.model.path = model_path;
+    cfg.model.gpu_layers = 0;
+    cfg.model.context_size = 512;
+    cfg.model.overflow_policy = ContextOverflowPolicy::Reject;
+
+    InferenceRuntime rt(cfg);
+    REQUIRE(rt.load_model(model_path, cfg.to_load_options(), true).ok());
+
+    const std::string shared_prefix =
+        "Praha je hlavni a soucasne nejvetsi mesto Ceske republiky a lezi na rece Vltave. ";
+    const std::string full_prompt = shared_prefix + "Karel IV zalozil univerzitu.";
+    const std::string rewound_prompt = shared_prefix + "Jiny konec vety.";
+
+    auto make_req = [](const std::string& prompt, PrefixCachePolicy policy, const std::string& boundary) {
+        GenerationRequest req;
+        req.is_raw_completion = true;
+        req.raw_prompt = prompt;
+        req.sampling.temperature = 0.0f;
+        req.sampling.seed = 42U;
+        req.sampling.max_tokens = 12;
+        req.prefix_cache_policy = policy;
+        req.session_boundary_id = boundary;
+        return req;
+    };
+
+    // Cold baselines
+    REQUIRE(rt.reset_session_context().ok());
+    auto cold = rt.generate(make_req(full_prompt, PrefixCachePolicy::Off, ""));
+    REQUIRE(cold.ok());
+    REQUIRE(cold.value().usage.cached_tokens == 0);
+    REQUIRE_FALSE(cold.value().metrics.prefix_cache_reused);
+    REQUIRE(cold.value().metrics.full_prefill_reason == "prefix_cache_disabled");
+    REQUIRE(cold.value().completion_token_ids.size() == 12);
+
+    REQUIRE(rt.reset_session_context().ok());
+    auto cold_rewound = rt.generate(make_req(rewound_prompt, PrefixCachePolicy::Off, ""));
+    REQUIRE(cold_rewound.ok());
+    REQUIRE(cold_rewound.value().completion_token_ids.size() == 12);
+
+    // 1. Exact prefix continuation parity
+    REQUIRE(rt.reset_session_context().ok());
+    auto seed = rt.generate(make_req(shared_prefix, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+    REQUIRE(seed.ok());
+    REQUIRE(seed.value().usage.cached_tokens == 0);
+    REQUIRE_FALSE(seed.value().metrics.prefix_cache_reused);
+
+    auto warm = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+    REQUIRE(warm.ok());
+    REQUIRE(warm.value().usage.cached_tokens > 0);
+    REQUIRE(warm.value().metrics.prefix_cache_reused);
+    REQUIRE(warm.value().metrics.full_prefill_reason.empty());
+    REQUIRE(warm.value().completion_token_ids == cold.value().completion_token_ids);
+
+    // 2. Diverged prefix rewind parity (warm cache currently holds full_prompt + completion)
+    auto warm_rewound = rt.generate(make_req(rewound_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+    REQUIRE(warm_rewound.ok());
+    REQUIRE(warm_rewound.value().usage.cached_tokens > 0);
+    REQUIRE(warm_rewound.value().metrics.prefix_cache_reused);
+    REQUIRE(warm_rewound.value().completion_token_ids == cold_rewound.value().completion_token_ids);
+
+    // 3. Invalidation matrix: Off, empty boundary, boundary change, reset_context, post-cancel, post-timeout, post-unload
+    {
+        auto r_off = rt.generate(make_req(full_prompt, PrefixCachePolicy::Off, "gguf-b1"));
+        REQUIRE(r_off.ok());
+        REQUIRE(r_off.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_off.value().metrics.prefix_cache_reused);
+        REQUIRE(r_off.value().metrics.full_prefill_reason == "prefix_cache_disabled");
+        REQUIRE(r_off.value().completion_token_ids == cold.value().completion_token_ids);
+
+        // Re-warm
+        REQUIRE(rt.generate(make_req(shared_prefix, PrefixCachePolicy::SessionScoped, "gguf-b1")).ok());
+        auto r_empty_b = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, ""));
+        REQUIRE(r_empty_b.ok());
+        REQUIRE(r_empty_b.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_empty_b.value().metrics.prefix_cache_reused);
+        REQUIRE(r_empty_b.value().metrics.full_prefill_reason == "no_session_boundary");
+        REQUIRE(r_empty_b.value().completion_token_ids == cold.value().completion_token_ids);
+
+        // Re-warm then change boundary
+        REQUIRE(rt.generate(make_req(shared_prefix, PrefixCachePolicy::SessionScoped, "gguf-b1")).ok());
+        auto r_chg_b = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b2"));
+        REQUIRE(r_chg_b.ok());
+        REQUIRE(r_chg_b.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_chg_b.value().metrics.prefix_cache_reused);
+        REQUIRE(r_chg_b.value().metrics.full_prefill_reason == "security_boundary_changed");
+        REQUIRE(r_chg_b.value().completion_token_ids == cold.value().completion_token_ids);
+
+        // Reset context clears cache
+        REQUIRE(rt.reset_session_context().ok());
+        auto r_rst = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+        REQUIRE(r_rst.ok());
+        REQUIRE(r_rst.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_rst.value().metrics.prefix_cache_reused);
+        REQUIRE(r_rst.value().metrics.full_prefill_reason == "cold_kv_cache");
+        REQUIRE(r_rst.value().completion_token_ids == cold.value().completion_token_ids);
+
+        // Post-cancel invalidates cache
+        auto creq = make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1");
+        creq.sampling.max_tokens = 64;
+        creq.stream = true;
+        int deltas = 0;
+        auto cr = rt.generate(creq, [&](const GenerationEvent& ev) {
+            if (ev.type == GenerationEventType::TextDelta && ++deltas >= 2) {
+                creq.cancel.cancel();
+                return false;
+            }
+            return true;
+        });
+        REQUIRE_FALSE(cr.ok());
+        REQUIRE(cr.error().code == ErrorCode::Cancelled);
+
+        auto r_post_cancel = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+        REQUIRE(r_post_cancel.ok());
+        REQUIRE(r_post_cancel.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_post_cancel.value().metrics.prefix_cache_reused);
+        REQUIRE(r_post_cancel.value().metrics.full_prefill_reason == "cold_kv_cache");
+        REQUIRE(r_post_cancel.value().completion_token_ids == cold.value().completion_token_ids);
+
+        // Post-timeout invalidates cache
+        auto treq = make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1");
+        treq.sampling.max_tokens = 180;
+        treq.timeout_ms = 20;
+        auto tr = rt.generate(treq);
+        REQUIRE_FALSE(tr.ok());
+        REQUIRE((tr.error().code == ErrorCode::InferenceTimeout || tr.error().code == ErrorCode::QueueTimeout));
+
+        auto r_post_to = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+        REQUIRE(r_post_to.ok());
+        REQUIRE(r_post_to.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_post_to.value().metrics.prefix_cache_reused);
+        REQUIRE(r_post_to.value().metrics.full_prefill_reason == "cold_kv_cache");
+        REQUIRE(r_post_to.value().completion_token_ids == cold.value().completion_token_ids);
+    }
+
+    // 4. Stop-sequence-terminated turn followed by continuation turn (committed_tokens vs completion_token_ids invariant)
+    {
+        REQUIRE(rt.reset_session_context().ok());
+        auto t1 = make_req(shared_prefix, PrefixCachePolicy::SessionScoped, "gguf-stop");
+        t1.sampling.max_tokens = 24;
+        t1.sampling.stop_sequences = {" "};
+        auto r_t1 = rt.generate(t1);
+        REQUIRE(r_t1.ok());
+        REQUIRE(r_t1.value().finish_reason == FinishReason::Stop);
+
+        const std::string cont_prompt = shared_prefix + r_t1.value().text + " Pokracovani textu.";
+        auto r_t2_warm = rt.generate(make_req(cont_prompt, PrefixCachePolicy::SessionScoped, "gguf-stop"));
+        REQUIRE(r_t2_warm.ok());
+        REQUIRE(r_t2_warm.value().usage.cached_tokens > 0);
+        REQUIRE(r_t2_warm.value().metrics.prefix_cache_reused);
+
+        auto r_t2_cold = rt.generate(make_req(cont_prompt, PrefixCachePolicy::Off, ""));
+        REQUIRE(r_t2_cold.ok());
+        REQUIRE(r_t2_warm.value().completion_token_ids == r_t2_cold.value().completion_token_ids);
+    }
+
+    // 5. Penalty parity (repeat_penalty != 1.0, frequency_penalty != 0.0, presence_penalty != 0.0)
+    {
+        auto make_pen_req = [&](const std::string& prompt, PrefixCachePolicy policy, const std::string& boundary) {
+            auto r = make_req(prompt, policy, boundary);
+            r.sampling.repeat_penalty = 1.25f;
+            r.sampling.frequency_penalty = 0.4f;
+            r.sampling.presence_penalty = 0.3f;
+            r.sampling.repeat_last_n = 64;
+            return r;
+        };
+
+        REQUIRE(rt.reset_session_context().ok());
+        auto pen_cold = rt.generate(make_pen_req(full_prompt, PrefixCachePolicy::Off, ""));
+        REQUIRE(pen_cold.ok());
+        REQUIRE(pen_cold.value().completion_token_ids.size() == 12);
+
+        REQUIRE(rt.reset_session_context().ok());
+        REQUIRE(rt.generate(make_pen_req(shared_prefix, PrefixCachePolicy::SessionScoped, "gguf-pen")).ok());
+        auto pen_warm = rt.generate(make_pen_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-pen"));
+        REQUIRE(pen_warm.ok());
+        REQUIRE(pen_warm.value().usage.cached_tokens > 0);
+        REQUIRE(pen_warm.value().metrics.prefix_cache_reused);
+        REQUIRE(pen_warm.value().completion_token_ids == pen_cold.value().completion_token_ids);
+    }
+
+    // 6. Post-unload + reload invalidates cache
+    REQUIRE(rt.unload_model().ok());
+    REQUIRE(rt.load_model(model_path, cfg.to_load_options(), true).ok());
+    auto r_reloaded = rt.generate(make_req(full_prompt, PrefixCachePolicy::SessionScoped, "gguf-b1"));
+    REQUIRE(r_reloaded.ok());
+    REQUIRE(r_reloaded.value().usage.cached_tokens == 0);
+    REQUIRE_FALSE(r_reloaded.value().metrics.prefix_cache_reused);
+    REQUIRE(r_reloaded.value().metrics.full_prefill_reason == "cold_kv_cache");
+    REQUIRE(r_reloaded.value().completion_token_ids == cold.value().completion_token_ids);
+
+    REQUIRE(rt.unload_model().ok());
 }

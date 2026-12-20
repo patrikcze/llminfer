@@ -48,3 +48,25 @@ Produces:
 
 - **Pure C11 integration test:** [tests/c_api/test_c_api.c](../../tests/c_api/test_c_api.c)
 - **Minimal Go/CGO embedding example:** [examples/go-cgo/main.go](../../examples/go-cgo/main.go)
+
+## 5. Additive ABI v0.1 Extensions (`v0.3.0` Roadmap)
+
+All `ABI v0.1` (`LLMINFER_C_ABI_VERSION_MAJOR == 0U`, `LLMINFER_C_ABI_VERSION_MINOR == 1U`) structs, enum values, `struct_size` checks, and function signatures remain 100% unchanged. New capabilities are provided via strictly additive C11 functions and structs:
+
+- **Prefix cache policy (`llminfer_prefix_cache_policy_t`):**
+  - `LLMINFER_PREFIX_CACHE_OFF = 0` (default for `llminfer_generate_ex`): bypasses/clears KV prefix reuse.
+  - `LLMINFER_PREFIX_CACHE_SESSION_SCOPED = 1`: enables session-scoped KV prefix reuse when `session_boundary_id` is non-empty and the compatibility key matches.
+- **Extended generation options (`llminfer_generate_v2_options_t` / `llminfer_generate_v2_options_default()` / `llminfer_generate_ex()`):**
+  - Preserves all `llminfer_generate_options_t` fields in identical order, plus:
+    - `prefix_cache_policy` (default `LLMINFER_PREFIX_CACHE_OFF`)
+    - `response_format_json` (default `false`; enforces JSON object output on GGUF & MLX)
+    - `json_schema_utf8` (optional JSON Schema string; enforced natively on MLX via `MLXGuidedGeneration` or compiled to GBNF on GGUF)
+    - `tool_choice_json_utf8` (optional `"auto"`, `"none"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`; validated strictly against declared tools)
+    - `chat_template_override` (optional built-in template override name for chat requests)
+- **Token counting (`llminfer_runtime_count_tokens_json()`):**
+  - Counts rendered prompt tokens for `messages_json_utf8` and optional `tools_json_utf8` without running generation.
+- **Prefix cache result accessors:**
+  - `llminfer_result_cached_tokens(res)` returns the number of reused prefix tokens.
+  - `llminfer_result_prefix_cache_reused(res)` returns `true` when KV prefix state was reused.
+- **Backend capabilities JSON (`llminfer_runtime_capabilities_json()`):**
+  - Includes additive boolean fields `supports_prefix_cache`, `supports_structured_output`, `supports_native_json_schema`, and `supports_grammar` per backend.

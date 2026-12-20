@@ -83,6 +83,9 @@ bool recv_frame(nlohmann::json& out) {
 
 int main() {
     const std::string mode = read_fault_mode();
+    bool has_cached_prefix = false;
+    std::string cached_key;
+    std::vector<int> cached_tokens;
 
     while (true) {
         nlohmann::json req;
@@ -108,17 +111,30 @@ int main() {
                 {"op", "hello_ack"},
                 {"request_id", req_id},
                 {"protocol_version", kProtocolVersion},
-                {"worker_version", "fake-1.0"}
+                {"worker_version", "fake-1.0"},
+                {"capabilities", {
+                    {"streaming", true},
+                    {"cancellation", true},
+                    {"local_only", true},
+                    {"prefix_cache", true},
+                    {"guided_generation", true}
+                }}
             });
             continue;
         }
 
         if (op == "shutdown") {
+            has_cached_prefix = false;
+            cached_key.clear();
+            cached_tokens.clear();
             send_frame({{"op", "shutdown_ack"}, {"request_id", req_id}});
             return 0;
         }
 
         if (op == "load_model") {
+            has_cached_prefix = false;
+            cached_key.clear();
+            cached_tokens.clear();
             if (mode == "mismatch_req_id") {
                 send_frame({{"op", "ok"}, {"request_id", req_id + 1}});
                 return 0;
@@ -140,7 +156,18 @@ int main() {
         }
 
         if (op == "unload_model") {
+            has_cached_prefix = false;
+            cached_key.clear();
+            cached_tokens.clear();
             send_frame({{"op", "ok"}, {"request_id", req_id}});
+            continue;
+        }
+
+        if (op == "reset_context") {
+            has_cached_prefix = false;
+            cached_key.clear();
+            cached_tokens.clear();
+            send_frame({{"op", "reset_context_ack"}, {"request_id", req_id}});
             continue;
         }
 
@@ -155,7 +182,17 @@ int main() {
         }
 
         if (op == "apply_chat_template") {
-            send_frame({{"op", "prompt"}, {"request_id", req_id}, {"prompt", "hello"}});
+            const std::string ov = req.value("override_template", "");
+            if (ov == "INVALID_JINJA") {
+                send_frame({
+                    {"op", "error"},
+                    {"request_id", req_id},
+                    {"message", "Invalid Jinja template"},
+                    {"error_code", "invalid_argument"}
+                });
+                continue;
+            }
+            send_frame({{"op", "prompt"}, {"request_id", req_id}, {"prompt", ov.empty() ? "hello" : ov}});
             continue;
         }
 
@@ -167,6 +204,19 @@ int main() {
                 // Ignore stdin and never respond so deadline/cancel grace timeout triggers teardown.
                 std::this_thread::sleep_for(std::chrono::seconds(30));
                 return 0;
+            }
+            if (mode == "invalid_schema" || req.value("json_schema", "") == "INVALID_SCHEMA_TRIGGER") {
+                has_cached_prefix = false;
+                cached_key.clear();
+                cached_tokens.clear();
+                send_frame({
+                    {"op", "error"},
+                    {"request_id", req_id},
+                    {"message", "Invalid JSON schema for guided generation"},
+                    {"detail", "synthetic fault injection invalid_schema"},
+                    {"error_code", "invalid_schema"}
+                });
+                continue;
             }
             if (mode == "split_frame_delay") {
                 // Split both the 4-byte header and JSON payload across >100ms poll slices.
@@ -195,19 +245,75 @@ int main() {
                 continue;
             }
 
-            // Default ok mode
+            // Default ok mode with stateful simulated prefix cache
+            const std::string prompt = req.value("prompt", "");
+            std::vector<int> prompt_ids;
+            prompt_ids.reserve(std::max<size_t>(1, prompt.size()));
+            for (unsigned char c : prompt) {
+                prompt_ids.push_back(static_cast<int>(c));
+            }
+            if (prompt_ids.empty()) prompt_ids.push_back(1);
+
+            const std::string policy = req.value("prefix_cache_policy", "off");
+            const std::string cache_key = req.value("cache_key", "");
+            const bool is_guided = !req.value("json_schema", "").empty() || req.value("response_format_json", false);
+
+            size_t common_prefix = 0;
+            std::string reason;
+            if (policy != "session") {
+                reason = "prefix_cache_disabled";
+            } else if (cache_key.empty()) {
+                reason = "no_session_boundary";
+            } else if (is_guided) {
+                reason = "guided_generation_cold_prefill";
+            } else if (has_cached_prefix && cached_key == cache_key) {
+                const size_t n = std::min(cached_tokens.size(), prompt_ids.size());
+                while (common_prefix < n && cached_tokens[common_prefix] == prompt_ids[common_prefix]) {
+                    ++common_prefix;
+                }
+                if (common_prefix >= prompt_ids.size()) {
+                    common_prefix = prompt_ids.size() - 1;
+                }
+                if (common_prefix == 0) reason = "no_common_token_prefix";
+            } else {
+                reason = has_cached_prefix ? "cache_key_mismatch" : "cold_kv_cache";
+            }
+
+            const std::vector<int> completion_ids = {999};
+            uint64_t kv_bytes = 0;
+            if (policy == "session" && !cache_key.empty() && !is_guided) {
+                has_cached_prefix = true;
+                cached_key = cache_key;
+                cached_tokens = prompt_ids;
+                cached_tokens.insert(cached_tokens.end(), completion_ids.begin(), completion_ids.end());
+                kv_bytes = static_cast<uint64_t>(cached_tokens.size() * 256);
+            } else {
+                has_cached_prefix = false;
+                cached_key.clear();
+                cached_tokens.clear();
+            }
+
             send_frame({{"op", "token"}, {"request_id", req_id}, {"text", "hello"}});
             send_frame({
                 {"op", "done"},
                 {"request_id", req_id},
                 {"finish_reason", "stop"},
-                {"prompt_tokens", 3},
-                {"completion_tokens", 1}
+                {"prompt_tokens", prompt_ids.size()},
+                {"completion_tokens", completion_ids.size()},
+                {"cached_tokens", common_prefix},
+                {"prefix_cache_reused", common_prefix > 0},
+                {"full_prefill_reason", common_prefix > 0 ? "" : reason},
+                {"prompt_token_ids", prompt_ids},
+                {"completion_token_ids", completion_ids},
+                {"kv_cache_bytes", kv_bytes}
             });
             continue;
         }
 
         if (op == "cancel") {
+            has_cached_prefix = false;
+            cached_key.clear();
+            cached_tokens.clear();
             send_frame({{"op", "cancelled"}, {"request_id", req_id}});
             continue;
         }

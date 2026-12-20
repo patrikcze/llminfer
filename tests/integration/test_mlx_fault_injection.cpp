@@ -202,6 +202,136 @@ TEST_CASE("MLX IPC fault injection: handshake, env isolation, partial frames, cr
         REQUIRE(gr2.value().text == "hello");
         backend->shutdown();
     }
+
+    SECTION("Supports reset_context IPC and clears prefix cache state") {
+        set_fault_mode("ok");
+        auto backend = llminfer::create_mlx_backend(worker);
+        REQUIRE(backend->initialize().ok());
+        auto caps = backend->capabilities();
+        REQUIRE(caps.supports_prefix_cache);
+        REQUIRE(caps.supports_structured_output);
+        REQUIRE(caps.supports_native_json_schema);
+        REQUIRE_FALSE(caps.supports_grammar);
+
+        REQUIRE(backend->load_model(model_dir.dir.string(), {}).ok());
+        auto sr = backend->create_session({});
+        REQUIRE(sr.ok());
+        auto& sess = *sr.value();
+
+        llminfer::SamplingParams sp;
+        sp.max_tokens = 8;
+        llminfer::CancelToken cancel;
+        llminfer::SessionGenerateOptions gopts;
+        gopts.prefix_cache_policy = llminfer::PrefixCachePolicy::SessionScoped;
+        gopts.boundary_id = "fault-sess-1";
+
+        auto r1 = sess.generate_prompt("prefix alpha", sp, cancel, nullptr, gopts);
+        REQUIRE(r1.ok());
+        REQUIRE(r1.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r1.value().metrics.prefix_cache_reused);
+        REQUIRE(sess.memory_stats().kv_cache_bytes > 0);
+
+        auto r2 = sess.generate_prompt("prefix alpha beta", sp, cancel, nullptr, gopts);
+        REQUIRE(r2.ok());
+        REQUIRE(r2.value().usage.cached_tokens > 0);
+        REQUIRE(r2.value().metrics.prefix_cache_reused);
+
+        REQUIRE(sess.reset_context().ok());
+        REQUIRE(sess.memory_stats().kv_cache_bytes == 0);
+
+        auto r3 = sess.generate_prompt("prefix alpha beta", sp, cancel, nullptr, gopts);
+        REQUIRE(r3.ok());
+        REQUIRE(r3.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r3.value().metrics.prefix_cache_reused);
+        REQUIRE(r3.value().metrics.full_prefill_reason == "cold_kv_cache");
+
+        backend->shutdown();
+    }
+
+    SECTION("Maps worker invalid_schema error_code to ErrorCode::InvalidArgument and invalidates cache") {
+        set_fault_mode("ok");
+        auto backend = llminfer::create_mlx_backend(worker);
+        REQUIRE(backend->initialize().ok());
+        REQUIRE(backend->load_model(model_dir.dir.string(), {}).ok());
+        auto sr = backend->create_session({});
+        REQUIRE(sr.ok());
+        auto& sess = *sr.value();
+
+        llminfer::SamplingParams sp;
+        sp.max_tokens = 8;
+        llminfer::CancelToken cancel;
+        llminfer::SessionGenerateOptions gopts;
+        gopts.prefix_cache_policy = llminfer::PrefixCachePolicy::SessionScoped;
+        gopts.boundary_id = "fault-sess-schema";
+
+        // Warm cache first
+        REQUIRE(sess.generate_prompt("hello world", sp, cancel, nullptr, gopts).ok());
+
+        // Trigger worker invalid_schema error
+        llminfer::SamplingParams bad_sp = sp;
+        bad_sp.json_schema = "INVALID_SCHEMA_TRIGGER";
+        auto bad_r = sess.generate_prompt("hello world", bad_sp, cancel, nullptr, gopts);
+        REQUIRE_FALSE(bad_r.ok());
+        REQUIRE(bad_r.error().code == llminfer::ErrorCode::InvalidArgument);
+
+        // Cache must have been invalidated after failure
+        auto after_r = sess.generate_prompt("hello world", sp, cancel, nullptr, gopts);
+        REQUIRE(after_r.ok());
+        REQUIRE(after_r.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(after_r.value().metrics.prefix_cache_reused);
+
+        backend->shutdown();
+    }
+
+    SECTION("Timeout and crash invalidate prefix cache across recovery") {
+        set_fault_mode("ok");
+        auto backend = llminfer::create_mlx_backend(worker);
+        REQUIRE(backend->initialize().ok());
+        REQUIRE(backend->load_model(model_dir.dir.string(), {}).ok());
+        auto sr = backend->create_session({});
+        REQUIRE(sr.ok());
+
+        llminfer::SamplingParams sp;
+        sp.max_tokens = 8;
+        llminfer::CancelToken cancel;
+        llminfer::SessionGenerateOptions gopts;
+        gopts.prefix_cache_policy = llminfer::PrefixCachePolicy::SessionScoped;
+        gopts.boundary_id = "fault-sess-inv";
+
+        // Warm cache
+        auto w1 = sr.value()->generate_prompt("prefix one two", sp, cancel, nullptr, gopts);
+        REQUIRE(w1.ok());
+        auto w2 = sr.value()->generate_prompt("prefix one two three", sp, cancel, nullptr, gopts);
+        REQUIRE(w2.ok());
+        REQUIRE(w2.value().metrics.prefix_cache_reused);
+
+        // Trigger timeout via hang_on_generate (note: read_fault_mode reads once at process start, so
+        // reload into a fresh hanging worker)
+        backend->shutdown();
+        set_fault_mode("hang_on_generate");
+        REQUIRE(backend->initialize().ok());
+        REQUIRE(backend->load_model(model_dir.dir.string(), {}).ok());
+        auto sr_hang = backend->create_session({});
+        REQUIRE(sr_hang.ok());
+        auto gopts_to = gopts;
+        gopts_to.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        auto r_to = sr_hang.value()->generate_prompt("prefix one two three", sp, cancel, nullptr, gopts_to);
+        REQUIRE_FALSE(r_to.ok());
+        REQUIRE(r_to.error().code == llminfer::ErrorCode::InferenceTimeout);
+        REQUIRE(sr_hang.value()->memory_stats().kv_cache_bytes == 0);
+
+        // Recover -> must cold prefill (cached_tokens == 0)
+        set_fault_mode("ok");
+        REQUIRE(backend->load_model(model_dir.dir.string(), {}).ok());
+        auto sr_rec = backend->create_session({});
+        REQUIRE(sr_rec.ok());
+        auto r_rec = sr_rec.value()->generate_prompt("prefix one two three", sp, cancel, nullptr, gopts);
+        REQUIRE(r_rec.ok());
+        REQUIRE(r_rec.value().usage.cached_tokens == 0);
+        REQUIRE_FALSE(r_rec.value().metrics.prefix_cache_reused);
+
+        backend->shutdown();
+    }
 }
 
 #endif

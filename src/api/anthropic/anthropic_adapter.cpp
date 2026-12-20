@@ -60,7 +60,10 @@ Result<GenerationRequest> parse_messages_request(
         return Error::make(ErrorCode::InvalidArgument, "Request body must be a JSON object");
     }
 
-    const std::string model = body.value("model", "");
+    if (!body.contains("model") || !body["model"].is_string()) {
+        return Error::make(ErrorCode::InvalidArgument, "Missing required string field 'model'", {}, "model");
+    }
+    const std::string model = body["model"].get<std::string>();
     auto mchk = validate_model(model, runtime);
     if (!mchk.ok()) return mchk.error();
 
@@ -79,9 +82,17 @@ Result<GenerationRequest> parse_messages_request(
     req.request_id = next_msg_id();
     req.model = runtime.status().active_model_alias;
     req.session_boundary_id = client_boundary;
-    req.stream = body.value("stream", false);
+    if (body.contains("stream") && !body["stream"].is_null()) {
+        if (!body["stream"].is_boolean()) {
+            return Error::make(ErrorCode::InvalidArgument, "'stream' must be a boolean", {}, "stream");
+        }
+        req.stream = body["stream"].get<bool>();
+    }
 
-    if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
+    if (body.contains("max_tokens") && !body["max_tokens"].is_null()) {
+        if (!body["max_tokens"].is_number_integer()) {
+            return Error::make(ErrorCode::InvalidArgument, "'max_tokens' must be an integer", {}, "max_tokens");
+        }
         req.sampling.max_tokens = body["max_tokens"].get<int32_t>();
     }
 
@@ -92,9 +103,23 @@ Result<GenerationRequest> parse_messages_request(
             sys_text = body["system"].get<std::string>();
         } else if (body["system"].is_array()) {
             for (const auto& blk : body["system"]) {
-                if (blk.is_object() && blk.value("type", "") == "text") {
+                if (!blk.is_object()) {
+                    return Error::make(ErrorCode::InvalidArgument, "Each 'system' block must be an object", {}, "system");
+                }
+                if (!blk.contains("type") || !blk["type"].is_string()) {
+                    return Error::make(ErrorCode::InvalidArgument, "Each 'system' block must have string 'type'", {}, "system");
+                }
+                const std::string btype = blk["type"].get<std::string>();
+                if (btype != "text") {
+                    return Error::make(ErrorCode::UnsupportedFeature,
+                                       "Unsupported system content block type '" + btype + "'", {}, "system");
+                }
+                if (blk.contains("text") && !blk["text"].is_null()) {
+                    if (!blk["text"].is_string()) {
+                        return Error::make(ErrorCode::InvalidArgument, "System block 'text' must be a string", {}, "system");
+                    }
                     if (!sys_text.empty()) sys_text += "\n";
-                    sys_text += blk.value("text", "");
+                    sys_text += blk["text"].get<std::string>();
                 }
             }
         } else {
@@ -128,34 +153,98 @@ Result<GenerationRequest> parse_messages_request(
             m.content = c.get<std::string>();
         } else if (c.is_array()) {
             for (const auto& blk : c) {
-                if (!blk.is_object()) continue;
-                const std::string btype = blk.value("type", "");
+                if (!blk.is_object()) {
+                    return Error::make(ErrorCode::InvalidArgument, "Each message content block must be an object", {}, "messages");
+                }
+                if (!blk.contains("type") || !blk["type"].is_string()) {
+                    return Error::make(ErrorCode::InvalidArgument, "Content block missing string 'type'", {}, "messages");
+                }
+                const std::string btype = blk["type"].get<std::string>();
                 if (btype == "text") {
                     ContentBlock cb;
                     cb.type = ContentBlockType::Text;
-                    cb.text = blk.value("text", "");
+                    if (blk.contains("text") && !blk["text"].is_null()) {
+                        if (!blk["text"].is_string()) {
+                            return Error::make(ErrorCode::InvalidArgument, "Text content block 'text' must be a string", {}, "messages");
+                        }
+                        cb.text = blk["text"].get<std::string>();
+                    }
+                    m.blocks.push_back(std::move(cb));
+                } else if (btype == "thinking") {
+                    ContentBlock cb;
+                    cb.type = ContentBlockType::Thinking;
+                    if (blk.contains("thinking") && !blk["thinking"].is_null()) {
+                        if (!blk["thinking"].is_string()) {
+                            return Error::make(ErrorCode::InvalidArgument, "Thinking block 'thinking' must be a string", {}, "messages");
+                        }
+                        cb.text = blk["thinking"].get<std::string>();
+                    }
                     m.blocks.push_back(std::move(cb));
                 } else if (btype == "tool_use") {
                     ContentBlock cb;
                     cb.type = ContentBlockType::ToolUse;
-                    cb.tool_call_id = blk.value("id", "");
-                    cb.tool_name = blk.value("name", "");
-                    cb.tool_input_json = blk.contains("input") ? blk["input"].dump() : "{}";
+                    if (blk.contains("id") && !blk["id"].is_null()) {
+                        if (!blk["id"].is_string()) {
+                            return Error::make(ErrorCode::InvalidArgument, "tool_use block 'id' must be a string", {}, "messages");
+                        }
+                        cb.tool_call_id = blk["id"].get<std::string>();
+                    }
+                    if (blk.contains("name") && !blk["name"].is_null()) {
+                        if (!blk["name"].is_string()) {
+                            return Error::make(ErrorCode::InvalidArgument, "tool_use block 'name' must be a string", {}, "messages");
+                        }
+                        cb.tool_name = blk["name"].get<std::string>();
+                    }
+                    if (blk.contains("input") && !blk["input"].is_null()) {
+                        if (blk["input"].is_object()) {
+                            cb.tool_input_json = blk["input"].dump();
+                        } else if (blk["input"].is_string()) {
+                            cb.tool_input_json = blk["input"].get<std::string>();
+                        } else {
+                            return Error::make(ErrorCode::InvalidArgument, "tool_use block 'input' must be a JSON object", {}, "messages");
+                        }
+                    } else {
+                        cb.tool_input_json = "{}";
+                    }
                     m.blocks.push_back(std::move(cb));
                 } else if (btype == "tool_result") {
                     ContentBlock cb;
                     cb.type = ContentBlockType::ToolResult;
-                    cb.tool_call_id = blk.value("tool_use_id", "");
-                    cb.is_error = blk.value("is_error", false);
-                    if (blk.contains("content")) {
+                    if (blk.contains("tool_use_id") && !blk["tool_use_id"].is_null()) {
+                        if (!blk["tool_use_id"].is_string()) {
+                            return Error::make(ErrorCode::InvalidArgument, "tool_result block 'tool_use_id' must be a string", {}, "messages");
+                        }
+                        cb.tool_call_id = blk["tool_use_id"].get<std::string>();
+                    }
+                    if (blk.contains("is_error") && !blk["is_error"].is_null()) {
+                        if (!blk["is_error"].is_boolean()) {
+                            return Error::make(ErrorCode::InvalidArgument, "tool_result block 'is_error' must be a boolean", {}, "messages");
+                        }
+                        cb.is_error = blk["is_error"].get<bool>();
+                    }
+                    if (blk.contains("content") && !blk["content"].is_null()) {
                         if (blk["content"].is_string()) {
                             cb.text = blk["content"].get<std::string>();
                         } else if (blk["content"].is_array()) {
                             for (const auto& sub : blk["content"]) {
-                                if (sub.is_object() && sub.value("type", "") == "text") {
-                                    cb.text += sub.value("text", "");
+                                if (!sub.is_object() || !sub.contains("type") || !sub["type"].is_string()) {
+                                    return Error::make(ErrorCode::InvalidArgument, "tool_result content part must be an object with string 'type'", {}, "messages");
+                                }
+                                const std::string stype = sub["type"].get<std::string>();
+                                if (stype == "text") {
+                                    if (sub.contains("text") && !sub["text"].is_null()) {
+                                        if (!sub["text"].is_string()) {
+                                            return Error::make(ErrorCode::InvalidArgument, "tool_result text part 'text' must be a string", {}, "messages");
+                                        }
+                                        cb.text += sub["text"].get<std::string>();
+                                    }
+                                } else {
+                                    return Error::make(ErrorCode::UnsupportedFeature,
+                                                       "Unsupported tool_result content part type '" + stype + "'", {}, "messages");
                                 }
                             }
+                        } else {
+                            return Error::make(ErrorCode::InvalidArgument, "tool_result 'content' must be a string or array of text blocks", {}, "messages");
                         }
                     }
                     m.blocks.push_back(std::move(cb));
@@ -177,19 +266,31 @@ Result<GenerationRequest> parse_messages_request(
             return Error::make(ErrorCode::InvalidArgument, "'tools' must be an array", {}, "tools");
         }
         for (const auto& t : body["tools"]) {
-            if (!t.is_object()) continue;
-            // Reject built-in hosted Anthropic tools (computer_use, bash, text_editor, web_search)
-            if (t.contains("type") && t["type"].is_string() && t["type"].get<std::string>() != "custom") {
-                return Error::make(ErrorCode::UnsupportedFeature,
-                                   "Hosted/built-in tool type '" + t["type"].get<std::string>() + "' is not supported",
-                                   {}, "tools");
+            if (!t.is_object()) {
+                return Error::make(ErrorCode::InvalidArgument, "Each tool entry must be an object", {}, "tools");
             }
-            if (!t.contains("name") || !t["name"].is_string()) {
-                return Error::make(ErrorCode::InvalidArgument, "Anthropic tool missing 'name'", {}, "tools");
+            // Reject built-in hosted Anthropic tools (computer_use, bash, text_editor, web_search)
+            if (t.contains("type") && !t["type"].is_null()) {
+                if (!t["type"].is_string()) {
+                    return Error::make(ErrorCode::InvalidArgument, "Tool 'type' must be a string", {}, "tools");
+                }
+                if (t["type"].get<std::string>() != "custom") {
+                    return Error::make(ErrorCode::UnsupportedFeature,
+                                       "Hosted/built-in tool type '" + t["type"].get<std::string>() + "' is not supported",
+                                       {}, "tools");
+                }
+            }
+            if (!t.contains("name") || !t["name"].is_string() || t["name"].get<std::string>().empty()) {
+                return Error::make(ErrorCode::InvalidArgument, "Anthropic tool missing non-empty string 'name'", {}, "tools");
             }
             ToolDefinition td;
             td.name = t["name"].get<std::string>();
-            td.description = t.value("description", "");
+            if (t.contains("description") && !t["description"].is_null()) {
+                if (!t["description"].is_string()) {
+                    return Error::make(ErrorCode::InvalidArgument, "Tool 'description' must be a string", {}, "tools");
+                }
+                td.description = t["description"].get<std::string>();
+            }
             td.parameters_json = t.contains("input_schema") && t["input_schema"].is_object()
                                      ? t["input_schema"].dump()
                                      : "{}";
@@ -198,40 +299,98 @@ Result<GenerationRequest> parse_messages_request(
     }
 
     // Tool choice
-    if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
-        const std::string tct = body["tool_choice"].value("type", "auto");
+    if (body.contains("tool_choice") && !body["tool_choice"].is_null()) {
+        if (!body["tool_choice"].is_object()) {
+            return Error::make(ErrorCode::InvalidArgument, "'tool_choice' must be an object", {}, "tool_choice");
+        }
+        const auto& tc = body["tool_choice"];
+        std::string tct = "auto";
+        if (tc.contains("type") && !tc["type"].is_null()) {
+            if (!tc["type"].is_string()) {
+                return Error::make(ErrorCode::InvalidArgument, "tool_choice.type must be a string", {}, "tool_choice");
+            }
+            tct = tc["type"].get<std::string>();
+        }
         if (tct == "auto") req.tool_choice.mode = ToolChoiceMode::Auto;
         else if (tct == "any") req.tool_choice.mode = ToolChoiceMode::Required;
         else if (tct == "none") req.tool_choice.mode = ToolChoiceMode::None;
         else if (tct == "tool") {
+            if (!tc.contains("name") || !tc["name"].is_string() || tc["name"].get<std::string>().empty()) {
+                return Error::make(ErrorCode::InvalidArgument, "tool_choice with type 'tool' requires non-empty string 'name'", {}, "tool_choice");
+            }
             req.tool_choice.mode = ToolChoiceMode::Specific;
-            req.tool_choice.specific_name = body["tool_choice"].value("name", "");
+            req.tool_choice.specific_name = tc["name"].get<std::string>();
+            bool declared = false;
+            for (const auto& td : req.tools) {
+                if (td.name == req.tool_choice.specific_name) {
+                    declared = true;
+                    break;
+                }
+            }
+            if (!declared) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "tool_choice specifies undeclared tool '" + req.tool_choice.specific_name + "'",
+                                   {}, "tool_choice");
+            }
         } else {
             return Error::make(ErrorCode::InvalidArgument, "Unsupported tool_choice.type '" + tct + "'", {}, "tool_choice");
         }
     }
 
     // Thinking toggle (never fabricate signatures; only expose actual model-generated reasoning)
-    if (body.contains("thinking") && body["thinking"].is_object()) {
-        const std::string tt = body["thinking"].value("type", "disabled");
+    if (body.contains("thinking") && !body["thinking"].is_null()) {
+        if (!body["thinking"].is_object()) {
+            return Error::make(ErrorCode::InvalidArgument, "'thinking' must be an object", {}, "thinking");
+        }
+        const auto& th = body["thinking"];
+        if (!th.contains("type") || !th["type"].is_string()) {
+            return Error::make(ErrorCode::InvalidArgument, "'thinking.type' must be a string ('enabled' or 'disabled')", {}, "thinking");
+        }
+        const std::string tt = th["type"].get<std::string>();
         if (tt == "enabled") {
+            if (th.contains("budget_tokens") && !th["budget_tokens"].is_null()) {
+                if (!th["budget_tokens"].is_number_integer() || th["budget_tokens"].get<int64_t>() < 1) {
+                    return Error::make(ErrorCode::InvalidArgument, "'thinking.budget_tokens' must be a positive integer", {}, "thinking");
+                }
+            }
             req.expose_reasoning = true;
+        } else if (tt == "disabled") {
+            req.expose_reasoning = false;
+        } else {
+            return Error::make(ErrorCode::InvalidArgument,
+                               "Unsupported thinking.type '" + tt + "' (expected 'enabled' or 'disabled')",
+                               {}, "thinking");
         }
     }
 
     // Sampling parameters
-    if (body.contains("temperature") && body["temperature"].is_number()) {
+    if (body.contains("temperature") && !body["temperature"].is_null()) {
+        if (!body["temperature"].is_number()) {
+            return Error::make(ErrorCode::InvalidArgument, "'temperature' must be a number", {}, "temperature");
+        }
         req.sampling.temperature = body["temperature"].get<float>();
     }
-    if (body.contains("top_p") && body["top_p"].is_number()) {
+    if (body.contains("top_p") && !body["top_p"].is_null()) {
+        if (!body["top_p"].is_number()) {
+            return Error::make(ErrorCode::InvalidArgument, "'top_p' must be a number", {}, "top_p");
+        }
         req.sampling.top_p = body["top_p"].get<float>();
     }
-    if (body.contains("top_k") && body["top_k"].is_number_integer()) {
+    if (body.contains("top_k") && !body["top_k"].is_null()) {
+        if (!body["top_k"].is_number_integer()) {
+            return Error::make(ErrorCode::InvalidArgument, "'top_k' must be an integer", {}, "top_k");
+        }
         req.sampling.top_k = body["top_k"].get<int32_t>();
     }
-    if (body.contains("stop_sequences") && body["stop_sequences"].is_array()) {
+    if (body.contains("stop_sequences") && !body["stop_sequences"].is_null()) {
+        if (!body["stop_sequences"].is_array()) {
+            return Error::make(ErrorCode::InvalidArgument, "'stop_sequences' must be an array of strings", {}, "stop_sequences");
+        }
         for (const auto& s : body["stop_sequences"]) {
-            if (s.is_string()) req.sampling.stop_sequences.push_back(s.get<std::string>());
+            if (!s.is_string()) {
+                return Error::make(ErrorCode::InvalidArgument, "'stop_sequences' entries must be strings", {}, "stop_sequences");
+            }
+            req.sampling.stop_sequences.push_back(s.get<std::string>());
         }
     }
 

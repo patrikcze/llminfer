@@ -62,9 +62,9 @@ TEST_CASE("Configuration parser rejects unknown keys and out-of-range values", "
     {
         std::ofstream ofs(good);
         ofs << "[runtime]\nbackend = \"gguf\"\nmax_parallel_requests = 1\nmax_queued_requests = 8\n"
-            << "[model]\ncontext_size = 4096\nbatch_size = 512\nmicrobatch_size = 256\n"
+            << "[model]\ncontext_size = 4096\nbatch_size = 512\nmicrobatch_size = 256\nprefix_cache_policy = \"off\"\n"
             << "[sampling]\ntemperature = 0.6\ntop_p = 0.9\nmax_tokens = 256\n"
-            << "[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+            << "[server]\nhost = \"127.0.0.1\"\nport = 8080\nenable_prefix_cache = true\n"
             << "[security]\nauthentication = \"required\"\n";
     }
     auto gres = load_config_file(good.string());
@@ -72,7 +72,40 @@ TEST_CASE("Configuration parser rejects unknown keys and out-of-range values", "
     REQUIRE(gres.ok());
     REQUIRE(gres.value().runtime.backend == BackendType::GGUF);
     REQUIRE(gres.value().model.context_size == 4096);
+    REQUIRE(gres.value().model.prefix_cache_policy == PrefixCachePolicy::Off);
     REQUIRE(gres.value().server.host == "127.0.0.1");
+    REQUIRE(gres.value().server.enable_prefix_cache);
+
+    // PrefixCachePolicy string parser & invalid rejection
+    REQUIRE(parse_prefix_cache_policy("off").value() == PrefixCachePolicy::Off);
+    REQUIRE(parse_prefix_cache_policy("disabled").value() == PrefixCachePolicy::Off);
+    REQUIRE(parse_prefix_cache_policy("none").value() == PrefixCachePolicy::Off);
+    REQUIRE(parse_prefix_cache_policy("session").value() == PrefixCachePolicy::SessionScoped);
+    REQUIRE(parse_prefix_cache_policy("session_scoped").value() == PrefixCachePolicy::SessionScoped);
+    REQUIRE(parse_prefix_cache_policy("opt_in").value() == PrefixCachePolicy::SessionScoped);
+    auto bad_pol = parse_prefix_cache_policy("always_on");
+    REQUIRE_FALSE(bad_pol.ok());
+    REQUIRE(bad_pol.error().code == ErrorCode::InvalidArgument);
+
+    const fs::path bad_pol_toml = fs::temp_directory_path() / "llminfer_test_bad_policy.toml";
+    {
+        std::ofstream ofs(bad_pol_toml);
+        ofs << "[model]\nprefix_cache_policy = \"always\"\n";
+    }
+    auto bpres = load_config_file(bad_pol_toml.string());
+    fs::remove(bad_pol_toml);
+    REQUIRE_FALSE(bpres.ok());
+    REQUIRE(bpres.error().code == ErrorCode::InvalidConfig);
+
+    const fs::path bad_srv_toml = fs::temp_directory_path() / "llminfer_test_bad_srv_cache.toml";
+    {
+        std::ofstream ofs(bad_srv_toml);
+        ofs << "[server]\nenable_prefix_cache = \"yes\"\n";
+    }
+    auto bsres = load_config_file(bad_srv_toml.string());
+    fs::remove(bad_srv_toml);
+    REQUIRE_FALSE(bsres.ok());
+    REQUIRE(bsres.error().code == ErrorCode::InvalidConfig);
 }
 
 TEST_CASE("Sharded GGUF validation rejects missing and corrupted shards", "[models][security]") {
@@ -136,16 +169,37 @@ TEST_CASE("ContextManager enforces reject policy, checked arithmetic, and bounda
     REQUIRE_FALSE(sr.ok());
     REQUIRE(sr.error().code == ErrorCode::UnsupportedFeature);
 
-    // Cache boundary, template, and KV config isolation
-    CacheCompatibilityKey k1{"m", "v", "t", "client-A", 2048, "f16/f16", "s1"};
-    CacheCompatibilityKey k2{"m", "v", "t", "client-B", 2048, "f16/f16", "s1"};
-    CacheCompatibilityKey k3{"m", "v", "t", "client-A", 2048, "q8_0/q8_0", "s1"};
-    CacheCompatibilityKey k4{"m", "v", "t2", "client-A", 2048, "f16/f16", "s1"};
+    // Cache boundary, template, KV config, add_bos, model_epoch isolation & miss classification
+    CacheCompatibilityKey k1{"m", "v", "t", "client-A", 2048, "f16/f16", "s1", true, 1};
+    CacheCompatibilityKey k2{"m", "v", "t", "client-B", 2048, "f16/f16", "s1", true, 1};
+    CacheCompatibilityKey k3{"m", "v", "t", "client-A", 2048, "q8_0/q8_0", "s1", true, 1};
+    CacheCompatibilityKey k4{"m", "v", "t2", "client-A", 2048, "f16/f16", "s1", true, 1};
+    CacheCompatibilityKey k5{"m", "v", "t", "client-A", 2048, "f16/f16", "s1", false, 1};
+    CacheCompatibilityKey k6{"m", "v", "t", "client-A", 2048, "f16/f16", "s1", true, 2};
+    CacheCompatibilityKey k_empty{"m", "v", "t", "", 2048, "f16/f16", "s1", true, 1};
     std::vector<int32_t> toks = {1, 2, 3, 4};
     REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k1, toks) == 4);
+    REQUIRE(ContextManager::compatible_prefix_length(PrefixCachePolicy::SessionScoped, k1, toks, k1, toks) == 4);
+    REQUIRE(ContextManager::compatible_prefix_length(PrefixCachePolicy::Off, k1, toks, k1, toks) == 0);
     REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k2, toks) == 0);
     REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k3, toks) == 0);
     REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k4, toks) == 0);
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k5, toks) == 0);
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k6, toks) == 0);
+    REQUIRE(ContextManager::compatible_prefix_length(k1, toks, k_empty, toks) == 0);
+
+    REQUIRE(ContextManager::cap_prefix_for_eval(4, 4) == 3);
+    REQUIRE(ContextManager::cap_prefix_for_eval(5, 4) == 3);
+    REQUIRE(ContextManager::cap_prefix_for_eval(2, 4) == 2);
+    REQUIRE(ContextManager::cap_prefix_for_eval(2, 0) == 0);
+
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::Off, k1, toks, k1) == "prefix_cache_disabled");
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::SessionScoped, k1, toks, k_empty) == "no_session_boundary");
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::SessionScoped, k1, {}, k1) == "cold_kv_cache");
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::SessionScoped, k1, toks, k2) == "security_boundary_changed");
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::SessionScoped, k1, toks, k5) == "cache_key_mismatch");
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::SessionScoped, k1, toks, k6) == "cache_key_mismatch");
+    REQUIRE(ContextManager::classify_prefill_miss_reason(PrefixCachePolicy::SessionScoped, k1, toks, k1) == "no_common_token_prefix");
 }
 
 TEST_CASE("ChatTemplateEngine formats distinct architectures and rejects unknown overrides", "[templates]") {

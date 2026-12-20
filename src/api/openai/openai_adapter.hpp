@@ -32,6 +32,15 @@ nlohmann::json format_chat_completion_chunk(
     const std::optional<std::string>& finish_reason,
     const std::optional<TokenUsage>& usage = std::nullopt);
 
+nlohmann::json format_chat_completion_tool_call_chunk(
+    const std::string& id,
+    const std::string& model,
+    int64_t created_ts,
+    uint32_t tool_call_index,
+    const std::optional<std::string>& tool_call_id,
+    const std::optional<std::string>& tool_call_name,
+    const std::optional<std::string>& arguments_delta);
+
 // Distinct OpenAI Responses API (/v1/responses) adapter
 struct ParsedResponsesRequest {
     GenerationRequest gen_req;
@@ -54,9 +63,18 @@ nlohmann::json format_responses_object(
 Result<GenerationRequest> parse_legacy_completions_request(
     const nlohmann::json& body,
     const InferenceRuntime& runtime,
-    const std::string& client_boundary);
+    const std::string& client_boundary,
+    bool* out_include_usage = nullptr);
 
 nlohmann::json format_legacy_completion_response(const GenerationResult& res, int64_t created_ts);
+
+nlohmann::json format_legacy_completion_chunk(
+    const std::string& id,
+    const std::string& model,
+    int64_t created_ts,
+    const std::string& text_delta,
+    const std::optional<std::string>& finish_reason,
+    const std::optional<TokenUsage>& usage = std::nullopt);
 
 Result<std::vector<std::string>> parse_embeddings_request(
     const nlohmann::json& body,

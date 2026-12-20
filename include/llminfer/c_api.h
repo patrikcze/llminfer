@@ -81,6 +81,11 @@ typedef enum llminfer_event_type {
     LLMINFER_EVENT_ERROR = 7
 } llminfer_event_type_t;
 
+typedef enum llminfer_prefix_cache_policy {
+    LLMINFER_PREFIX_CACHE_OFF = 0,
+    LLMINFER_PREFIX_CACHE_SESSION_SCOPED = 1
+} llminfer_prefix_cache_policy_t;
+
 typedef struct llminfer_runtime llminfer_runtime_t;
 typedef struct llminfer_cancel_token llminfer_cancel_token_t;
 typedef struct llminfer_error llminfer_error_t;
@@ -131,6 +136,31 @@ typedef struct llminfer_generate_options {
     uint32_t seed;
 } llminfer_generate_options_t;
 
+typedef struct llminfer_generate_v2_options {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    const char* prompt_utf8;           /* raw prompt (when is_raw_completion=true) or single user message */
+    size_t prompt_len;                 /* byte length (0 -> strlen(prompt_utf8)) */
+    const char* system_prompt_utf8;    /* optional system prompt for chat mode (nullable) */
+    const char* messages_json_utf8;    /* optional JSON array [{"role":...,"content":...}] overriding prompt_utf8 */
+    const char* tools_json_utf8;       /* optional JSON array of tool definitions (nullable) */
+    const char* session_boundary_id;   /* optional KV cache isolation boundary (nullable) */
+    bool is_raw_completion;
+    bool expose_reasoning;
+    int32_t max_tokens;
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    uint32_t timeout_ms;               /* 0 = runtime default */
+    bool has_seed;
+    uint32_t seed;
+    llminfer_prefix_cache_policy_t prefix_cache_policy; /* default: LLMINFER_PREFIX_CACHE_OFF */
+    bool response_format_json;         /* default: false */
+    const char* json_schema_utf8;      /* optional JSON Schema string (nullable) */
+    const char* tool_choice_json_utf8; /* optional "auto"|"none"|"required"|{"type":"function","function":{"name":"..."}} (nullable) */
+    const char* chat_template_override;/* optional per-request template override (nullable) */
+} llminfer_generate_v2_options_t;
+
 typedef struct llminfer_event {
     llminfer_event_type_t type;
     const char* text_utf8;             /* valid ONLY for the duration of the callback */
@@ -157,6 +187,7 @@ LLMINFER_API void llminfer_string_free(char* str);
 LLMINFER_API llminfer_runtime_options_t llminfer_runtime_options_default(void);
 LLMINFER_API llminfer_model_options_t llminfer_model_options_default(void);
 LLMINFER_API llminfer_generate_options_t llminfer_generate_options_default(void);
+LLMINFER_API llminfer_generate_v2_options_t llminfer_generate_v2_options_default(void);
 
 /* Runtime lifecycle */
 LLMINFER_API llminfer_status_t llminfer_runtime_create(
@@ -180,6 +211,12 @@ LLMINFER_API bool llminfer_runtime_is_ready(const llminfer_runtime_t* rt);
 LLMINFER_API llminfer_status_t llminfer_runtime_status_json(
     const llminfer_runtime_t* rt,
     char** out_json,
+    llminfer_error_t** out_err);
+LLMINFER_API llminfer_status_t llminfer_runtime_count_tokens_json(
+    llminfer_runtime_t* rt,
+    const char* messages_json_utf8,
+    const char* tools_json_utf8,
+    uint32_t* out_tokens,
     llminfer_error_t** out_err);
 
 /* Model & session lifecycle */
@@ -210,12 +247,22 @@ LLMINFER_API llminfer_status_t llminfer_generate(
     void* user_data,
     llminfer_generation_result_t** out_result,
     llminfer_error_t** out_err);
+LLMINFER_API llminfer_status_t llminfer_generate_ex(
+    llminfer_runtime_t* rt,
+    const llminfer_generate_v2_options_t* opts,
+    llminfer_cancel_token_t* cancel,
+    llminfer_event_callback_t callback,
+    void* user_data,
+    llminfer_generation_result_t** out_result,
+    llminfer_error_t** out_err);
 
 /* Generation result accessors & destruction */
 LLMINFER_API const char* llminfer_result_text(const llminfer_generation_result_t* res);
 LLMINFER_API const char* llminfer_result_json(const llminfer_generation_result_t* res);
 LLMINFER_API uint32_t llminfer_result_prompt_tokens(const llminfer_generation_result_t* res);
 LLMINFER_API uint32_t llminfer_result_completion_tokens(const llminfer_generation_result_t* res);
+LLMINFER_API uint32_t llminfer_result_cached_tokens(const llminfer_generation_result_t* res);
+LLMINFER_API bool llminfer_result_prefix_cache_reused(const llminfer_generation_result_t* res);
 LLMINFER_API double llminfer_result_gen_tok_per_sec(const llminfer_generation_result_t* res);
 LLMINFER_API void llminfer_result_free(llminfer_generation_result_t* res);
 

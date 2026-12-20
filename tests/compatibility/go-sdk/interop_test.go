@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/openai/openai-go"
 	oopt "github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/responses"
+	"github.com/openai/openai-go/shared"
 )
 
 func mustConfig(t *testing.T) (baseURL, apiKey, model string, httpClient *http.Client) {
@@ -161,6 +163,72 @@ func TestOpenAIGoSDKInterop(t *testing.T) {
 		}
 		if events == 0 || !sawCompleted {
 			t.Fatalf("expected semantic Responses SSE events ending in completed/incomplete (events=%d)", events)
+		}
+	})
+
+	t.Run("ChatCompletionsStructuredJsonSchema", func(t *testing.T) {
+		schema := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"city": map[string]any{"type": "string"},
+				"ok":   map[string]any{"type": "boolean"},
+			},
+			"required":             []string{"city", "ok"},
+			"additionalProperties": false,
+		}
+		resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+			Model:       openai.ChatModel(model),
+			MaxTokens:   openai.Int(48),
+			Temperature: openai.Float(0.0),
+			Messages: []openai.ChatCompletionMessageParamUnion{
+				openai.UserMessage("Return JSON with city=Prague and ok=true."),
+			},
+			ResponseFormat: openai.ChatCompletionNewParamsResponseFormatUnion{
+				OfJSONSchema: &shared.ResponseFormatJSONSchemaParam{
+					JSONSchema: shared.ResponseFormatJSONSchemaJSONSchemaParam{
+						Name:   "city_status",
+						Strict: openai.Bool(true),
+						Schema: schema,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Chat.Completions structured json_schema failed: %v", err)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(resp.Choices[0].Message.Content), &parsed); err != nil {
+			t.Fatalf("expected valid JSON object, got %q: %v", resp.Choices[0].Message.Content, err)
+		}
+		if _, ok := parsed["city"].(string); !ok {
+			t.Fatalf("expected string 'city' in %v", parsed)
+		}
+		if _, ok := parsed["ok"].(bool); !ok {
+			t.Fatalf("expected bool 'ok' in %v", parsed)
+		}
+	})
+
+	t.Run("LegacyCompletionsStreaming", func(t *testing.T) {
+		stream := client.Completions.NewStreaming(ctx, openai.CompletionNewParams{
+			Model:       openai.CompletionNewParamsModel(model),
+			Prompt:      openai.CompletionNewParamsPromptUnion{OfString: openai.String("1, 2, 3,")},
+			MaxTokens:   openai.Int(8),
+			Temperature: openai.Float(0.0),
+		})
+		defer stream.Close()
+
+		var sb strings.Builder
+		for stream.Next() {
+			ch := stream.Current()
+			if len(ch.Choices) > 0 {
+				sb.WriteString(ch.Choices[0].Text)
+			}
+		}
+		if err := stream.Err(); err != nil {
+			t.Fatalf("Completions streaming error: %v", err)
+		}
+		if sb.Len() == 0 {
+			t.Fatalf("expected non-empty legacy completion SSE output")
 		}
 	})
 }

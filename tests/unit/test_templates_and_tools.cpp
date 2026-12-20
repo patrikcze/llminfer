@@ -249,3 +249,199 @@ TEST_CASE("ContextManager enforces exact boundary and explicit TruncateOldest pr
     REQUIRE(res.value().front().role == Role::System);
     REQUIRE(res.value().back().content == "latest_user");
 }
+
+TEST_CASE("ChatTemplateEngine handles Thinking omission, ToolResult is_error, Mistral/DeepSeek, and modern families", "[unit][templates][v030]") {
+    SECTION("Thinking blocks omitted cleanly without dropping adjacent Text, ToolUse, or ToolResult blocks") {
+        ModelMetadata meta;
+        meta.id = "qwen3-4b";
+        meta.architecture = "qwen3";
+
+        Message asst;
+        asst.role = Role::Assistant;
+        asst.content = "Lead-in";
+        asst.blocks = {
+            ContentBlock{ContentBlockType::Thinking, "Secret chain of thought", {}, {}, {}, false},
+            ContentBlock{ContentBlockType::Text, "Checking weather now.", {}, {}, {}, false},
+            ContentBlock{ContentBlockType::ToolUse, "", "call_42", "get_weather", R"({"city":"Praha"})", false}
+        };
+
+        Message tool_err;
+        tool_err.role = Role::Tool;
+        tool_err.blocks = {
+            ContentBlock{ContentBlockType::ToolResult, "Service unavailable", "call_42", "", "", true},
+            ContentBlock{ContentBlockType::Text, "Please retry.", {}, {}, {}, false}
+        };
+
+        Message tool_ok;
+        tool_ok.role = Role::Tool;
+        tool_ok.blocks = {
+            ContentBlock{ContentBlockType::ToolResult, "Error: cached fallback", "call_43", "", "", true},
+            ContentBlock{ContentBlockType::ToolResult, "{\"temp\":21}", "call_44", "", "", false}
+        };
+
+        auto r = ChatTemplateEngine::render(meta, {asst, tool_err, tool_ok}, {}, {}, "", true);
+        REQUIRE(r.ok());
+        const std::string& p = r.value().prompt;
+        REQUIRE(p.find("Secret chain of thought") == std::string::npos);
+        REQUIRE(p.find("Lead-in\nChecking weather now.") != std::string::npos);
+        REQUIRE(p.find("\"name\": \"get_weather\"") != std::string::npos);
+        REQUIRE(p.find("<tool_response error=\"true\" tool_call_id=\"call_42\">\nError: Service unavailable\n</tool_response>") != std::string::npos);
+        REQUIRE(p.find("Please retry.") != std::string::npos);
+        // Existing "Error:" prefix is not doubled
+        REQUIRE(p.find("Error: Error: cached fallback") == std::string::npos);
+        REQUIRE(p.find("<tool_response error=\"true\" tool_call_id=\"call_43\">\nError: cached fallback\n</tool_response>") != std::string::npos);
+        REQUIRE(p.find("<tool_response tool_call_id=\"call_44\">\n{\"temp\":21}\n</tool_response>") != std::string::npos);
+    }
+
+    SECTION("Mistral honors add_generation_prompt=false vs true") {
+        ModelMetadata meta;
+        meta.id = "ministral-8b";
+        meta.architecture = "ministral";
+        const std::vector<Message> msgs = {
+            {Role::System, "Be concise.", {}, {}, {}, {}},
+            {Role::User, "Hello!", {}, {}, {}, {}}
+        };
+        auto no_gen = ChatTemplateEngine::render(meta, msgs, {}, {}, "", false);
+        REQUIRE(no_gen.ok());
+        REQUIRE(no_gen.value().prompt == "[INST] Be concise.\n\nHello!");
+        REQUIRE(no_gen.value().prompt.find("[/INST]") == std::string::npos);
+
+        auto with_gen = ChatTemplateEngine::render(meta, msgs, {}, {}, "", true);
+        REQUIRE(with_gen.ok());
+        REQUIRE(with_gen.value().prompt == "[INST] Be concise.\n\nHello! [/INST]");
+    }
+
+    SECTION("DeepSeek formatter renders User/Assistant/EOS markers with add_generation_prompt=true and false") {
+        ModelMetadata meta;
+        meta.id = "deepseek-r1-distill";
+        meta.architecture = "deepseek";
+        const std::vector<Message> msgs = {
+            {Role::System, "System rule.", {}, {}, {}, {}},
+            {Role::User, "Hi", {}, {}, {}, {}},
+            {Role::Assistant, "Hello", {}, {}, {}, {}},
+            {Role::User, "Next", {}, {}, {}, {}}
+        };
+        static constexpr const char* kUserTag = "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>";
+        static constexpr const char* kAsstTag = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+        static constexpr const char* kEosTag = "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+
+        auto with_gen = ChatTemplateEngine::render(meta, msgs, {}, {}, "", true);
+        REQUIRE(with_gen.ok());
+        REQUIRE(with_gen.value().template_used == "deepseek");
+        REQUIRE(with_gen.value().add_bos);
+        REQUIRE(with_gen.value().prompt ==
+                std::string("System rule.\n") + kUserTag + "Hi" + kAsstTag + "Hello" + kEosTag + kUserTag + "Next" + kAsstTag);
+
+        auto no_gen = ChatTemplateEngine::render(meta, msgs, {}, {}, "", false);
+        REQUIRE(no_gen.ok());
+        REQUIRE(no_gen.value().prompt ==
+                std::string("System rule.\n") + kUserTag + "Hi" + kAsstTag + "Hello" + kEosTag + kUserTag + "Next");
+    }
+
+    SECTION("Modern family detection and explicit overrides (qwen35, llama4, gemma4, ministral, deepseek, phi)") {
+        auto check_family = [](const std::string& id, const std::string& arch, const std::string& expected_fam, const std::string& override_name) {
+            ModelMetadata m;
+            m.id = id;
+            m.architecture = arch;
+            REQUIRE(ChatTemplateEngine::detect_template_family(m) == expected_fam);
+            const std::vector<Message> msgs = {{Role::User, "Ping", {}, {}, {}, {}}};
+            auto r_auto = ChatTemplateEngine::render(m, msgs, {}, {}, "", true);
+            REQUIRE(r_auto.ok());
+            auto r_ov = ChatTemplateEngine::render(m, msgs, {}, {}, override_name, true);
+            REQUIRE(r_ov.ok());
+            REQUIRE(r_ov.value().policy == TemplateSelectionPolicy::ExplicitOverride);
+        };
+        check_family("qwen3.5-9b", "qwen35", "chatml", "qwen35");
+        check_family("llama-4-scout", "llama4", "llama3", "llama4");
+        check_family("gemma-4-26b", "gemma4", "gemma", "gemma4");
+        check_family("ministral-3b", "ministral", "mistral", "ministral");
+        check_family("deepseek-v3", "deepseek", "deepseek", "deepseek");
+        check_family("phi-4-mini", "phi4", "chatml", "phi4");
+    }
+}
+
+TEST_CASE("ToolCallParser JSON Schema validation and GBNF compilation", "[unit][tools][gbnf]") {
+    SECTION("Strict schema validation rejects malformed, non-object, bad type, empty enum, bad required, unresolved/cyclic $ref") {
+        const std::vector<std::string> invalid_schemas = {
+            "{not json",
+            "[]",
+            "\"string\"",
+            R"({"type":42})",
+            R"({"type":"bogus"})",
+            R"({"type":"string","enum":[]})",
+            R"({"type":"object","required":"a"})",
+            R"({"type":"object","required":[123]})",
+            R"({"$ref":"#/$defs/Missing"})",
+            R"({"$ref":"https://example.com/schema.json"})",
+            R"({"$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}},"$ref":"#/$defs/A"})",
+            R"({"type":"object","properties":"nope"})",
+            R"({"type":"array","items":123})"
+        };
+        for (const auto& s : invalid_schemas) {
+            auto vr = ToolCallParser::validate_json_schema(s);
+            INFO("Schema should fail validation: " << s);
+            REQUIRE_FALSE(vr.ok());
+            REQUIRE(vr.error().code == ErrorCode::InvalidArgument);
+
+            auto gr = ToolCallParser::json_schema_to_gbnf(s);
+            INFO("Schema should fail GBNF compilation: " << s);
+            REQUIRE_FALSE(gr.ok());
+            REQUIRE(gr.error().code == ErrorCode::InvalidArgument);
+        }
+        auto unsat_gr = ToolCallParser::json_schema_to_gbnf(
+            R"({"type":"object","properties":{},"required":["missing"],"additionalProperties":false})");
+        REQUIRE_FALSE(unsat_gr.ok());
+        REQUIRE(unsat_gr.error().code == ErrorCode::InvalidArgument);
+    }
+
+    SECTION("Required + optional property comma sequencing and optional-only tail rules") {
+        auto mixed = ToolCallParser::json_schema_to_gbnf(
+            R"({"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"tag":{"type":"string"},"flag":{"type":"boolean"}},"required":["id","name"],"additionalProperties":false})");
+        REQUIRE(mixed.ok());
+        // Required properties appear unconditionally with comma separator; optional properties use ("," ws ...)?
+        REQUIRE(mixed.value().find("\\\"id\\\"") != std::string::npos);
+        REQUIRE(mixed.value().find("\\\"name\\\"") != std::string::npos);
+        REQUIRE(mixed.value().find("(\",\" ws \"\\\"flag\\\"\"") != std::string::npos);
+        REQUIRE(mixed.value().find("(\",\" ws \"\\\"tag\\\"\"") != std::string::npos);
+
+        auto opt_only = ToolCallParser::json_schema_to_gbnf(
+            R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"boolean"},"c":{"type":"string"}},"additionalProperties":false})");
+        REQUIRE(opt_only.ok());
+        // Optional-only properties emit comma-safe tail helper rules (-t1, -t2)
+        REQUIRE(opt_only.value().find("-t1 ::=") != std::string::npos);
+        REQUIRE(opt_only.value().find("-t2 ::=") != std::string::npos);
+    }
+
+    SECTION("Empty properties + additionalProperties:false, const, anyOf/oneOf, $defs/$ref, strict_json_object_gbnf") {
+        auto empty_strict = ToolCallParser::json_schema_to_gbnf(
+            R"({"type":"object","properties":{},"additionalProperties":false})");
+        REQUIRE(empty_strict.ok());
+        REQUIRE(empty_strict.value().find("\"{\" ws \"}\" ws") != std::string::npos);
+
+        auto rich = ToolCallParser::json_schema_to_gbnf(R"({
+            "$defs": {
+                "Status": {"type": "string", "enum": ["ok", "fail"]},
+                "Code": {"oneOf": [{"const": 200}, {"const": 400}]}
+            },
+            "type": "object",
+            "properties": {
+                "kind": {"const": "report"},
+                "status": {"$ref": "#/$defs/Status"},
+                "code": {"$ref": "#/$defs/Code"},
+                "payload": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+            },
+            "required": ["kind", "status", "code"],
+            "additionalProperties": false
+        })");
+        REQUIRE(rich.ok());
+        REQUIRE(rich.value().find("root ::=") != std::string::npos);
+        REQUIRE(rich.value().find("\\\"report\\\"") != std::string::npos);
+        REQUIRE(rich.value().find("\\\"ok\\\"") != std::string::npos);
+        REQUIRE(rich.value().find("200") != std::string::npos);
+        REQUIRE(rich.value().find("json-null") != std::string::npos);
+
+        auto strict_obj = ToolCallParser::strict_json_object_gbnf();
+        REQUIRE(strict_obj.find("root ::= ws json-object") != std::string::npos);
+        REQUIRE(strict_obj.find("json-object  ::=") != std::string::npos);
+    }
+}

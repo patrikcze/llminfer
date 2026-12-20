@@ -85,6 +85,7 @@ struct CommonCliOpts {
     std::string kv_type_v = "f16";
     std::string flash_attention = "auto";
     std::string overflow_policy = "reject";
+    std::string prefix_cache;
     bool no_mmap = false;
     bool mlock = false;
     bool allow_context_shift = false;
@@ -123,6 +124,7 @@ void add_model_cli_options(CLI::App* sub, CommonCliOpts& o) {
     sub->add_option("--kv-type-v", o.kv_type_v, "KV cache V quantization (f32, f16, bf16, q8_0, q4_0)");
     sub->add_option("--flash-attn", o.flash_attention, "Flash Attention mode: auto, on, off");
     sub->add_option("--overflow-policy", o.overflow_policy, "Context overflow policy: reject, truncate, shift");
+    sub->add_option("--prefix-cache", o.prefix_cache, "Prefix KV cache policy: off, session");
     sub->add_flag("--no-mmap", o.no_mmap, "Disable memory-mapped model loading");
     sub->add_flag("--mlock", o.mlock, "Lock model weights in RAM");
     sub->add_flag("--context-shift", o.allow_context_shift, "Allow KV context shifting when supported");
@@ -190,6 +192,11 @@ Result<AppConfig> build_effective_config(const CLI::App* sub, const CommonCliOpt
         auto op = parse_overflow_policy(o.overflow_policy);
         if (!op.ok()) return op.error();
         cfg.model.overflow_policy = op.value();
+    }
+    if (sub && sub->count("--prefix-cache") > 0) {
+        auto pcp = parse_prefix_cache_policy(o.prefix_cache);
+        if (!pcp.ok()) return pcp.error();
+        cfg.model.prefix_cache_policy = pcp.value();
     }
     if (o.no_mmap) cfg.model.use_mmap = false;
     if (o.mlock) cfg.model.use_mlock = true;
@@ -481,6 +488,7 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
     req.expose_reasoning = o.show_reasoning;
     req.is_raw_completion = o.raw_mode;
     req.session_boundary_id = "cli-run";
+    req.prefix_cache_policy = o.prefix_cache.empty() ? PrefixCachePolicy::Off : cfg.model.prefix_cache_policy;
 
     if (o.raw_mode) {
         req.raw_prompt = prompt;
@@ -768,6 +776,7 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
         req.stream = true;
         req.expose_reasoning = o.show_reasoning;
         req.session_boundary_id = boundary_id;
+        req.prefix_cache_policy = o.prefix_cache.empty() ? PrefixCachePolicy::SessionScoped : cfg.model.prefix_cache_policy;
 
         g_sigint_received.store(false);
         g_active_cancel_flag.store(req.cancel.raw(), std::memory_order_release);
@@ -897,6 +906,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         req.raw_prompt = prompt;
         req.sampling = sp;
         req.sampling.max_tokens = std::min<int32_t>(16, sp.max_tokens);
+        req.prefix_cache_policy = PrefixCachePolicy::Off;
         auto r = rt.generate(req);
         if (!r.ok()) {
             std::cerr << "Warmup failed: " << r.error().format() << "\n";
@@ -915,6 +925,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         req.is_raw_completion = true;
         req.raw_prompt = prompt;
         req.sampling = sp;
+        req.prefix_cache_policy = PrefixCachePolicy::Off;
         auto r = rt.generate(req);
         if (!r.ok()) {
             std::cerr << "Benchmark run " << (i + 1) << " failed: " << r.error().format() << "\n";
@@ -930,24 +941,110 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         runs.push_back(std::move(r.value()));
     }
 
-    // Optional cached-prefix benchmark separating full prefill from warm KV reuse
-    std::optional<GenerationResult> cached_run;
+    // Optional cached-prefix benchmark: reproducible cold-vs-warm comparison on the exact same full prompt
+    struct CachedPrefixBenchReport {
+        double cold_ttft_ms = 0.0;
+        MetricStats warm_ttft_stats{};
+        double ttft_speedup_ratio = 0.0;
+        uint32_t cold_cached_tokens = 0;
+        uint32_t warm_cached_tokens = 0;
+        bool token_id_parity = false;
+        uint32_t prompt_tokens = 0;
+        uint32_t gen_tokens = 0;
+    };
+    std::optional<CachedPrefixBenchReport> cached_report;
     if (cached_prefix_bench) {
+        std::string prefix_prompt = prompt;
+        while (prefix_prompt.size() > 1 && prefix_prompt.back() == ' ') {
+            prefix_prompt.pop_back();
+        }
+        const std::string full_prompt = prefix_prompt + " Continuation benchmark suffix.";
+        SamplingParams sp_bench = sp;
+        sp_bench.temperature = 0.0f;
+        if (!sp_bench.seed.has_value()) {
+            sp_bench.seed = 42U;
+        }
+
+        // Cold run on the exact full prompt with prefix cache disabled
         rt.reset_session_context();
-        GenerationRequest seed_req;
-        seed_req.is_raw_completion = true;
-        seed_req.raw_prompt = prompt;
-        seed_req.sampling = sp;
-        seed_req.sampling.max_tokens = 4;
-        seed_req.session_boundary_id = "bench-cache-boundary";
-        if (auto r_seed = rt.generate(seed_req); r_seed.ok()) {
-            GenerationRequest follow_req = seed_req;
-            follow_req.raw_prompt = prompt + " Continuation benchmark suffix.";
-            follow_req.sampling = sp;
-            if (auto r_cached = rt.generate(follow_req); r_cached.ok()) {
-                cached_run = std::move(r_cached.value());
+        GenerationRequest cold_req;
+        cold_req.is_raw_completion = true;
+        cold_req.raw_prompt = full_prompt;
+        cold_req.sampling = sp_bench;
+        cold_req.prefix_cache_policy = PrefixCachePolicy::Off;
+        auto r_cold = rt.generate(cold_req);
+        if (!r_cold.ok()) {
+            std::cerr << "Cached-prefix cold run failed: " << r_cold.error().format() << "\n";
+            return 1;
+        }
+
+        const std::string cache_boundary = "bench-cache-boundary";
+        auto run_warm_once = [&](GenerationResult& out_res) -> bool {
+            GenerationRequest seed_req;
+            seed_req.is_raw_completion = true;
+            seed_req.raw_prompt = prefix_prompt;
+            seed_req.sampling = sp_bench;
+            seed_req.sampling.max_tokens = 1;
+            seed_req.session_boundary_id = cache_boundary;
+            seed_req.prefix_cache_policy = PrefixCachePolicy::SessionScoped;
+            auto r_seed = rt.generate(seed_req);
+            if (!r_seed.ok()) {
+                std::cerr << "Cached-prefix seed run failed: " << r_seed.error().format() << "\n";
+                return false;
+            }
+
+            GenerationRequest follow_req;
+            follow_req.is_raw_completion = true;
+            follow_req.raw_prompt = full_prompt;
+            follow_req.sampling = sp_bench;
+            follow_req.session_boundary_id = cache_boundary;
+            follow_req.prefix_cache_policy = PrefixCachePolicy::SessionScoped;
+            auto r_warm = rt.generate(follow_req);
+            if (!r_warm.ok()) {
+                std::cerr << "Cached-prefix warm run failed: " << r_warm.error().format() << "\n";
+                return false;
+            }
+            out_res = std::move(r_warm.value());
+            return true;
+        };
+
+        rt.reset_session_context();
+        for (uint32_t w = 0; w < warmup; ++w) {
+            GenerationResult warm_warmup_res;
+            if (!run_warm_once(warm_warmup_res)) return 1;
+        }
+
+        std::vector<double> warm_ttft_vals;
+        warm_ttft_vals.reserve(repeats);
+        const auto& cold_ids = r_cold.value().completion_token_ids;
+        bool parity = (repeats > 0) && (gen_len == 0 || !cold_ids.empty());
+        uint32_t warm_cached_tokens = 0;
+        for (uint32_t i = 0; i < repeats; ++i) {
+            GenerationResult warm_res;
+            if (!run_warm_once(warm_res)) return 1;
+            warm_ttft_vals.push_back(warm_res.metrics.ttft_ms);
+            if (i == 0) {
+                warm_cached_tokens = warm_res.usage.cached_tokens;
+            } else {
+                warm_cached_tokens = std::min(warm_cached_tokens, warm_res.usage.cached_tokens);
+            }
+            if (warm_res.completion_token_ids != cold_ids) {
+                parity = false;
             }
         }
+
+        CachedPrefixBenchReport rep;
+        rep.cold_ttft_ms = r_cold.value().metrics.ttft_ms;
+        rep.warm_ttft_stats = compute_stats(warm_ttft_vals);
+        rep.ttft_speedup_ratio = (rep.warm_ttft_stats.median > 0.0)
+                                     ? (rep.cold_ttft_ms / rep.warm_ttft_stats.median)
+                                     : 0.0;
+        rep.cold_cached_tokens = r_cold.value().usage.cached_tokens;
+        rep.warm_cached_tokens = warm_cached_tokens;
+        rep.token_id_parity = parity;
+        rep.prompt_tokens = r_cold.value().usage.prompt_tokens;
+        rep.gen_tokens = r_cold.value().usage.completion_tokens;
+        cached_report = std::move(rep);
     }
 
     const MetricStats pp_stats = compute_stats(pp_vals);
@@ -1021,14 +1118,22 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
             }},
             {"runs", run_arr}
         };
-        if (cached_run.has_value()) {
+        if (cached_report.has_value()) {
             j["cached_prefix_run"] = {
-                {"prompt_tokens", cached_run->usage.prompt_tokens},
-                {"cached_tokens", cached_run->usage.cached_tokens},
-                {"prefix_cache_reused", cached_run->metrics.prefix_cache_reused},
-                {"ttft_ms", cached_run->metrics.ttft_ms},
-                {"prompt_eval_ms", cached_run->metrics.prompt_eval_ms},
-                {"gen_tok_per_sec", cached_run->metrics.gen_tok_per_sec}
+                {"cold_ttft_ms", cached_report->cold_ttft_ms},
+                {"warm_ttft_ms", cached_report->warm_ttft_stats.median},
+                {"warm_ttft_stats", {
+                    {"min_ms", cached_report->warm_ttft_stats.min},
+                    {"median_ms", cached_report->warm_ttft_stats.median},
+                    {"p95_ms", cached_report->warm_ttft_stats.p95},
+                    {"max_ms", cached_report->warm_ttft_stats.max}
+                }},
+                {"ttft_speedup_ratio", cached_report->ttft_speedup_ratio},
+                {"cold_cached_tokens", cached_report->cold_cached_tokens},
+                {"warm_cached_tokens", cached_report->warm_cached_tokens},
+                {"token_id_parity", cached_report->token_id_parity},
+                {"prompt_tokens", cached_report->prompt_tokens},
+                {"gen_tokens", cached_report->gen_tokens}
             };
         }
         std::cout << j.dump(2) << "\n";
@@ -1051,10 +1156,12 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
                   << "TTFT:            mean=" << ttft_stats.mean << " median=" << ttft_stats.median
                   << " p95=" << ttft_stats.p95 << " ms\n"
                   << "Peak RSS:        " << format_bytes(peak_rss) << "\n";
-        if (cached_run.has_value()) {
-            std::cout << "Cached Prefix:   reused=" << cached_run->usage.cached_tokens << "/"
-                      << cached_run->usage.prompt_tokens << " tokens | TTFT=" << cached_run->metrics.ttft_ms
-                      << " ms | Gen=" << cached_run->metrics.gen_tok_per_sec << " tok/s\n";
+        if (cached_report.has_value()) {
+            std::cout << "Cached Prefix:   reused=" << cached_report->warm_cached_tokens << "/"
+                      << cached_report->prompt_tokens << " tokens | cold_ttft=" << cached_report->cold_ttft_ms
+                      << " ms | warm_ttft=" << cached_report->warm_ttft_stats.median
+                      << " ms | speedup=" << cached_report->ttft_speedup_ratio
+                      << "x | parity=" << (cached_report->token_id_parity ? "true" : "false") << "\n";
         }
     }
     return 0;

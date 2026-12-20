@@ -26,6 +26,16 @@ static inline llminfer_status_t c_generate_bridge(
     llminfer_error_t** out_err) {
     return llminfer_generate(rt, opts, cancel, c_event_trampoline, user_data, out_res, out_err);
 }
+
+static inline llminfer_status_t c_generate_ex_bridge(
+    llminfer_runtime_t* rt,
+    const llminfer_generate_v2_options_t* opts,
+    llminfer_cancel_token_t* cancel,
+    void* user_data,
+    llminfer_generation_result_t** out_res,
+    llminfer_error_t** out_err) {
+    return llminfer_generate_ex(rt, opts, cancel, c_event_trampoline, user_data, out_res, out_err);
+}
 */
 import "C"
 
@@ -80,6 +90,7 @@ func main() {
 	gpuLayers := flag.Int("gpu-layers", 0, "GPU layers (-1 = all, 0 = CPU)")
 	maxTokens := flag.Int("max-tokens", 24, "Max tokens to generate")
 	testCancel := flag.Bool("test-cancel", true, "Run mid-generation cancellation + recovery check")
+	testV2 := flag.Bool("test-v2", true, "Exercise v2 C ABI options, count_tokens_json, and prefix cache accessors")
 	flag.Parse()
 
 	if *modelPath == "" {
@@ -169,5 +180,51 @@ func main() {
 		checkErr(C.c_generate_bridge(rt, &gopts, nil, unsafe.Pointer(rh), &res, &cerr), cerr, "recovery generate")
 		fmt.Printf("\n[go-cgo] Recovery OK (%d tokens)\n", uint32(C.llminfer_result_completion_tokens(res)))
 		C.llminfer_result_free(res)
+	}
+
+	// 3. Additive v2 C ABI: count_tokens_json, generate_ex (prefix cache + json_schema), and cache accessors
+	if *testV2 {
+		cMsgs := C.CString(`[{"role":"user","content":"Praha je hlavni mesto Ceske republiky."}]`)
+		defer C.free(unsafe.Pointer(cMsgs))
+		var tokCount C.uint32_t
+		checkErr(C.llminfer_runtime_count_tokens_json(rt, cMsgs, nil, &tokCount, &cerr), cerr, "count_tokens_json")
+		fmt.Printf("[go-cgo] count_tokens_json: %d tokens\n", uint32(tokCount))
+
+		checkErr(C.llminfer_session_reset(rt, &cerr), cerr, "session_reset")
+
+		cSeed := C.CString("Praha je hlavni a soucasne nejvetsi mesto Ceske republiky.")
+		defer C.free(unsafe.Pointer(cSeed))
+		cFollow := C.CString("Praha je hlavni a soucasne nejvetsi mesto Ceske republiky. Lezi na Vltave.")
+		defer C.free(unsafe.Pointer(cFollow))
+		cV2Boundary := C.CString("go-cgo-v2-cache")
+		defer C.free(unsafe.Pointer(cV2Boundary))
+
+		v2 := C.llminfer_generate_v2_options_default()
+		v2.prompt_utf8 = cSeed
+		v2.is_raw_completion = C.bool(true)
+		v2.session_boundary_id = cV2Boundary
+		v2.prefix_cache_policy = C.LLMINFER_PREFIX_CACHE_SESSION_SCOPED
+		v2.max_tokens = 4
+		v2.temperature = 0.0
+
+		var rSeed *C.llminfer_generation_result_t
+		checkErr(C.llminfer_generate_ex(rt, &v2, nil, nil, nil, &rSeed, &cerr), cerr, "generate_ex seed")
+		C.llminfer_result_free(rSeed)
+
+		v2.prompt_utf8 = cFollow
+		var rWarm *C.llminfer_generation_result_t
+		warmHandler := &streamHandler{}
+		wh := cgo.NewHandle(warmHandler)
+		defer wh.Delete()
+		fmt.Print("[go-cgo] v2 warm stream: ")
+		checkErr(C.c_generate_ex_bridge(rt, &v2, nil, unsafe.Pointer(wh), &rWarm, &cerr), cerr, "generate_ex warm")
+		fmt.Printf("\n[go-cgo] v2 cache: cached_tokens=%d reused=%v\n",
+			uint32(C.llminfer_result_cached_tokens(rWarm)),
+			bool(C.llminfer_result_prefix_cache_reused(rWarm)))
+		if !bool(C.llminfer_result_prefix_cache_reused(rWarm)) || uint32(C.llminfer_result_cached_tokens(rWarm)) == 0 {
+			fmt.Fprintln(os.Stderr, "[go-cgo] expected v2 prefix cache reuse on warm continuation")
+			os.Exit(1)
+		}
+		C.llminfer_result_free(rWarm)
 	}
 }
