@@ -52,7 +52,7 @@ std::string find_worker_binary(const std::string& explicit_path) {
         return {};
     }
 
-    // Look next to the currently running `llminfer` binary first (trusted controlled location)
+    // Only accept binaries located relative to the installed executable (never arbitrary CWD).
     char exe_buf[4096];
     uint32_t sz = sizeof(exe_buf);
     if (_NSGetExecutablePath(exe_buf, &sz) == 0) {
@@ -71,17 +71,34 @@ std::string find_worker_binary(const std::string& explicit_path) {
             }
         }
     }
+    return {};
+}
 
-    // Fallback to workspace-local release build if running from source tree
-    for (const char* rel : {"workers/mlx/.build/xcode/Build/Products/Release/llminfer-mlx-worker",
-                            "workers/mlx/.build/release/llminfer-mlx-worker",
-                            "workers/mlx/.build/debug/llminfer-mlx-worker"}) {
-        fs::path p(rel);
-        if (fs::exists(p, ec) && fs::is_regular_file(p, ec) && access(p.c_str(), X_OK) == 0) {
-            return fs::weakly_canonical(p, ec).string();
+std::vector<std::string> build_minimal_worker_env() {
+    std::vector<std::string> env;
+    constexpr const char* kAllowedKeys[] = {
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "MLX_CACHE_DIR"
+    };
+    for (const char* key : kAllowedKeys) {
+        if (const char* val = std::getenv(key); val != nullptr) {
+            env.push_back(std::string(key) + "=" + val);
         }
     }
-    return {};
+    if (env.empty()) {
+        env.emplace_back("PATH=/usr/bin:/bin");
+    }
+    return env;
+}
+
+void set_nonblocking_and_nosigpipe(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#if defined(F_SETNOSIGPIPE)
+    fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
 }
 
 class PipeIpcClient {
@@ -117,9 +134,17 @@ public:
             return Error::make(ErrorCode::IpcError, "Failed to create private IPC pipes for MLX worker");
         }
 
-        // Prevent fd leaks into unrelated child processes
-        fcntl(parent_to_child[1], F_SETFD, FD_CLOEXEC);
-        fcntl(child_to_parent[0], F_SETFD, FD_CLOEXEC);
+        // Prevent fd leaks, avoid SIGPIPE, and use non-blocking deadline-aware I/O
+        set_nonblocking_and_nosigpipe(parent_to_child[1]);
+        set_nonblocking_and_nosigpipe(child_to_parent[0]);
+
+        std::vector<std::string> child_env_storage = build_minimal_worker_env();
+        std::vector<char*> child_envp;
+        child_envp.reserve(child_env_storage.size() + 1);
+        for (auto& kv : child_env_storage) {
+            child_envp.push_back(kv.data());
+        }
+        child_envp.push_back(nullptr);
 
         pid_t pid = fork();
         if (pid < 0) {
@@ -136,25 +161,27 @@ public:
             close(child_to_parent[0]); close(child_to_parent[1]);
 
             const char* argv[] = {worker_path_.c_str(), "--ipc-stdio", nullptr};
-            execv(worker_path_.c_str(), const_cast<char* const*>(argv));
+            execve(worker_path_.c_str(), const_cast<char* const*>(argv), child_envp.data());
             _exit(127);
         }
 
         // Parent process
         close(parent_to_child[0]);
         close(child_to_parent[1]);
+        rx_state_.reset();
         pid_.store(pid, std::memory_order_release);
         tx_fd_ = parent_to_child[1];
         rx_fd_ = child_to_parent[0];
         epoch_.fetch_add(1, std::memory_order_acq_rel);
 
         // Perform hello handshake with startup timeout
+        const uint64_t hello_id = next_req_id();
         nlohmann::json hello = {
             {"op", "hello"},
-            {"request_id", next_req_id()},
+            {"request_id", hello_id},
             {"protocol_version", kMlxIpcProtocolVersion}
         };
-        auto send_r = send_frame_locked(hello);
+        auto send_r = send_frame_locked(hello, kStartupTimeoutMs);
         if (!send_r.ok()) {
             stop_locked();
             return send_r.error();
@@ -166,7 +193,9 @@ public:
                                "MLX worker failed startup handshake", recv_r.error().format());
         }
         const auto& ack = recv_r.value();
-        if (ack.value("op", "") != "hello_ack" ||
+        if (!ack.contains("request_id") || !ack["request_id"].is_number_unsigned() ||
+            ack["request_id"].get<uint64_t>() != hello_id ||
+            ack.value("op", "") != "hello_ack" ||
             ack.value("protocol_version", 0) != kMlxIpcProtocolVersion) {
             stop_locked();
             return Error::make(ErrorCode::IpcError,
@@ -187,22 +216,24 @@ public:
             return Error::make(ErrorCode::WorkerCrashed, "MLX worker is not running");
         }
         const uint64_t req_id = req.value("request_id", 0ULL);
-        auto sr = send_frame_locked(req);
+        auto sr = send_frame_locked(req, std::min(timeout_ms, kControlTimeoutMs));
         if (!sr.ok()) {
             stop_locked();
             return sr.error();
         }
         auto rr = recv_frame_locked(timeout_ms);
         if (!rr.ok()) {
-            if (rr.error().code == ErrorCode::WorkerCrashed || rr.error().code == ErrorCode::IpcError) {
-                stop_locked();
-            }
+            // Always tear down on timeout, crash, or protocol error so an ambiguously
+            // synchronized connection is never reused.
+            stop_locked();
             return rr.error();
         }
         const auto& resp = rr.value();
-        if (req_id != 0 && resp.contains("request_id") && resp.value("request_id", 0ULL) != req_id) {
+        if (req_id != 0 &&
+            (!resp.contains("request_id") || !resp["request_id"].is_number_unsigned() ||
+             resp["request_id"].get<uint64_t>() != req_id)) {
             stop_locked();
-            return Error::make(ErrorCode::IpcError, "MLX IPC response request_id correlation mismatch");
+            return Error::make(ErrorCode::IpcError, "MLX IPC response request_id correlation missing or mismatched");
         }
         if (resp.value("op", "") == "error") {
             return Error::make(
@@ -224,7 +255,15 @@ public:
             return Error::make(ErrorCode::WorkerCrashed, "MLX worker is not running");
         }
         const uint64_t req_id = req.value("request_id", 0ULL);
-        auto sr = send_frame_locked(req);
+        int send_timeout_ms = kControlTimeoutMs;
+        if (deadline.has_value()) {
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - Clock::now()).count();
+            if (rem <= 0) {
+                return Error::make(ErrorCode::InferenceTimeout, "MLX inference deadline exceeded before dispatch");
+            }
+            send_timeout_ms = static_cast<int>(std::min<int64_t>(send_timeout_ms, rem));
+        }
+        auto sr = send_frame_locked(req, send_timeout_ms);
         if (!sr.ok()) {
             stop_locked();
             return sr.error();
@@ -237,9 +276,14 @@ public:
         auto dispatch_cancel = [&]() {
             if (!cancel_sent) {
                 nlohmann::json cancel_msg = {{"op", "cancel"}, {"request_id", req_id}};
-                send_frame_locked(cancel_msg);
+                auto cr = send_frame_locked(cancel_msg, 500);
+                if (!cr.ok()) {
+                    // Best-effort cancel write failed; force clean termination on next check.
+                    cancel_grace_deadline = Clock::now();
+                } else {
+                    cancel_grace_deadline = Clock::now() + std::chrono::milliseconds(3000);
+                }
                 cancel_sent = true;
-                cancel_grace_deadline = Clock::now() + std::chrono::milliseconds(3000);
             }
         };
 
@@ -276,9 +320,11 @@ public:
                 return rr.error();
             }
             const auto& msg = rr.value();
-            if (req_id != 0 && msg.contains("request_id") && msg.value("request_id", 0ULL) != req_id) {
+            if (req_id != 0 &&
+                (!msg.contains("request_id") || !msg["request_id"].is_number_unsigned() ||
+                 msg["request_id"].get<uint64_t>() != req_id)) {
                 stop_locked();
-                return Error::make(ErrorCode::IpcError, "MLX IPC streaming frame request_id correlation mismatch");
+                return Error::make(ErrorCode::IpcError, "MLX IPC streaming frame request_id correlation missing or mismatched");
             }
             const std::string op = msg.value("op", "");
             if (op == "token" || op == "delta") {
@@ -313,12 +359,43 @@ public:
     }
 
 private:
-    Result<void> write_all(int fd, const uint8_t* data, size_t len) {
+    struct RxState {
+        uint8_t header[4]{};
+        size_t header_got = 0;
+        uint32_t payload_len = 0;
+        std::string payload;
+        size_t payload_got = 0;
+
+        void reset() {
+            header_got = 0;
+            payload_len = 0;
+            payload.clear();
+            payload_got = 0;
+        }
+    };
+
+    Result<void> write_all(int fd, const uint8_t* data, size_t len, Clock::time_point deadline) {
         size_t sent = 0;
         while (sent < len) {
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            if (rem <= 0) {
+                return Error::make(ErrorCode::Timeout, "Timed out writing IPC frame to MLX worker");
+            }
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            int pr = poll(&pfd, 1, static_cast<int>(rem));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return Error::make(ErrorCode::IpcError, "poll() error writing MLX worker pipe");
+            }
+            if (pr == 0) {
+                return Error::make(ErrorCode::Timeout, "Timed out writing IPC frame to MLX worker");
+            }
             ssize_t n = write(fd, data + sent, len - sent);
             if (n < 0) {
                 if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 return Error::make(ErrorCode::WorkerCrashed, "Broken pipe writing to MLX worker");
             }
             if (n == 0) return Error::make(ErrorCode::WorkerCrashed, "EOF writing to MLX worker");
@@ -327,9 +404,7 @@ private:
         return Result<void>::success();
     }
 
-    Result<void> read_exact(int fd, uint8_t* buf, size_t len, int timeout_ms) {
-        size_t got = 0;
-        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    Result<void> read_some_until(int fd, uint8_t* buf, size_t len, size_t& got, Clock::time_point deadline) {
         while (got < len) {
             auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
             if (rem <= 0) {
@@ -349,6 +424,7 @@ private:
             ssize_t n = read(fd, buf + got, len - got);
             if (n < 0) {
                 if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 return Error::make(ErrorCode::WorkerCrashed, "read() error on MLX worker pipe");
             }
             if (n == 0) {
@@ -359,31 +435,47 @@ private:
         return Result<void>::success();
     }
 
-    Result<void> send_frame_locked(const nlohmann::json& j) {
+    Result<void> send_frame_locked(const nlohmann::json& j, int timeout_ms = kControlTimeoutMs) {
         const std::string payload = j.dump();
         if (payload.size() > kMaxIpcFrameBytes) {
             return Error::make(ErrorCode::PayloadTooLarge, "IPC message exceeds 16 MiB limit");
         }
+        const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeout_ms, 1));
         uint32_t net_len = htonl(static_cast<uint32_t>(payload.size()));
-        auto r1 = write_all(tx_fd_, reinterpret_cast<const uint8_t*>(&net_len), 4);
+        auto r1 = write_all(tx_fd_, reinterpret_cast<const uint8_t*>(&net_len), 4, deadline);
         if (!r1.ok()) return r1;
-        return write_all(tx_fd_, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+        return write_all(tx_fd_, reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), deadline);
     }
 
     Result<nlohmann::json> recv_frame_locked(int timeout_ms) {
-        uint32_t net_len = 0;
-        auto r1 = read_exact(rx_fd_, reinterpret_cast<uint8_t*>(&net_len), 4, timeout_ms);
-        if (!r1.ok()) return r1.error();
-        const uint32_t len = ntohl(net_len);
-        if (len == 0 || len > kMaxIpcFrameBytes) {
-            return Error::make(ErrorCode::IpcError,
-                               "Invalid MLX IPC frame length: " + std::to_string(len));
+        const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeout_ms, 1));
+        if (rx_state_.header_got < 4) {
+            auto r1 = read_some_until(rx_fd_, rx_state_.header, 4, rx_state_.header_got, deadline);
+            if (!r1.ok()) return r1.error();
+            uint32_t net_len = 0;
+            std::memcpy(&net_len, rx_state_.header, 4);
+            const uint32_t len = ntohl(net_len);
+            if (len == 0 || len > kMaxIpcFrameBytes) {
+                rx_state_.reset();
+                return Error::make(ErrorCode::IpcError,
+                                   "Invalid MLX IPC frame length: " + std::to_string(len));
+            }
+            rx_state_.payload_len = len;
+            rx_state_.payload.assign(len, '\0');
+            rx_state_.payload_got = 0;
         }
-        std::string payload(len, '\0');
-        auto r2 = read_exact(rx_fd_, reinterpret_cast<uint8_t*>(payload.data()), len, std::max(timeout_ms, 5000));
+        auto r2 = read_some_until(
+            rx_fd_,
+            reinterpret_cast<uint8_t*>(rx_state_.payload.data()),
+            rx_state_.payload_len,
+            rx_state_.payload_got,
+            deadline);
         if (!r2.ok()) return r2.error();
+
+        std::string completed = std::move(rx_state_.payload);
+        rx_state_.reset();
         try {
-            return nlohmann::json::parse(payload);
+            return nlohmann::json::parse(completed);
         } catch (const std::exception& e) {
             return Error::make(ErrorCode::IpcError, "Malformed JSON frame from MLX worker", e.what());
         }
@@ -393,10 +485,11 @@ private:
         const pid_t cur_pid = pid_.load(std::memory_order_acquire);
         if (tx_fd_ >= 0 && cur_pid > 0) {
             nlohmann::json bye = {{"op", "shutdown"}, {"request_id", next_req_id()}};
-            send_frame_locked(bye);
+            (void)send_frame_locked(bye, 200);
         }
         if (tx_fd_ >= 0) { close(tx_fd_); tx_fd_ = -1; }
         if (rx_fd_ >= 0) { close(rx_fd_); rx_fd_ = -1; }
+        rx_state_.reset();
         if (cur_pid > 0) {
             int status = 0;
             bool exited = false;
@@ -428,6 +521,7 @@ private:
     std::atomic<uint64_t> epoch_{0};
     int tx_fd_ = -1;
     int rx_fd_ = -1;
+    RxState rx_state_;
     std::mutex io_mu_;
     std::atomic<uint64_t> req_seq_{1};
 };
