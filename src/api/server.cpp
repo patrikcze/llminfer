@@ -28,6 +28,7 @@
 
 #include "llminfer/logging.hpp"
 #include "llminfer/security.hpp"
+#include "api/ollama/ollama_adapter.hpp"
 #include "api/anthropic/anthropic_adapter.hpp"
 #include "api/openai/openai_adapter.hpp"
 
@@ -1467,6 +1468,206 @@ Result<void> ApiServer::start() {
                 queue->abort_consumer();
                 if (worker->joinable()) worker->join();
             });
+    });
+
+    // =========================================================================
+    // Ollama-Compatible REST API Endpoints (NDJSON streaming, security-hardened)
+    // =========================================================================
+    auto write_ollama_error = [](httplib::Response& res, const Error& err) {
+        res.status = err.http_status();
+        res.set_content(api::ollama::format_error(err).dump(), "application/json");
+    };
+
+    srv.Get("/api/version", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 200;
+        res.set_content(api::ollama::build_version().dump(), "application/json");
+    });
+
+    srv.Get("/api/tags", [this](const httplib::Request&, httplib::Response& res) {
+        res.status = 200;
+        res.set_content(api::ollama::build_tags(runtime_).dump(), "application/json");
+    });
+
+    srv.Get("/api/ps", [this](const httplib::Request&, httplib::Response& res) {
+        res.status = 200;
+        res.set_content(api::ollama::build_ps(runtime_).dump(), "application/json");
+    });
+
+    srv.Post("/api/show", [this, write_ollama_error](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_ollama_error(res, Error::make(ErrorCode::InvalidArgument, std::string("Invalid JSON: ") + e.what()));
+            return;
+        }
+        auto r = api::ollama::build_show(runtime_, body);
+        if (!r.ok()) {
+            write_ollama_error(res, r.error());
+            return;
+        }
+        res.status = 200;
+        res.set_content(r.value().dump(), "application/json");
+    });
+
+    // Explicitly reject remote model mutation endpoints (offline-safe policy)
+    auto reject_ollama_mutation = [write_ollama_error](const httplib::Request& req, httplib::Response& res) {
+        write_ollama_error(
+            res,
+            Error::make(ErrorCode::Forbidden,
+                        "Endpoint '" + req.path +
+                            "' is disabled for security; use the 'llminfer models pull' CLI explicitly"));
+    };
+    srv.Post("/api/pull", reject_ollama_mutation);
+    srv.Post("/api/create", reject_ollama_mutation);
+    srv.Post("/api/copy", reject_ollama_mutation);
+    srv.Post("/api/push", reject_ollama_mutation);
+    srv.Delete("/api/delete", reject_ollama_mutation);
+
+    // Ollama: POST /api/embed and /api/embeddings
+    auto handle_ollama_embed = [this, write_ollama_error](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_ollama_error(res, Error::make(ErrorCode::InvalidArgument, std::string("Invalid JSON: ") + e.what()));
+            return;
+        }
+        std::string model_id;
+        auto parsed = api::ollama::parse_embed_request(body, runtime_, model_id);
+        if (!parsed.ok()) {
+            write_ollama_error(res, parsed.error());
+            return;
+        }
+        CancelToken cancel_tok;
+        auto emb_res = runtime_.embed(parsed.value(), cancel_tok, model_id);
+        if (!emb_res.ok()) {
+            write_ollama_error(res, emb_res.error());
+            return;
+        }
+        res.status = 200;
+        res.set_content(api::ollama::format_embed_response(model_id, emb_res.value()).dump(), "application/json");
+    };
+    srv.Post("/api/embed", handle_ollama_embed);
+    srv.Post("/api/embeddings", handle_ollama_embed);
+
+    // Shared Ollama NDJSON streaming & sync handler for /api/chat and /api/generate
+    auto handle_ollama_generation = [this, write_ollama_error](
+                                        const httplib::Request& req,
+                                        httplib::Response& res,
+                                        bool is_chat) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            write_ollama_error(res, Error::make(ErrorCode::InvalidArgument, std::string("Invalid JSON: ") + e.what()));
+            return;
+        }
+        const auto cache_ctx = resolve_request_cache_boundary("api-ollama", req, config_.server);
+        auto parsed_res = is_chat
+                              ? api::ollama::parse_chat_request(body, runtime_, cache_ctx.boundary_id)
+                              : api::ollama::parse_generate_request(body, runtime_, cache_ctx.boundary_id);
+        if (!parsed_res.ok()) {
+            write_ollama_error(res, parsed_res.error());
+            return;
+        }
+        auto parsed = std::move(parsed_res.value());
+        parsed.gen_req.prefix_cache_policy = cache_ctx.policy;
+        if (parsed.keep_alive_seconds.has_value()) {
+            runtime_.set_model_keep_alive(parsed.gen_req.model, *parsed.keep_alive_seconds);
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(std::max<uint32_t>(1, config_.server.request_timeout_seconds));
+        parsed.gen_req.deadline = deadline;
+
+        if (!parsed.gen_req.stream) {
+            auto r = runtime_.generate(parsed.gen_req);
+            if (!r.ok()) {
+                write_ollama_error(res, r.error());
+                return;
+            }
+            const auto& out = r.value();
+            nlohmann::json j = is_chat
+                                   ? api::ollama::format_chat_chunk(parsed.gen_req.model, out.text, true, &out)
+                                   : api::ollama::format_generate_chunk(parsed.gen_req.model, out.text, true, &out);
+            res.status = 200;
+            res.set_content(j.dump(), "application/json");
+            return;
+        }
+
+        // NDJSON streaming (application/x-ndjson, one JSON object per line)
+        const std::string model_name = parsed.gen_req.model;
+        auto queue = std::make_shared<BoundedSseQueue>();
+        auto cancel_tok = parsed.gen_req.cancel;
+        auto gen_req_ptr = std::make_shared<GenerationRequest>(std::move(parsed.gen_req));
+
+        auto worker = std::make_shared<std::thread>(
+            [this, queue, cancel_tok, gen_req_ptr, model_name, is_chat]() {
+                try {
+                    auto r = runtime_.generate(*gen_req_ptr, [&](const GenerationEvent& ev) -> bool {
+                        if (queue->is_aborted() || cancel_tok.is_cancelled()) return false;
+                        if (ev.type == GenerationEventType::TextDelta && !ev.text.empty()) {
+                            nlohmann::json chunk = is_chat
+                                                       ? api::ollama::format_chat_chunk(model_name, ev.text, false, nullptr)
+                                                       : api::ollama::format_generate_chunk(model_name, ev.text, false, nullptr);
+                            if (!queue->push(chunk.dump() + "\n")) {
+                                cancel_tok.cancel(true);
+                                return false;
+                            }
+                        }
+                        return !queue->is_aborted();
+                    });
+                    if (r.ok() && !queue->is_aborted() && !cancel_tok.is_cancelled()) {
+                        const auto& out = r.value();
+                        nlohmann::json fin = is_chat
+                                                 ? api::ollama::format_chat_chunk(model_name, "", true, &out)
+                                                 : api::ollama::format_generate_chunk(model_name, "", true, &out);
+                        queue->push(fin.dump() + "\n");
+                    } else if (!r.ok() && !queue->is_aborted()) {
+                        queue->push(api::ollama::format_error(r.error()).dump() + "\n");
+                    }
+                } catch (const std::exception& e) {
+                    queue->push(nlohmann::json({{"error", std::string("Internal stream error: ") + e.what()}}).dump() + "\n");
+                } catch (...) {
+                    queue->push(nlohmann::json({{"error", "Unknown internal stream error"}}).dump() + "\n");
+                }
+                queue->finish();
+            });
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
+        res.set_chunked_content_provider(
+            "application/x-ndjson",
+            [queue, cancel_tok](size_t, httplib::DataSink& sink) -> bool {
+                std::string line;
+                const auto st = queue->pop(line);
+                if (st == BoundedSseQueue::PopStatus::Finished) {
+                    sink.done();
+                    return false;
+                }
+                if (st == BoundedSseQueue::PopStatus::Timeout) {
+                    // For NDJSON, do not inject invalid non-JSON lines; check client liveness on next pop
+                    return !cancel_tok.is_cancelled() && !queue->is_aborted();
+                }
+                if (!sink.write(line.data(), line.size())) {
+                    cancel_tok.cancel(true);
+                    queue->abort_consumer();
+                    return false;
+                }
+                return true;
+            },
+            [queue, cancel_tok, worker](bool ok) {
+                cancel_tok.cancel(!ok);
+                queue->abort_consumer();
+                if (worker->joinable()) worker->join();
+            });
+    };
+
+    srv.Post("/api/chat", [handle_ollama_generation](const httplib::Request& req, httplib::Response& res) {
+        handle_ollama_generation(req, res, true);
+    });
+    srv.Post("/api/generate", [handle_ollama_generation](const httplib::Request& req, httplib::Response& res) {
+        handle_ollama_generation(req, res, false);
     });
 
     int port = config_.server.port;

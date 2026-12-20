@@ -129,6 +129,7 @@ if(LLMINFER_BUILD_SERVER)
     add_library(llminfer_api STATIC
         src/api/openai/openai_adapter.cpp
         src/api/anthropic/anthropic_adapter.cpp
+        src/api/ollama/ollama_adapter.cpp
     )
     target_include_directories(llminfer_api
         PUBLIC

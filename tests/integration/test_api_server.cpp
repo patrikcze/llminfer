@@ -884,3 +884,163 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
     cdn_thr.join();
     fs::remove_all(tmp_root, ec);
 }
+
+TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tags/ps/show, auth, and mutation rejection",
+          "[integration][api][ollama]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
+        SKIP("No local GGUF test model found");
+    }
+
+    const fs::path key_file = fs::temp_directory_path() / "llminfer_ollama_test_key.txt";
+    const std::string api_key = "ollama-test-secret-key-0123456789";
+    {
+        std::ofstream ofs(key_file);
+        ofs << api_key << "\n";
+    }
+
+    AppConfig cfg;
+    cfg.model.path = model_path;
+    cfg.model.alias = "ollama-tiny";
+    cfg.model.gpu_layers = 0;
+    cfg.model.context_size = 512;
+    cfg.server.enabled = true;
+    cfg.server.host = "127.0.0.1";
+    cfg.server.port = 0;
+    cfg.server.rate_limit_rpm = 600;
+    cfg.server.rate_limit_burst = 100;
+    cfg.security.authentication = "required";
+    cfg.security.api_key_file = key_file.string();
+
+    InferenceRuntime rt(cfg);
+    REQUIRE(rt.load_model("ollama-tiny", cfg.to_load_options(), true).ok());
+    ApiServer srv(rt, cfg);
+    REQUIRE(srv.start_async().ok());
+
+    httplib::Client cli("127.0.0.1", srv.bound_port());
+    cli.set_read_timeout(30, 0);
+    httplib::Headers hdrs = {{"Authorization", "Bearer " + api_key}};
+
+    // 1. Auth enforced on Ollama endpoints
+    {
+        auto r = cli.Get("/api/tags");
+        REQUIRE(r);
+        REQUIRE(r->status == 401);
+    }
+
+    // 2. GET /api/version, /api/tags, /api/ps, POST /api/show
+    {
+        auto rv = cli.Get("/api/version", hdrs);
+        REQUIRE(rv);
+        REQUIRE(rv->status == 200);
+        auto jv = nlohmann::json::parse(rv->body);
+        REQUIRE(jv.contains("version"));
+
+        auto rt_tags = cli.Get("/api/tags", hdrs);
+        REQUIRE(rt_tags);
+        REQUIRE(rt_tags->status == 200);
+        auto jt = nlohmann::json::parse(rt_tags->body);
+        REQUIRE(jt["models"].is_array());
+        REQUIRE(jt["models"].size() >= 1);
+        REQUIRE(jt["models"][0]["name"] == "ollama-tiny");
+
+        auto rps = cli.Get("/api/ps", hdrs);
+        REQUIRE(rps);
+        REQUIRE(rps->status == 200);
+        auto jps = nlohmann::json::parse(rps->body);
+        REQUIRE(jps["models"].size() == 1);
+
+        auto rshow = cli.Post("/api/show", hdrs, R"({"model":"ollama-tiny"})", "application/json");
+        REQUIRE(rshow);
+        REQUIRE(rshow->status == 200);
+        auto jshow = nlohmann::json::parse(rshow->body);
+        REQUIRE(jshow["details"]["format"] == "gguf");
+    }
+
+    // 3. POST /api/chat non-streaming (stream: false)
+    {
+        auto r = cli.Post("/api/chat", hdrs,
+            R"({"model":"ollama-tiny","stream":false,"keep_alive":"2m","options":{"temperature":0,"num_predict":8},"messages":[{"role":"user","content":"Praha je"}]})",
+            "application/json");
+        REQUIRE(r);
+        REQUIRE(r->status == 200);
+        auto j = nlohmann::json::parse(r->body);
+        REQUIRE(j["done"] == true);
+        REQUIRE(j["message"]["role"] == "assistant");
+        REQUIRE_FALSE(j["message"]["content"].get<std::string>().empty());
+        REQUIRE(j["eval_count"].get<int>() > 0);
+        REQUIRE(j["total_duration"].get<int64_t>() > 0);
+    }
+
+    // 4. POST /api/chat NDJSON streaming (stream default = true, NO SSE data: framing)
+    {
+        auto r = cli.Post("/api/chat", hdrs,
+            R"({"model":"ollama-tiny","options":{"temperature":0,"num_predict":8},"messages":[{"role":"user","content":"Praha je"}]})",
+            "application/json");
+        REQUIRE(r);
+        REQUIRE(r->status == 200);
+        REQUIRE(r->get_header_value("Content-Type").find("application/x-ndjson") != std::string::npos);
+        REQUIRE(r->body.find("data:") == std::string::npos);
+
+        std::istringstream iss(r->body);
+        std::string line;
+        int lines = 0;
+        bool saw_done = false;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            auto j = nlohmann::json::parse(line);
+            REQUIRE(j["model"] == "ollama-tiny");
+            if (j["done"].get<bool>()) {
+                saw_done = true;
+                REQUIRE(j["eval_count"].get<int>() > 0);
+            }
+            ++lines;
+        }
+        REQUIRE(lines >= 2);
+        REQUIRE(saw_done);
+    }
+
+    // 5. POST /api/generate raw NDJSON streaming
+    {
+        auto r = cli.Post("/api/generate", hdrs,
+            R"({"model":"ollama-tiny","prompt":"Praha je","raw":true,"options":{"temperature":0,"num_predict":6}})",
+            "application/json");
+        REQUIRE(r);
+        REQUIRE(r->status == 200);
+        REQUIRE(r->get_header_value("Content-Type").find("application/x-ndjson") != std::string::npos);
+        std::istringstream iss(r->body);
+        std::string line;
+        bool saw_done = false;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            auto j = nlohmann::json::parse(line);
+            REQUIRE(j.contains("response"));
+            if (j["done"].get<bool>()) saw_done = true;
+        }
+        REQUIRE(saw_done);
+    }
+
+    // 6. Explicit rejection of remote mutation endpoints & filesystem path model IDs
+    {
+        auto rpull = cli.Post("/api/pull", hdrs, R"({"name":"llama3"})", "application/json");
+        REQUIRE(rpull);
+        REQUIRE(rpull->status == 403);
+
+        auto rdel = cli.Delete("/api/delete", hdrs);
+        REQUIRE(rdel);
+        REQUIRE(rdel->status == 403);
+
+        auto rpath = cli.Post("/api/chat", hdrs,
+            R"({"model":"/etc/passwd","stream":false,"messages":[{"role":"user","content":"hi"}]})",
+            "application/json");
+        REQUIRE(rpath);
+        REQUIRE(rpath->status == 403);
+    }
+
+    srv.stop();
+    std::error_code ec;
+    fs::remove(key_file, ec);
+}
