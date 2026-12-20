@@ -171,6 +171,9 @@ public:
 #if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
         , mtmd_context* mtmd_ctx = nullptr
 #endif
+        , llama_model* draft_model = nullptr
+        , std::unique_ptr<llama_context, ContextDeleter> draft_ctx = nullptr
+        , std::unique_ptr<llama_batch_ext, BatchExtDeleter> draft_batch = nullptr
         )
         : model_(model),
           vocab_(llama_model_get_vocab(model)),
@@ -182,6 +185,9 @@ public:
 #if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
           , mtmd_ctx_(mtmd_ctx)
 #endif
+          , draft_vocab_(draft_model ? llama_model_get_vocab(draft_model) : nullptr),
+          draft_ctx_(std::move(draft_ctx)),
+          draft_batch_(std::move(draft_batch))
     {}
 
     Result<std::vector<int32_t>> tokenize(
@@ -622,29 +628,22 @@ public:
         llama_pos cur_pos = prefill_end_pos;
 
         const auto t_gen_start = Clock::now();
-        for (uint32_t step = 0; step < effective_max_tokens; ++step) {
-            if (cancel.is_cancelled()) {
-                finish_reason = FinishReason::Cancelled;
-                break;
-            }
-            if (deadline_exceeded()) {
-                timed_out = true;
-                finish_reason = FinishReason::Error;
-                break;
-            }
+        bool speculative_active = false;
+        uint32_t spec_proposed_tokens = 0;
+        uint32_t spec_accepted_tokens = 0;
 
-            const llama_token tok = llama_sampler_sample(smpl.get(), ctx_.get(), -1);
+        // Shared token-emission helper (UTF-8 streaming, stop-sequence holdback, callback)
+        // Returns true if generation should continue, false if finished (EOG, stop, cancel).
+        auto emit_sampled_token = [&](llama_token tok) -> bool {
             if (!got_first_token) {
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_req_start).count();
                 got_first_token = true;
             }
-
             if (llama_vocab_is_eog(vocab_, tok)) {
                 finish_reason = FinishReason::Stop;
-                break;
+                return false;
             }
 
-            // Convert token to raw bytes; preserve semantic reasoning & tool-call control delimiters
             char piece_buf[256];
             int32_t n_piece = llama_token_to_piece(vocab_, tok, piece_buf, sizeof(piece_buf), 0, false);
             std::string raw_piece;
@@ -656,8 +655,6 @@ public:
             } else if (n_piece > 0) {
                 raw_piece.assign(piece_buf, static_cast<size_t>(n_piece));
             } else {
-                // Control token returned 0 bytes with special=false; inspect special representation
-                // and preserve known reasoning / tool-call delimiter tags.
                 int32_t sp_len = llama_token_to_piece(vocab_, tok, piece_buf, sizeof(piece_buf), 0, true);
                 if (sp_len > 0 && sp_len < static_cast<int32_t>(sizeof(piece_buf))) {
                     std::string_view sp(piece_buf, static_cast<size_t>(sp_len));
@@ -686,7 +683,6 @@ public:
             }
             pending_emit += decoded;
 
-            // Check stop sequences against pending_emit
             bool hit_stop = false;
             size_t earliest_pos = std::string::npos;
             for (const auto& stop : sampling.stop_sequences) {
@@ -698,7 +694,6 @@ public:
                     hit_stop = true;
                 }
             }
-
             if (hit_stop) {
                 std::string safe_chunk = pending_emit.substr(0, earliest_pos);
                 if (!safe_chunk.empty()) {
@@ -710,18 +705,16 @@ public:
                         if (!on_event(ev)) {
                             finish_reason = FinishReason::Cancelled;
                             pending_emit.clear();
-                            break;
+                            return false;
                         }
                     }
                 }
                 pending_emit.clear();
                 stopped_by_sequence = true;
                 finish_reason = FinishReason::Stop;
-                break;
+                return false;
             }
 
-            // Emit characters guaranteed not to be part of a partial stop sequence
-            // and never split a multi-byte UTF-8 code point at the holdback boundary.
             const size_t holdback = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
             if (pending_emit.size() > holdback) {
                 size_t emit_len = pending_emit.size() - holdback;
@@ -740,59 +733,287 @@ public:
                         if (!on_event(ev)) {
                             finish_reason = FinishReason::Cancelled;
                             pending_emit.clear();
-                            break;
+                            return false;
                         }
                     }
                 }
             }
+            return true;
+        };
 
-            // Context check before feeding next token back in
-            if (step + 1 >= effective_max_tokens) {
-                finish_reason = FinishReason::Length;
-                break;
-            }
-            if (static_cast<uint32_t>(cur_pos) >= n_ctx) {
-                if (opts_.allow_context_shift && opts_.overflow_policy == ContextOverflowPolicy::Shift && can_shift && mem) {
-                    const llama_pos n_keep = std::min<llama_pos>(64, static_cast<llama_pos>(n_ctx / 8));
-                    const llama_pos n_discard = std::max<llama_pos>(1, (cur_pos - n_keep) / 2);
-                    llama_memory_seq_rm(mem, 0, n_keep, n_keep + n_discard);
-                    llama_memory_seq_add(mem, 0, n_keep + n_discard, cur_pos, -n_discard);
-                    cur_pos -= n_discard;
-                    kv_shifted = true;
-                } else {
-                    finish_reason = FinishReason::Length;
-                    break;
+        // Speculative decoding engages when a compatible draft model is loaded, no vision/grammar
+        // constraints are active, and KV memory supports partial rollback.
+        const bool can_speculate =
+            draft_ctx_ && draft_batch_ && draft_vocab_ && mem &&
+            gen_opts.images.empty() && sampling.gbnf_grammar.empty() &&
+            effective_max_tokens > 1;
+
+        if (can_speculate) {
+            llama_memory_t dmem = llama_get_memory(draft_ctx_.get());
+            if (dmem) llama_memory_clear(dmem, false);
+            const uint32_t d_n_ctx = llama_n_ctx(draft_ctx_.get());
+            const uint32_t d_n_batch = llama_n_batch(draft_ctx_.get());
+
+            // Prefill draft model with prompt_tokens
+            bool draft_ok = (prompt_tokens.size() + 2 < d_n_ctx);
+            for (size_t off = 0; draft_ok && off < prompt_tokens.size(); off += d_n_batch) {
+                const size_t end = std::min(prompt_tokens.size(), off + static_cast<size_t>(d_n_batch));
+                llama_batch_ext_clear(draft_batch_.get());
+                for (size_t i = off; i < end; ++i) {
+                    int32_t idx = llama_batch_ext_add_token(draft_batch_.get(), 0, prompt_tokens[i]);
+                    if (idx < 0) { draft_ok = false; break; }
+                    const llama_pos p = static_cast<llama_pos>(i);
+                    llama_batch_ext_set_pos(draft_batch_.get(), idx, &p);
+                    llama_batch_ext_set_output_logits(draft_batch_.get(), idx, false);
+                }
+                if (draft_ok && llama_process(draft_ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, draft_batch_.get()) != 0) {
+                    draft_ok = false;
                 }
             }
 
-            // Decode newly sampled token
-            llama_batch_ext_clear(batch_.get());
-            int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, tok);
-            if (idx < 0) {
-                reset_context();
-                return Error::make(ErrorCode::InferenceFailed, "Failed to queue sampled token into batch");
-            }
-            llama_batch_ext_set_pos(batch_.get(), idx, &cur_pos);
-            llama_batch_ext_set_output_logits(batch_.get(), idx, true);
-            ++cur_pos;
+            if (draft_ok) {
+                speculative_active = true;
+                bool spec_enabled = true;
+                llama_pos draft_pos = static_cast<llama_pos>(prompt_tokens.size());
+                auto dsparams = llama_sampler_chain_default_params();
+                dsparams.no_perf = true;
+                std::unique_ptr<llama_sampler, SamplerDeleter> dsmpl(llama_sampler_chain_init(dsparams));
+                llama_sampler_chain_add(dsmpl.get(), llama_sampler_init_greedy());
 
-            const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
-            if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
-                timed_out = true;
-                finish_reason = FinishReason::Error;
-                break;
+                // Sample first authoritative token from target prefill logits
+                uint32_t generated = 0;
+                llama_token last_accepted = llama_sampler_sample(smpl.get(), ctx_.get(), -1);
+                ++generated;
+                bool keep_going = emit_sampled_token(last_accepted);
+
+                while (keep_going && generated < effective_max_tokens) {
+                    if (cancel.is_cancelled()) { finish_reason = FinishReason::Cancelled; break; }
+                    if (deadline_exceeded()) { timed_out = true; finish_reason = FinishReason::Error; break; }
+
+                    const uint32_t remaining = effective_max_tokens - generated;
+                    const uint32_t max_k_ctx =
+                        (static_cast<uint32_t>(cur_pos) + 2 < n_ctx &&
+                         static_cast<uint32_t>(draft_pos) + 2 < d_n_ctx)
+                            ? std::min<uint32_t>(
+                                  n_ctx - static_cast<uint32_t>(cur_pos) - 2,
+                                  d_n_ctx - static_cast<uint32_t>(draft_pos) - 2)
+                            : 0;
+                    const uint32_t K = std::min<uint32_t>(
+                        std::max<uint32_t>(1, opts_.draft_max_tokens),
+                        std::min<uint32_t>({remaining, max_k_ctx, n_batch > 1 ? n_batch - 1 : 1, 16u}));
+
+                    if (!spec_enabled || K == 0) {
+                        // Standard single-token target fallback (adaptive disable or near ctx boundary)
+                        if (static_cast<uint32_t>(cur_pos) >= n_ctx) {
+                            finish_reason = FinishReason::Length;
+                            break;
+                        }
+                        llama_batch_ext_clear(batch_.get());
+                        int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, last_accepted);
+                        if (idx < 0) { reset_context(); return Error::make(ErrorCode::InferenceFailed, "Target batch add failed"); }
+                        llama_batch_ext_set_pos(batch_.get(), idx, &cur_pos);
+                        llama_batch_ext_set_output_logits(batch_.get(), idx, true);
+                        ++cur_pos;
+                        const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+                        if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                            timed_out = true; finish_reason = FinishReason::Error; break;
+                        }
+                        if (rc == 2 || cancel.is_cancelled()) { finish_reason = FinishReason::Cancelled; break; }
+                        if (rc != 0) { reset_context(); return Error::make(ErrorCode::InferenceFailed, "Target decode failed"); }
+                        committed_tokens.push_back(last_accepted);
+
+                        last_accepted = llama_sampler_sample(smpl.get(), ctx_.get(), -1);
+                        ++generated;
+                        keep_going = emit_sampled_token(last_accepted);
+                        continue;
+                    }
+
+                    // 1. Draft proposes up to K tokens sequentially
+                    std::vector<llama_token> draft_tokens;
+                    draft_tokens.reserve(K);
+                    llama_token d_in = last_accepted;
+                    for (uint32_t j = 0; j < K; ++j) {
+                        llama_batch_ext_clear(draft_batch_.get());
+                        int32_t didx = llama_batch_ext_add_token(draft_batch_.get(), 0, d_in);
+                        if (didx < 0) break;
+                        llama_batch_ext_set_pos(draft_batch_.get(), didx, &draft_pos);
+                        llama_batch_ext_set_output_logits(draft_batch_.get(), didx, true);
+                        ++draft_pos;
+                        if (llama_process(draft_ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, draft_batch_.get()) != 0) {
+                            break;
+                        }
+                        llama_token dtok = llama_sampler_sample(dsmpl.get(), draft_ctx_.get(), didx);
+                        draft_tokens.push_back(dtok);
+                        d_in = dtok;
+                        if (llama_vocab_is_eog(draft_vocab_, dtok)) break;
+                    }
+                    const size_t m = draft_tokens.size();
+                    if (m == 0) {
+                        spec_enabled = false;
+                        continue;
+                    }
+
+                    // 2. Target verifies [last_accepted, draft_tokens[0..m-1]] in ONE batched forward pass
+                    llama_batch_ext_clear(batch_.get());
+                    std::vector<int32_t> target_indices;
+                    target_indices.reserve(m + 1);
+                    {
+                        int32_t idx0 = llama_batch_ext_add_token(batch_.get(), 0, last_accepted);
+                        if (idx0 < 0) { reset_context(); return Error::make(ErrorCode::InferenceFailed, "Speculative target batch add failed"); }
+                        llama_pos p0 = cur_pos;
+                        llama_batch_ext_set_pos(batch_.get(), idx0, &p0);
+                        llama_batch_ext_set_output_logits(batch_.get(), idx0, true);
+                        target_indices.push_back(idx0);
+                    }
+                    for (size_t j = 0; j < m; ++j) {
+                        int32_t idxj = llama_batch_ext_add_token(batch_.get(), 0, draft_tokens[j]);
+                        if (idxj < 0) { reset_context(); return Error::make(ErrorCode::InferenceFailed, "Speculative target batch add failed"); }
+                        llama_pos pj = cur_pos + static_cast<llama_pos>(1 + j);
+                        llama_batch_ext_set_pos(batch_.get(), idxj, &pj);
+                        llama_batch_ext_set_output_logits(batch_.get(), idxj, true);
+                        target_indices.push_back(idxj);
+                    }
+
+                    const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+                    if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                        timed_out = true; finish_reason = FinishReason::Error; break;
+                    }
+                    if (rc == 2 || cancel.is_cancelled()) { finish_reason = FinishReason::Cancelled; break; }
+                    if (rc != 0) {
+                        reset_context();
+                        return Error::make(ErrorCode::InferenceFailed,
+                                           "llama_process failed during speculative verification (rc=" + std::to_string(rc) + ")");
+                    }
+
+                    // 3. Target-authoritative prefix acceptance + correction/bonus token
+                    spec_proposed_tokens += static_cast<uint32_t>(m);
+                    committed_tokens.push_back(last_accepted);
+
+                    size_t n_accepted = 0;
+                    llama_token next_last_accepted = last_accepted;
+                    for (size_t j = 0; j <= m; ++j) {
+                        const llama_token target_tok = llama_sampler_sample(smpl.get(), ctx_.get(), target_indices[j]);
+                        ++generated;
+                        const bool cont = emit_sampled_token(target_tok);
+                        if (!cont || generated >= effective_max_tokens) {
+                            keep_going = false;
+                            if (j < m && target_tok == draft_tokens[j]) {
+                                ++n_accepted;
+                                ++spec_accepted_tokens;
+                            }
+                            next_last_accepted = target_tok;
+                            break;
+                        }
+                        if (j < m && target_tok == draft_tokens[j]) {
+                            ++n_accepted;
+                            ++spec_accepted_tokens;
+                            committed_tokens.push_back(target_tok);
+                        } else {
+                            // Mismatch correction token (j < m) or bonus token (j == m)
+                            next_last_accepted = target_tok;
+                            break;
+                        }
+                    }
+
+                    // 4. Exact KV cache rollback on target and draft
+                    const llama_pos new_pos = cur_pos + static_cast<llama_pos>(1 + n_accepted);
+                    llama_memory_seq_rm(mem, 0, new_pos, -1);
+                    cur_pos = new_pos;
+
+                    if (dmem) {
+                        if (draft_pos > new_pos) {
+                            llama_memory_seq_rm(dmem, 0, new_pos, -1);
+                            draft_pos = new_pos;
+                        } else if (draft_pos < new_pos && m > 0) {
+                            // All m draft tokens accepted: sync draft KV with draft_tokens[m-1] at draft_pos
+                            llama_batch_ext_clear(draft_batch_.get());
+                            int32_t sidx = llama_batch_ext_add_token(draft_batch_.get(), 0, draft_tokens[m - 1]);
+                            if (sidx >= 0) {
+                                llama_batch_ext_set_pos(draft_batch_.get(), sidx, &draft_pos);
+                                llama_batch_ext_set_output_logits(draft_batch_.get(), sidx, false);
+                                if (llama_process(draft_ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, draft_batch_.get()) == 0) {
+                                    ++draft_pos;
+                                } else {
+                                    spec_enabled = false;
+                                }
+                            }
+                        }
+                    }
+                    last_accepted = next_last_accepted;
+
+                    // Adaptive disable if draft acceptance rate is too low
+                    if (spec_proposed_tokens >= 16 && spec_accepted_tokens * 10 < spec_proposed_tokens) {
+                        spec_enabled = false;
+                    }
+                }
             }
-            if (rc == 2 || cancel.is_cancelled()) {
-                finish_reason = FinishReason::Cancelled;
-                break;
+        }
+
+        if (!speculative_active) {
+            for (uint32_t step = 0; step < effective_max_tokens; ++step) {
+                if (cancel.is_cancelled()) {
+                    finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                if (deadline_exceeded()) {
+                    timed_out = true;
+                    finish_reason = FinishReason::Error;
+                    break;
+                }
+
+                const llama_token tok = llama_sampler_sample(smpl.get(), ctx_.get(), -1);
+                if (!emit_sampled_token(tok)) {
+                    break;
+                }
+
+                // Context check before feeding next token back in
+                if (step + 1 >= effective_max_tokens) {
+                    finish_reason = FinishReason::Length;
+                    break;
+                }
+                if (static_cast<uint32_t>(cur_pos) >= n_ctx) {
+                    if (opts_.allow_context_shift && opts_.overflow_policy == ContextOverflowPolicy::Shift && can_shift && mem) {
+                        const llama_pos n_keep = std::min<llama_pos>(64, static_cast<llama_pos>(n_ctx / 8));
+                        const llama_pos n_discard = std::max<llama_pos>(1, (cur_pos - n_keep) / 2);
+                        llama_memory_seq_rm(mem, 0, n_keep, n_keep + n_discard);
+                        llama_memory_seq_add(mem, 0, n_keep + n_discard, cur_pos, -n_discard);
+                        cur_pos -= n_discard;
+                        kv_shifted = true;
+                    } else {
+                        finish_reason = FinishReason::Length;
+                        break;
+                    }
+                }
+
+                // Decode newly sampled token
+                llama_batch_ext_clear(batch_.get());
+                int32_t idx = llama_batch_ext_add_token(batch_.get(), 0, tok);
+                if (idx < 0) {
+                    reset_context();
+                    return Error::make(ErrorCode::InferenceFailed, "Failed to queue sampled token into batch");
+                }
+                llama_batch_ext_set_pos(batch_.get(), idx, &cur_pos);
+                llama_batch_ext_set_output_logits(batch_.get(), idx, true);
+                ++cur_pos;
+
+                const int32_t rc = llama_process(ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, batch_.get());
+                if (abort_ctx.timed_out.load(std::memory_order_acquire) || deadline_exceeded()) {
+                    timed_out = true;
+                    finish_reason = FinishReason::Error;
+                    break;
+                }
+                if (rc == 2 || cancel.is_cancelled()) {
+                    finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                if (rc != 0) {
+                    reset_context();
+                    return Error::make(ErrorCode::InferenceFailed,
+                                       "llama_process failed during token generation (rc=" + std::to_string(rc) + ")");
+                }
+                // Invariant: only tokens successfully committed to backend KV state enter committed_tokens.
+                committed_tokens.push_back(tok);
             }
-            if (rc != 0) {
-                reset_context();
-                return Error::make(ErrorCode::InferenceFailed,
-                                   "llama_process failed during token generation (rc=" + std::to_string(rc) + ")");
-            }
-            // Invariant: only tokens successfully committed to backend KV state enter committed_tokens.
-            committed_tokens.push_back(tok);
         }
 
         // Flush remaining UTF-8 & stop-sequence holdback buffer
@@ -884,6 +1105,9 @@ public:
         result.usage.total_tokens = result.usage.prompt_tokens + result.usage.completion_tokens;
         result.usage.cached_tokens = static_cast<uint32_t>(common_prefix);
         result.metrics.image_preprocess_ms = image_preprocess_ms;
+        result.metrics.speculative_active = speculative_active;
+        result.metrics.draft_proposed_tokens = spec_proposed_tokens;
+        result.metrics.draft_accepted_tokens = spec_accepted_tokens;
         result.prompt_token_ids = prompt_tokens;
         result.completion_token_ids = std::move(emitted_completion_tokens);
 
@@ -974,6 +1198,14 @@ public:
                 llama_memory_clear(mem, false);
             }
         }
+        if (draft_batch_) {
+            llama_batch_ext_clear(draft_batch_.get());
+        }
+        if (draft_ctx_) {
+            if (auto dmem = llama_get_memory(draft_ctx_.get())) {
+                llama_memory_clear(dmem, false);
+            }
+        }
         last_tokens_.clear();
         last_cache_key_ = {};
         context_used_ = 0;
@@ -1013,6 +1245,9 @@ private:
 #if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
     mtmd_context* mtmd_ctx_ = nullptr;
 #endif
+    const llama_vocab* draft_vocab_ = nullptr;
+    std::unique_ptr<llama_context, ContextDeleter> draft_ctx_;
+    std::unique_ptr<llama_batch_ext, BatchExtDeleter> draft_batch_;
 };
 
 // ============================================================================
@@ -1773,6 +2008,7 @@ public:
         c.supports_grammar = true;
         c.supports_tool_calling = true;
         c.supports_embeddings = true;
+        c.supports_speculative_decoding = (draft_model_ != nullptr);
         c.supports_cancellation = true;
         c.max_parallel_sessions = active_parallel_sequences_;
         c.supports_simultaneous_generation = (active_parallel_sequences_ > 1);
@@ -1921,6 +2157,34 @@ public:
                 "Multimodal projector requested, but this binary was compiled without libmtmd support");
 #endif
         }
+        if (!opts.draft_model_path.empty()) {
+            auto draft_meta = inspect_gguf_file(opts.draft_model_path);
+            if (!draft_meta.ok()) {
+                unload_model();
+                return draft_meta.error();
+            }
+            llama_model* raw_draft = llama_model_load_from_file(draft_meta.value().path.c_str(), mparams);
+            if (!raw_draft) {
+                unload_model();
+                return Error::make(
+                    ErrorCode::ModelLoadFailed,
+                    "Failed to load speculative draft GGUF model: " + opts.draft_model_path);
+            }
+            const llama_vocab* tv = llama_model_get_vocab(model_.get());
+            const llama_vocab* dv = llama_model_get_vocab(raw_draft);
+            if (!tv || !dv ||
+                llama_vocab_n_tokens(tv) != llama_vocab_n_tokens(dv) ||
+                llama_vocab_bos(tv) != llama_vocab_bos(dv) ||
+                llama_vocab_eos(tv) != llama_vocab_eos(dv)) {
+                llama_model_free(raw_draft);
+                unload_model();
+                return Error::make(
+                    ErrorCode::ModelInvalid,
+                    "Speculative draft model vocabulary is incompatible with target model",
+                    "Target and draft models must share identical vocabulary size and BOS/EOS tokens");
+            }
+            draft_model_.reset(raw_draft);
+        }
         loaded_meta_ = meta;
         const bool can_batch = (opts.max_parallel_sequences > 1 &&
                                 opts.mmproj_path.empty() &&
@@ -1935,6 +2199,7 @@ public:
 #if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
         mtmd_ctx_.reset();
 #endif
+        draft_model_.reset();
         model_.reset();
         loaded_meta_.reset();
         active_parallel_sequences_ = 1;
@@ -2006,18 +2271,36 @@ public:
                     model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), n_seq, per_slot_ctx));
         }
 
+        std::unique_ptr<llama_context, ContextDeleter> draft_ctx;
+        std::unique_ptr<llama_batch_ext, BatchExtDeleter> draft_batch;
+        if (draft_model_) {
+            llama_context_params dparams = cparams;
+            dparams.n_seq_max = 1;
+            dparams.embeddings = false;
+            draft_ctx.reset(llama_init_from_model(draft_model_.get(), dparams));
+            if (!draft_ctx) {
+                return Error::make(ErrorCode::OutOfMemory, "Failed to allocate draft llama_context for speculative decoding");
+            }
+            draft_batch.reset(llama_batch_ext_init(draft_ctx.get()));
+            if (!draft_batch) {
+                return Error::make(ErrorCode::SessionCreateFailed, "Failed to allocate draft llama_batch_ext");
+            }
+        }
+
         return std::unique_ptr<InferenceSession>(
             new GgufSession(
                 model_.get(), *loaded_meta_, opts, std::move(ctx), std::move(batch), model_epoch_
 #if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
                 , mtmd_ctx_.get()
 #endif
+                , draft_model_.get(), std::move(draft_ctx), std::move(draft_batch)
             ));
     }
 
 private:
     bool initialized_ = false;
     std::unique_ptr<llama_model, ModelDeleter> model_;
+    std::unique_ptr<llama_model, ModelDeleter> draft_model_;
 #if defined(LLMINFER_ENABLE_MTMD) && LLMINFER_ENABLE_MTMD
     std::unique_ptr<mtmd_context, MtmdContextDeleter> mtmd_ctx_;
 #endif

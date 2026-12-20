@@ -787,3 +787,87 @@ TEST_CASE("GGUF continuous batching: 4-slot concurrent greedy parity and isolate
         REQUIRE(rf.value().completion_token_ids == ref_tokens[0]);
     }
 }
+
+TEST_CASE("GGUF speculative decoding: exact greedy parity, telemetry, cancellation, and recovery",
+          "[integration][gguf][speculative]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 but no GGUF fixture found");
+        }
+        SKIP("No local GGUF model found");
+    }
+
+    // 1. Standard target-only greedy reference
+    std::vector<int32_t> ref_ids;
+    std::string ref_text;
+    {
+        AppConfig cfg;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+        ModelLoadOptions opts = cfg.to_load_options();
+        opts.context_size = 256;
+        opts.gpu_layers = 0;
+        REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+        GenerationRequest req;
+        req.is_raw_completion = true;
+        req.raw_prompt = "Praha je hlavni mesto";
+        req.sampling.temperature = 0.0f;
+        req.sampling.repeat_penalty = 1.0f;
+        req.sampling.max_tokens = 20;
+        req.prefix_cache_policy = PrefixCachePolicy::Off;
+        auto r = rt.generate(req);
+        REQUIRE(r.ok());
+        REQUIRE(r.value().completion_token_ids.size() == 20);
+        REQUIRE_FALSE(r.value().metrics.speculative_active);
+        ref_ids = r.value().completion_token_ids;
+        ref_text = r.value().text;
+    }
+
+    // 2. Speculative decoding (self-draft verifies 100% lossless target-authoritative parity + KV sync)
+    {
+        AppConfig cfg;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+        ModelLoadOptions opts = cfg.to_load_options();
+        opts.context_size = 256;
+        opts.gpu_layers = 0;
+        opts.draft_model_path = model_path;
+        opts.draft_max_tokens = 4;
+        REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+        GenerationRequest req;
+        req.is_raw_completion = true;
+        req.raw_prompt = "Praha je hlavni mesto";
+        req.sampling.temperature = 0.0f;
+        req.sampling.repeat_penalty = 1.0f;
+        req.sampling.max_tokens = 20;
+        req.prefix_cache_policy = PrefixCachePolicy::Off;
+        auto r = rt.generate(req);
+        REQUIRE(r.ok());
+        REQUIRE(r.value().metrics.speculative_active);
+        REQUIRE(r.value().metrics.draft_proposed_tokens > 0);
+        REQUIRE(r.value().metrics.draft_accepted_tokens == r.value().metrics.draft_proposed_tokens);
+        REQUIRE(r.value().completion_token_ids == ref_ids);
+        REQUIRE(r.value().text == ref_text);
+
+        // 3. Mid-stream cancel + clean recovery
+        GenerationRequest creq = req;
+        creq.cancel = CancelToken{};
+        std::atomic<int> seen{0};
+        auto cr = rt.generate(creq, [&](const GenerationEvent& ev) {
+            if (ev.type == GenerationEventType::TextDelta && seen.fetch_add(1) >= 2) {
+                creq.cancel.cancel();
+                return false;
+            }
+            return true;
+        });
+        REQUIRE_FALSE(cr.ok());
+        REQUIRE(cr.error().code == ErrorCode::Cancelled);
+
+        auto r_after = rt.generate(req);
+        REQUIRE(r_after.ok());
+        REQUIRE(r_after.value().completion_token_ids == ref_ids);
+    }
+}
