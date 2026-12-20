@@ -34,12 +34,18 @@ public:
         ToolCall& call,
         const std::vector<ToolDefinition>& declared_tools);
 
+    // Validates a JSON Schema string upfront without throwing exceptions.
+    static Result<void> validate_json_schema(const std::string& schema_json);
+
     // Converts a subset of JSON Schema into a GBNF grammar suitable for llama.cpp
     // grammar-constrained generation. Returns structured error for invalid JSON schema.
     static Result<std::string> json_schema_to_gbnf(const std::string& schema_json);
 
-    // Returns a generic valid-JSON GBNF grammar for response_format = json_object.
+    // Returns a generic valid-JSON GBNF grammar for arbitrary JSON values.
     static std::string generic_json_gbnf();
+
+    // Returns a strict JSON-object GBNF grammar (root ::= ws json-object) for response_format = json_object.
+    static std::string strict_json_object_gbnf();
 };
 
 } // namespace llminfer

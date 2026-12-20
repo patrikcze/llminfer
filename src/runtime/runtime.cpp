@@ -391,30 +391,51 @@ Result<GenerationResult> InferenceRuntime::generate(
 
             SamplingParams eff_sampling = req.sampling;
 
-            // Compile JSON Schema / JSON object constraint into GBNF when backend supports grammar
+            // Reject raw GBNF grammar explicitly when backend does not support GBNF grammars
+            if (!eff_sampling.gbnf_grammar.empty() && !state->backend_caps.supports_grammar) {
+                final_result = Error::make(
+                    ErrorCode::InvalidArgument,
+                    "Raw GBNF grammar is not supported by backend '" + state->backend_name + "'",
+                    "Use json_schema or response_format_json instead",
+                    "gbnf_grammar");
+                return final_result.error();
+            }
+
+            // Validate and route JSON Schema / JSON object structured outputs according to backend capabilities
             if (!eff_sampling.json_schema.empty()) {
-                if (!state->backend_caps.supports_grammar) {
+                auto schema_check = ToolCallParser::validate_json_schema(eff_sampling.json_schema);
+                if (!schema_check.ok()) {
+                    final_result = schema_check.error();
+                    return schema_check.error();
+                }
+                if (state->backend_caps.supports_native_json_schema) {
+                    // Backend natively compiles/enforces json_schema (e.g., MLXGuidedGeneration)
+                } else if (state->backend_caps.supports_grammar) {
+                    auto gbnf = ToolCallParser::json_schema_to_gbnf(eff_sampling.json_schema);
+                    if (!gbnf.ok()) {
+                        final_result = gbnf.error();
+                        return gbnf.error();
+                    }
+                    eff_sampling.gbnf_grammar = gbnf.value();
+                } else {
                     final_result = Error::make(
                         ErrorCode::UnsupportedFeature,
-                        "JSON Schema grammar-constrained generation is not supported by backend '" +
+                        "JSON Schema structured output is not supported by backend '" +
                         state->backend_name + "'");
                     return final_result.error();
                 }
-                auto gbnf = ToolCallParser::json_schema_to_gbnf(eff_sampling.json_schema);
-                if (!gbnf.ok()) {
-                    final_result = gbnf.error();
-                    return gbnf.error();
-                }
-                eff_sampling.gbnf_grammar = gbnf.value();
             } else if (eff_sampling.response_format_json && eff_sampling.gbnf_grammar.empty()) {
-                if (!state->backend_caps.supports_grammar) {
+                if (state->backend_caps.supports_native_json_schema) {
+                    // Backend natively enforces JSON object output
+                } else if (state->backend_caps.supports_grammar) {
+                    eff_sampling.gbnf_grammar = ToolCallParser::strict_json_object_gbnf();
+                } else {
                     final_result = Error::make(
                         ErrorCode::UnsupportedFeature,
                         "JSON object response_format is not supported by backend '" +
-                        state->backend_name + "' (no grammar constraint support)");
+                        state->backend_name + "' (no structured output support)");
                     return final_result.error();
                 }
-                eff_sampling.gbnf_grammar = ToolCallParser::generic_json_gbnf();
             }
 
             std::string formatted_prompt;
@@ -638,10 +659,14 @@ Result<GenerationResult> InferenceRuntime::generate(
                 effective_cb = [&filter](const GenerationEvent& ev) { return filter.push(ev); };
             }
 
+            const PrefixCachePolicy effective_policy =
+                req.prefix_cache_policy.value_or(state->load_opts.prefix_cache_policy);
+
             SessionGenerateOptions s_opts;
-            s_opts.boundary_id = req.session_boundary_id;
+            s_opts.boundary_id = (effective_policy == PrefixCachePolicy::Off) ? std::string() : req.session_boundary_id;
             s_opts.template_id = template_used;
             s_opts.add_bos = add_bos;
+            s_opts.prefix_cache_policy = effective_policy;
             s_opts.deadline = unified_deadline;
 
             auto gen_res = state->session->generate_prompt(
@@ -676,6 +701,9 @@ Result<GenerationResult> InferenceRuntime::generate(
             }
 
             auto out = std::move(gen_res.value());
+            if (effective_policy == PrefixCachePolicy::Off && !out.metrics.prefix_cache_reused) {
+                out.metrics.full_prefill_reason = "prefix_cache_disabled";
+            }
             out.request_id = req_id;
             out.template_used = template_used;
             out.template_selection_reason = template_reason;

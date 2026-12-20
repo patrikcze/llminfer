@@ -36,6 +36,7 @@ struct SessionGenerateOptions {
     std::string boundary_id;
     std::string template_id;
     bool add_bos = true;
+    PrefixCachePolicy prefix_cache_policy = PrefixCachePolicy::SessionScoped;
     std::optional<std::chrono::steady_clock::time_point> deadline;
 };
 

@@ -149,4 +149,32 @@ size_t ContextManager::compatible_prefix_length(
     return common;
 }
 
+size_t ContextManager::compatible_prefix_length(
+    PrefixCachePolicy policy,
+    const CacheCompatibilityKey& prev_key,
+    const std::vector<int32_t>& prev_tokens,
+    const CacheCompatibilityKey& cur_key,
+    const std::vector<int32_t>& cur_tokens) noexcept {
+    if (policy == PrefixCachePolicy::Off) return 0;
+    return compatible_prefix_length(prev_key, prev_tokens, cur_key, cur_tokens);
+}
+
+std::string ContextManager::classify_prefill_miss_reason(
+    PrefixCachePolicy policy,
+    const CacheCompatibilityKey& prev_key,
+    const std::vector<int32_t>& prev_tokens,
+    const CacheCompatibilityKey& cur_key) noexcept {
+    if (policy == PrefixCachePolicy::Off) return "prefix_cache_disabled";
+    if (cur_key.boundary_id.empty()) return "no_session_boundary";
+    if (prev_tokens.empty()) return "cold_kv_cache";
+    if (prev_key.boundary_id != cur_key.boundary_id) return "security_boundary_changed";
+    if (!(prev_key == cur_key)) return "cache_key_mismatch";
+    return "no_common_token_prefix";
+}
+
+size_t ContextManager::cap_prefix_for_eval(size_t common_prefix, size_t prompt_token_count) noexcept {
+    if (prompt_token_count == 0) return 0;
+    return std::min(common_prefix, prompt_token_count - 1);
+}
+
 } // namespace llminfer

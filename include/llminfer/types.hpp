@@ -136,6 +136,19 @@ enum class FlashAttentionMode {
     Disabled,
 };
 
+enum class PrefixCachePolicy {
+    Off,           // Never reuse KV prefix state across requests; clear/prefill cold every run.
+    SessionScoped, // Explicit opt-in reuse ONLY when boundary_id is non-empty and CacheCompatibilityKey matches.
+};
+
+inline const char* prefix_cache_policy_name(PrefixCachePolicy p) noexcept {
+    switch (p) {
+        case PrefixCachePolicy::Off: return "off";
+        case PrefixCachePolicy::SessionScoped: return "session";
+    }
+    return "off";
+}
+
 struct SamplingParams {
     float temperature = 0.7f;
     int32_t top_k = 40;
@@ -172,6 +185,7 @@ struct ModelLoadOptions {
     bool allow_context_shift = false;
     ContextOverflowPolicy overflow_policy = ContextOverflowPolicy::Reject;
     std::string chat_template_override;
+    PrefixCachePolicy prefix_cache_policy = PrefixCachePolicy::SessionScoped;
 };
 
 enum class FinishReason {
@@ -239,6 +253,9 @@ struct BackendCapabilities {
     bool supports_flash_attention = false;
     bool supports_kv_quantization = false;
     bool supports_context_shift = false;
+    bool supports_prefix_cache = false;
+    bool supports_structured_output = false;
+    bool supports_native_json_schema = false;
     bool supports_grammar = false;
     bool supports_tool_calling = true;
     bool supports_embeddings = false;
@@ -404,6 +421,7 @@ struct GenerationRequest {
     bool stream = false;
     bool expose_reasoning = false;
     std::string session_boundary_id; // prevents cross-client KV cache reuse
+    std::optional<PrefixCachePolicy> prefix_cache_policy; // optional per-request override
     std::optional<std::chrono::steady_clock::time_point> deadline; // unified monotonic end-to-end deadline
     std::optional<uint32_t> timeout_ms; // optional per-request timeout override
     bool diagnostic_trace = false; // explicit opt-in diagnostic trace (disabled by default)
@@ -423,12 +441,16 @@ struct GenerationResult {
     std::string stop_sequence_matched;
     TokenUsage usage;
     PerformanceMetrics metrics;
+    std::vector<int32_t> prompt_token_ids;
+    std::vector<int32_t> completion_token_ids;
 };
 
 struct EmbeddingResult {
     std::vector<std::vector<float>> embeddings;
     TokenUsage usage;
     PerformanceMetrics metrics;
+    std::vector<int32_t> prompt_token_ids;
+    std::vector<int32_t> completion_token_ids;
 };
 
 } // namespace llminfer

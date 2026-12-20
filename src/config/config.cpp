@@ -62,6 +62,7 @@ ModelLoadOptions AppConfig::to_load_options() const {
     opts.allow_context_shift = model.allow_context_shift;
     opts.overflow_policy = model.overflow_policy;
     opts.chat_template_override = model.chat_template;
+    opts.prefix_cache_policy = model.prefix_cache_policy;
     return opts;
 }
 
@@ -93,6 +94,15 @@ Result<ContextOverflowPolicy> parse_overflow_policy(const std::string& s) {
     return Error::make(ErrorCode::InvalidArgument,
                        "Invalid overflow_policy value '" + s + "'",
                        "Valid values are: reject, truncate, shift", "overflow_policy");
+}
+
+Result<PrefixCachePolicy> parse_prefix_cache_policy(const std::string& s) {
+    const auto l = to_lower(s);
+    if (l == "off" || l == "disabled" || l == "none") return PrefixCachePolicy::Off;
+    if (l == "session" || l == "session_scoped" || l == "opt_in") return PrefixCachePolicy::SessionScoped;
+    return Error::make(ErrorCode::InvalidArgument,
+                       "Invalid prefix_cache_policy value '" + s + "'",
+                       "Valid values are: off, session", "prefix_cache_policy");
 }
 
 Result<AppConfig> load_config_file(const std::string& path) {
@@ -172,7 +182,7 @@ Result<AppConfig> load_config_file(const std::string& path) {
             "alias", "path", "context_size", "gpu_layers", "device", "tensor_split",
             "batch_size", "microbatch_size", "threads", "threads_batch",
             "flash_attention", "use_mmap", "use_mlock", "kv_cache_type_k", "kv_cache_type_v",
-            "allow_context_shift", "overflow_policy", "chat_template", "embeddings"
+            "allow_context_shift", "overflow_policy", "chat_template", "embeddings", "prefix_cache_policy"
         });
         if (!r.ok()) return r.error();
 
@@ -231,6 +241,16 @@ Result<AppConfig> load_config_file(const std::string& path) {
         }
         if (auto v = (*tbl)["chat_template"].value<std::string>()) cfg.model.chat_template = *v;
         if (auto v = (*tbl)["embeddings"].value<bool>()) cfg.model.embeddings = *v;
+        if (auto v = (*tbl)["prefix_cache_policy"].value<std::string>()) {
+            auto p = parse_prefix_cache_policy(*v);
+            if (!p.ok()) {
+                return Error::make(ErrorCode::InvalidConfig, p.error().message, p.error().detail, p.error().param);
+            }
+            cfg.model.prefix_cache_policy = p.value();
+        } else if ((*tbl).contains("prefix_cache_policy")) {
+            return Error::make(ErrorCode::InvalidConfig,
+                               "model.prefix_cache_policy must be a string ('off' or 'session')");
+        }
     }
 
     if (auto* tbl = root["sampling"].as_table()) {
@@ -265,7 +285,7 @@ Result<AppConfig> load_config_file(const std::string& path) {
             "max_connections", "request_timeout_seconds", "idle_timeout_seconds",
             "rate_limit_rpm", "rate_limit_burst", "metrics_enabled",
             "cors_enabled", "cors_allowed_origins",
-            "allow_cleartext_behind_trusted_proxy", "trusted_proxies"
+            "allow_cleartext_behind_trusted_proxy", "trusted_proxies", "enable_prefix_cache"
         });
         if (!r.ok()) return r.error();
 
@@ -321,6 +341,11 @@ Result<AppConfig> load_config_file(const std::string& path) {
             for (const auto& elem : *arr) {
                 if (auto s = elem.value<std::string>()) cfg.server.trusted_proxies.push_back(*s);
             }
+        }
+        if (auto v = (*tbl)["enable_prefix_cache"].value<bool>()) {
+            cfg.server.enable_prefix_cache = *v;
+        } else if ((*tbl).contains("enable_prefix_cache")) {
+            return Error::make(ErrorCode::InvalidConfig, "server.enable_prefix_cache must be a boolean");
         }
     }
 
@@ -389,6 +414,21 @@ Result<void> apply_env_overrides(AppConfig& cfg) {
     }
     if (const char* v = safe_getenv("LLMINFER_MLX_WORKER")) {
         cfg.runtime.mlx_worker_path = v;
+    }
+    if (const char* v = safe_getenv("LLMINFER_PREFIX_CACHE_POLICY")) {
+        auto p = parse_prefix_cache_policy(v);
+        if (!p.ok()) return Error::make(ErrorCode::InvalidConfig, p.error().message, p.error().detail, p.error().param);
+        cfg.model.prefix_cache_policy = p.value();
+    }
+    if (const char* v = safe_getenv("LLMINFER_ENABLE_PREFIX_CACHE")) {
+        const auto l = to_lower(v);
+        if (l == "1" || l == "true" || l == "on" || l == "yes") {
+            cfg.server.enable_prefix_cache = true;
+        } else if (l == "0" || l == "false" || l == "off" || l == "no") {
+            cfg.server.enable_prefix_cache = false;
+        } else {
+            return Error::make(ErrorCode::InvalidConfig, "LLMINFER_ENABLE_PREFIX_CACHE must be a boolean");
+        }
     }
     if (const char* v = safe_getenv("LLMINFER_MODEL_DIRS")) {
         std::stringstream ss(v);

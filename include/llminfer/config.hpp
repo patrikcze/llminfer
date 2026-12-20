@@ -41,6 +41,7 @@ struct ModelConfig {
     ContextOverflowPolicy overflow_policy = ContextOverflowPolicy::Reject;
     std::string chat_template;
     bool embeddings = false;
+    PrefixCachePolicy prefix_cache_policy = PrefixCachePolicy::SessionScoped;
 };
 
 struct ServerConfig {
@@ -59,6 +60,7 @@ struct ServerConfig {
     std::vector<std::string> cors_allowed_origins;
     bool allow_cleartext_behind_trusted_proxy = false;
     std::vector<std::string> trusted_proxies;
+    bool enable_prefix_cache = false;
 };
 
 struct SecurityConfig {
@@ -103,5 +105,6 @@ Result<void> validate_sampling_params(const SamplingParams& sp);
 Result<BackendType> parse_backend_type(const std::string& s);
 Result<FlashAttentionMode> parse_flash_attention(const std::string& s);
 Result<ContextOverflowPolicy> parse_overflow_policy(const std::string& s);
+Result<PrefixCachePolicy> parse_prefix_cache_policy(const std::string& s);
 
 } // namespace llminfer

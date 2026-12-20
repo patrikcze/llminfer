@@ -28,6 +28,8 @@ struct CacheCompatibilityKey {
     uint32_t context_size = 0;
     std::string kv_cache_config;
     std::string session_id;
+    bool add_bos = true;
+    uint64_t model_epoch = 0;
 
     bool operator==(const CacheCompatibilityKey& o) const noexcept {
         return model_id == o.model_id &&
@@ -36,7 +38,9 @@ struct CacheCompatibilityKey {
                boundary_id == o.boundary_id &&
                context_size == o.context_size &&
                kv_cache_config == o.kv_cache_config &&
-               session_id == o.session_id;
+               session_id == o.session_id &&
+               add_bos == o.add_bos &&
+               model_epoch == o.model_epoch;
     }
 };
 
@@ -71,6 +75,24 @@ public:
         const std::vector<int32_t>& prev_tokens,
         const CacheCompatibilityKey& cur_key,
         const std::vector<int32_t>& cur_tokens) noexcept;
+
+    // Policy-aware overload: returns 0 immediately when policy == PrefixCachePolicy::Off.
+    static size_t compatible_prefix_length(
+        PrefixCachePolicy policy,
+        const CacheCompatibilityKey& prev_key,
+        const std::vector<int32_t>& prev_tokens,
+        const CacheCompatibilityKey& cur_key,
+        const std::vector<int32_t>& cur_tokens) noexcept;
+
+    // Classifies why a prefix cache miss occurred using canonical full_prefill_reason strings.
+    static std::string classify_prefill_miss_reason(
+        PrefixCachePolicy policy,
+        const CacheCompatibilityKey& prev_key,
+        const std::vector<int32_t>& prev_tokens,
+        const CacheCompatibilityKey& cur_key) noexcept;
+
+    // Caps common prefix to <= prompt_token_count - 1 so at least 1 final token is evaluated for logits.
+    static size_t cap_prefix_for_eval(size_t common_prefix, size_t prompt_token_count) noexcept;
 
     uint32_t model_max_context() const noexcept { return model_max_context_; }
     uint32_t configured_context() const noexcept { return configured_context_; }

@@ -59,28 +59,55 @@ std::string render_tools_instruction(
 }
 
 std::string format_message_body(const Message& m) {
-    if (!m.tool_calls.empty()) {
-        std::ostringstream oss;
-        if (!m.content.empty()) oss << m.content << "\n";
-        for (const auto& tc : m.tool_calls) {
-            oss << "<tool_call>\n{\"name\": " << nlohmann::json(tc.name).dump()
-                << ", \"arguments\": " << (tc.arguments_json.empty() ? "{}" : tc.arguments_json)
-                << "}\n</tool_call>\n";
-        }
-        return oss.str();
-    }
-    if (!m.content.empty()) return m.content;
     std::ostringstream oss;
+    bool has_output = false;
+    bool need_newline_before_text = false;
+    if (!m.content.empty()) {
+        oss << m.content;
+        has_output = true;
+        need_newline_before_text = true;
+    }
     for (const auto& b : m.blocks) {
-        if (b.type == ContentBlockType::Text) {
-            oss << b.text;
+        if (b.type == ContentBlockType::Thinking) {
+            // Never re-inject historical thinking blocks into prompt text;
+            // skip cleanly without dropping adjacent blocks.
+            continue;
+        } else if (b.type == ContentBlockType::Text) {
+            if (!b.text.empty()) {
+                if (need_newline_before_text) oss << "\n";
+                oss << b.text;
+                has_output = true;
+                need_newline_before_text = false;
+            }
         } else if (b.type == ContentBlockType::ToolUse) {
+            if (has_output) oss << "\n";
             oss << "<tool_call>\n{\"name\": " << nlohmann::json(b.tool_name).dump()
                 << ", \"arguments\": " << (b.tool_input_json.empty() ? "{}" : b.tool_input_json)
                 << "}\n</tool_call>\n";
+            has_output = true;
+            need_newline_before_text = true;
         } else if (b.type == ContentBlockType::ToolResult) {
-            oss << "<tool_response>\n" << b.text << "\n</tool_response>";
+            if (has_output) oss << "\n";
+            oss << "<tool_response";
+            if (b.is_error) oss << " error=\"true\"";
+            if (!b.tool_call_id.empty()) {
+                oss << " tool_call_id=" << nlohmann::json(b.tool_call_id).dump();
+            }
+            oss << ">\n";
+            if (b.is_error && b.text.rfind("Error:", 0) != 0 && b.text.rfind("error:", 0) != 0) {
+                oss << "Error: ";
+            }
+            oss << b.text << "\n</tool_response>";
+            has_output = true;
+            need_newline_before_text = true;
         }
+    }
+    for (const auto& tc : m.tool_calls) {
+        if (has_output) oss << "\n";
+        oss << "<tool_call>\n{\"name\": " << nlohmann::json(tc.name).dump()
+            << ", \"arguments\": " << (tc.arguments_json.empty() ? "{}" : tc.arguments_json)
+            << "}\n</tool_call>\n";
+        has_output = true;
     }
     return oss.str();
 }
@@ -95,25 +122,9 @@ std::vector<Message> prepare_messages_with_tools(
     // never receive empty strings for Anthropic-style block-array messages.
     // Clear materialized tool_calls/blocks on the local copy so render_*() never duplicates them.
     for (auto& m : out) {
-        if (!m.tool_calls.empty()) {
+        if (!m.tool_calls.empty() || !m.blocks.empty()) {
             m.content = format_message_body(m);
             m.tool_calls.clear();
-            m.blocks.clear();
-        } else if (m.content.empty() && !m.blocks.empty()) {
-            m.content = format_message_body(m);
-            m.blocks.clear();
-        } else if (!m.content.empty() && !m.blocks.empty()) {
-            std::string extra_blocks;
-            for (const auto& b : m.blocks) {
-                if (b.type == ContentBlockType::ToolUse) {
-                    extra_blocks += "\n<tool_call>\n{\"name\": " + nlohmann::json(b.tool_name).dump() +
-                                    ", \"arguments\": " + (b.tool_input_json.empty() ? "{}" : b.tool_input_json) +
-                                    "}\n</tool_call>\n";
-                } else if (b.type == ContentBlockType::ToolResult) {
-                    extra_blocks += "\n<tool_response>\n" + b.text + "\n</tool_response>";
-                }
-            }
-            if (!extra_blocks.empty()) m.content += extra_blocks;
             m.blocks.clear();
         }
     }
@@ -183,7 +194,8 @@ RenderedPrompt render_gemma(const std::vector<Message>& msgs, bool add_gen) {
 RenderedPrompt render_mistral(const std::vector<Message>& msgs, bool add_gen) {
     std::ostringstream oss;
     std::string sys_prefix;
-    for (const auto& m : msgs) {
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
         if (m.role == Role::System || m.role == Role::Developer) {
             if (!sys_prefix.empty()) sys_prefix += "\n";
             sys_prefix += format_message_body(m);
@@ -193,13 +205,56 @@ RenderedPrompt render_mistral(const std::vector<Message>& msgs, bool add_gen) {
                 oss << sys_prefix << "\n\n";
                 sys_prefix.clear();
             }
-            oss << format_message_body(m) << " [/INST]";
+            oss << format_message_body(m);
+            const bool is_last = (i + 1 == msgs.size());
+            if (!is_last || add_gen) {
+                oss << " [/INST]";
+            }
         } else if (m.role == Role::Assistant) {
+            if (!sys_prefix.empty()) {
+                oss << "[INST] " << sys_prefix << " [/INST]";
+                sys_prefix.clear();
+            }
             oss << " " << format_message_body(m) << "</s>";
         }
     }
-    (void)add_gen;
+    if (!sys_prefix.empty()) {
+        oss << "[INST] " << sys_prefix << (add_gen ? " [/INST]" : "");
+    }
     return {oss.str(), "mistral", {"</s>"}, true, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
+}
+
+RenderedPrompt render_deepseek(const std::vector<Message>& msgs, bool add_gen) {
+    static constexpr const char* kUserTag = "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>";
+    static constexpr const char* kAsstTag = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+    static constexpr const char* kEosTag = "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+    std::ostringstream oss;
+    std::string sys_prefix;
+    for (const auto& m : msgs) {
+        if (m.role == Role::System || m.role == Role::Developer) {
+            if (!sys_prefix.empty()) sys_prefix += "\n";
+            sys_prefix += format_message_body(m);
+        } else if (m.role == Role::User || m.role == Role::Tool) {
+            if (!sys_prefix.empty()) {
+                oss << sys_prefix << "\n";
+                sys_prefix.clear();
+            }
+            oss << kUserTag << format_message_body(m);
+        } else if (m.role == Role::Assistant) {
+            if (!sys_prefix.empty()) {
+                oss << sys_prefix << "\n";
+                sys_prefix.clear();
+            }
+            oss << kAsstTag << format_message_body(m) << kEosTag;
+        }
+    }
+    if (!sys_prefix.empty()) {
+        oss << sys_prefix;
+    }
+    if (add_gen) {
+        oss << kAsstTag;
+    }
+    return {oss.str(), "deepseek", {kEosTag, "<|end_of_sentence|>"}, true, TemplateSelectionPolicy::VerifiedArchitectureTemplate, ""};
 }
 
 RenderedPrompt render_gpt_oss(const std::vector<Message>& msgs, bool add_gen) {
@@ -232,7 +287,7 @@ RenderedPrompt render_plain(const std::vector<Message>& msgs, bool add_gen) {
 } // namespace
 
 std::vector<std::string> ChatTemplateEngine::supported_template_names() {
-    return {"chatml", "qwen", "llama3", "gemma", "mistral", "gpt-oss", "plain"};
+    return {"chatml", "qwen", "llama3", "gemma", "mistral", "gpt-oss", "deepseek", "plain"};
 }
 
 std::string ChatTemplateEngine::detect_template_family(const ModelMetadata& meta) {
@@ -242,17 +297,26 @@ std::string ChatTemplateEngine::detect_template_family(const ModelMetadata& meta
 
     if (!tmpl.empty()) {
         if (tmpl.find("<|im_start|>") != std::string::npos) return "chatml";
-        if (tmpl.find("<|start_header_id|>") != std::string::npos) return "llama3";
+        if (tmpl.find("<|start_header_id|>") != std::string::npos ||
+            tmpl.find("<|header_start|>") != std::string::npos) return "llama3";
         if (tmpl.find("<start_of_turn>") != std::string::npos) return "gemma";
         if (tmpl.find("[INST]") != std::string::npos) return "mistral";
         if (tmpl.find("<|channel|>") != std::string::npos) return "gpt-oss";
+        if (tmpl.find("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>") != std::string::npos ||
+            tmpl.find("<|User|>") != std::string::npos) return "deepseek";
     }
 
     if (arch.find("qwen") != std::string::npos || name.find("qwen") != std::string::npos) return "chatml";
     if (arch.find("gemma") != std::string::npos || name.find("gemma") != std::string::npos) return "gemma";
-    if (arch.find("mistral") != std::string::npos || name.find("mistral") != std::string::npos) return "mistral";
-    if (arch.find("gpt-oss") != std::string::npos || arch.find("gptoss") != std::string::npos) return "gpt-oss";
-    if (arch.find("llama") != std::string::npos) return "llama3";
+    if (arch.find("mistral") != std::string::npos || name.find("mistral") != std::string::npos ||
+        arch.find("ministral") != std::string::npos || name.find("ministral") != std::string::npos) return "mistral";
+    if (arch.find("gpt-oss") != std::string::npos || arch.find("gptoss") != std::string::npos ||
+        name.find("gpt-oss") != std::string::npos || name.find("gptoss") != std::string::npos) return "gpt-oss";
+    if (arch.find("llama") != std::string::npos ||
+        name.find("llama3") != std::string::npos || name.find("llama-3") != std::string::npos ||
+        name.find("llama4") != std::string::npos || name.find("llama-4") != std::string::npos) return "llama3";
+    if (arch.find("deepseek") != std::string::npos || name.find("deepseek") != std::string::npos) return "deepseek";
+    if (arch.find("phi") != std::string::npos || name.find("phi") != std::string::npos) return "chatml";
     if (arch == "gpt2" || arch == "gptneox" || arch == "bloom") return "plain";
     return "";
 }
@@ -276,11 +340,15 @@ Result<RenderedPrompt> ChatTemplateEngine::render(
             rp.selection_reason = "explicit template override '" + template_override + "'";
             return rp;
         };
-        if (ov == "chatml" || ov == "qwen") return tag_override(render_chatml(prepared, add_generation_prompt));
-        if (ov == "llama3") return tag_override(render_llama3(prepared, add_generation_prompt));
-        if (ov == "gemma") return tag_override(render_gemma(prepared, add_generation_prompt));
-        if (ov == "mistral") return tag_override(render_mistral(prepared, add_generation_prompt));
-        if (ov == "gpt-oss") return tag_override(render_gpt_oss(prepared, add_generation_prompt));
+        if (ov == "chatml" || ov == "qwen" || ov == "qwen2" || ov == "qwen3" || ov == "qwen35" ||
+            ov == "phi" || ov == "phi3" || ov == "phi4") {
+            return tag_override(render_chatml(prepared, add_generation_prompt));
+        }
+        if (ov == "llama3" || ov == "llama4") return tag_override(render_llama3(prepared, add_generation_prompt));
+        if (ov == "gemma" || ov == "gemma4") return tag_override(render_gemma(prepared, add_generation_prompt));
+        if (ov == "mistral" || ov == "ministral") return tag_override(render_mistral(prepared, add_generation_prompt));
+        if (ov == "gpt-oss" || ov == "gptoss") return tag_override(render_gpt_oss(prepared, add_generation_prompt));
+        if (ov == "deepseek") return tag_override(render_deepseek(prepared, add_generation_prompt));
         if (ov == "plain" || ov == "raw") return tag_override(render_plain(prepared, add_generation_prompt));
 
         // Allow passing a raw Jinja template string directly if backend supports applying it
@@ -322,6 +390,8 @@ Result<RenderedPrompt> ChatTemplateEngine::render(
                 need_bos = (r.value().rfind("<s>", 0) != 0);
             } else if (fam == "gpt-oss") {
                 stops = {"<|return|>", "<|end|>"};
+            } else if (fam == "deepseek") {
+                stops = {"<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>", "<|end_of_sentence|>"};
             }
             return RenderedPrompt{
                 r.value(),
@@ -354,6 +424,7 @@ Result<RenderedPrompt> ChatTemplateEngine::render(
     if (family == "gemma") return tag_arch(render_gemma(prepared, add_generation_prompt));
     if (family == "mistral") return tag_arch(render_mistral(prepared, add_generation_prompt));
     if (family == "gpt-oss") return tag_arch(render_gpt_oss(prepared, add_generation_prompt));
+    if (family == "deepseek") return tag_arch(render_deepseek(prepared, add_generation_prompt));
     if (family == "plain") return tag_arch(render_plain(prepared, add_generation_prompt));
 
     return Error::make(
