@@ -353,17 +353,27 @@ TEST_CASE("REST API server: v0.3.0 protocol conformance, structured outputs, err
         ofs << key_a << "\n" << key_b << "\n";
     }
 
+#if defined(_WIN32)
+    auto set_env_var = [](const char* k, const char* v) { _putenv_s(k, v ? v : ""); };
+    auto unset_env_var = [](const char* k) { _putenv_s(k, ""); };
+#else
+    auto set_env_var = [](const char* k, const char* v) { ::setenv(k, v, 1); };
+    auto unset_env_var = [](const char* k) { ::unsetenv(k); };
+#endif
+
     const fs::path trace_file = fs::temp_directory_path() / "llminfer_test_api_v030_trace.jsonl";
     fs::remove(trace_file);
-    setenv("LLMINFER_DIAGNOSTIC_TRACE_FILE", trace_file.string().c_str(), 1);
+    const std::string trace_file_str = trace_file.string();
+    set_env_var("LLMINFER_DIAGNOSTIC_TRACE_FILE", trace_file_str.c_str());
     struct TraceCleanup {
         fs::path path;
+        decltype(unset_env_var) unset_fn;
         ~TraceCleanup() {
-            unsetenv("LLMINFER_DIAGNOSTIC_TRACE_FILE");
+            unset_fn("LLMINFER_DIAGNOSTIC_TRACE_FILE");
             std::error_code ec;
             fs::remove(path, ec);
         }
-    } trace_cleanup{trace_file};
+    } trace_cleanup{trace_file, unset_env_var};
 
     auto read_trace_lines = [&]() -> std::vector<nlohmann::json> {
         std::vector<nlohmann::json> lines;
