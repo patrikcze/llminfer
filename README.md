@@ -45,11 +45,17 @@ flowchart TD
 | **Verified** | Golden chat templates (Qwen/ChatML, Llama 3, Gemma, Mistral, GPT-OSS) & multi-format tool-call parsing (XML, Mistral `[TOOL_CALLS]`, Gemma `<\|call:...>`, JSON) + Gemma 4 `<\|channel>thought` separation | **VERIFIED** |
 | **Verified** | OpenAI (`models`, `chat/completions`, distinct `responses`, `completions`) & Anthropic (`messages`, `count_tokens`) REST/SSE over OpenSSL TLS 1.2/1.3 — verified with official **OpenAI & Anthropic Python SDKs**, **OpenAI & Anthropic Go SDKs**, and `curl` | **VERIFIED** |
 | **Verified** | Statistical Benchmark v2 (`min`/`max`/`mean`/`median`/`stddev`/`p95`, `--cached-prefix`) & standalone macOS package execution outside build directory | **VERIFIED** |
+| **Verified** | **Multi-model serving & LRU eviction** (`[[models]]` TOML registry, RAII `ModelLease`, single-flight lazy loading, memory-aware idle eviction) | **VERIFIED** |
+| **Verified** | **Native GGUF Vision (`libmtmd`) & Media Security** (`--mmproj`, `--image`, OpenAI `image_url`/`input_image`, Anthropic `image`, decompression-bomb & SSRF guards — live verified on Gemma 4 26B GGUF + mmproj on Apple M5 Metal) | **VERIFIED** |
+| **Verified** | **True GGUF Continuous Batching** (`--parallel` / `n_seq_max > 1` up to 16 concurrent sequences, unified batched `llama_process`, greedy parity & isolated cancellation) | **VERIFIED** |
+| **Verified** | **Native GGUF Speculative Decoding** (`--draft-model`, `--draft-max-tokens`, target-authoritative verification, exact KV rollback & adaptive disable) | **VERIFIED** |
+| **Verified** | **Explicit Verified Model Acquisition** (`llminfer models pull` & `llminfer models verify`: immutable HF revision resolution, streaming SHA-256, redirect credential stripping, `--strict` mode, atomic publish) | **VERIFIED** |
+| **Verified** | **Ollama-Compatible REST API** (`/api/chat`, `/api/generate` NDJSON streaming, `/api/tags`, `/api/ps`, `/api/version`, `/api/show`, `/api/embed` under full auth/TLS security middleware; remote mutation endpoints rejected with 403) | **VERIFIED** |
+| **Compiled (Weights Pending)** | Native MLX Vision (`MLXVLM` linked and wired in `llminfer-mlx-worker`) | **COMPILED (NO LOCAL MLX VLM WEIGHTS)** |
 | **Available (CI Compiled)** | Windows x86_64 CPU, Linux x86_64 CPU + ASan/UBSan, Linux ARM64 CPU binaries & unit suites | **CI VERIFIED** |
 | **Available (Hardware Pending)** | NVIDIA CUDA (Windows/Linux), Vulkan (Windows/Linux), Multi-GPU `--tensor-split`, PowerShell `Invoke-RestMethod` live execution | **IMPLEMENTED (GPU HW UNVERIFIED)** |
 | **Experimental** | Native versioned C ABI (`include/llminfer/c_api.h`, `libllminfer.dylib`/`.so`/`.dll`) + pure C11 test & Go/CGO embedding example (`examples/go-cgo/`) | **EXPERIMENTAL (VERIFIED)** |
-| **Unsupported** | Multimodal image/audio inputs, hosted provider tools (`web_search`, `computer_use`, `store=true`, `previous_response_id`), built-in agent/MCP/shell tool execution | **UNSUPPORTED (EXPLICITLY REJECTED)** |
-| **Planned** | Continuous batching (`n_seq_max > 1`), MLX guided JSON generation (`MLXGuidedGeneration`), optional mTLS & sandboxed GGUF worker | **PLANNED** |
+| **Unsupported** | Audio/video inputs, hosted provider tools (`web_search`, `computer_use`, `store=true`, `previous_response_id`), built-in agent/MCP/shell tool execution | **UNSUPPORTED (EXPLICITLY REJECTED)** |
 
 ## Implemented Capabilities
 
@@ -57,12 +63,13 @@ flowchart TD
   - **GGUF (`llama.cpp` v1.1.1)**: Single-file and sharded GGUF validation (`-00001-of-NNNNN.gguf`), FP32/FP16/BF16/K-quant/I-quant weights, Apple Metal, CPU/Accelerate, CUDA, Vulkan, multi-GPU tensor splitting, mmap/mlock, Flash Attention, quantized KV caches (`f16`, `bf16`, `q8_0`, `q4_0`, etc.), GBNF grammar-constrained JSON Schema output, embeddings.
   - **Native MLX (`mlx-swift-lm` 3.33.0, Apple Silicon)**: Native Swift worker (`llminfer-mlx-worker`) communicating over private inherited pipes with lazy startup, cooperative cancellation, crash detection, and zero Python requirement.
 - **Unified CLI & Interactive REPL**:
-  - `llminfer version`, `doctor`, `devices`, `models list`, `models inspect`, `run`, `chat`, `benchmark`, `serve`.
+  - `llminfer version`, `doctor`, `devices`, `models list`, `models inspect`, `models pull`, `models verify`, `run`, `chat`, `benchmark`, `serve`.
   - Plain text, `--json`, and `--jsonl` streaming output; stdin and `--prompt-file`; ANSI terminal output sanitization; Ctrl+C cancellation without session corruption; `/help`, `/exit`, `/clear`, `/reset`, `/system`, `/status`, `/context`, `/stats`, `/save`, `/load`.
 - **Secure REST API Server (`llminfer serve`)**:
   - Default bind `127.0.0.1:8080`, fail-closed non-loopback & cleartext checks, OpenSSL TLS 1.2/1.3, constant-time Bearer / `x-api-key` authentication, bounded payloads/headers/queues, per-client rate limiting, CORS disabled by default, redacted structured logging.
   - **OpenAI-compatible**: `GET /v1/models`, `GET /v1/models/{model}`, `POST /v1/chat/completions` (SSE + non-streaming + tools + JSON Schema), distinct `POST /v1/responses` (semantic SSE + non-streaming), `POST /v1/completions`, `POST /v1/embeddings`.
-  - **Anthropic-compatible**: `POST /v1/messages` (protocol-correct Anthropic SSE + non-streaming + `tool_use`/`tool_result`), `POST /v1/messages/count_tokens`.
+  - **Anthropic-compatible**: `POST /v1/messages` (protocol-correct Anthropic SSE + non-streaming + `tool_use`/`tool_result` + base64 `image`), `POST /v1/messages/count_tokens`.
+  - **Ollama-compatible**: `POST /api/chat` & `POST /api/generate` (`application/x-ndjson` streaming + non-streaming + `keep_alive`), `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/embed`.
   - **Operational**: `GET /health/live`, `GET /health/ready`, optional auth-protected `GET /metrics` (Prometheus format).
 
 ## Building from Source
