@@ -14,10 +14,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # Jobs are chained sequentially (peak parallelism = 1 runner) to stay well
+  # within GitHub Free runner limits and avoid wasting macOS (10x) minutes if
+  # a cheaper Linux (1x) or Windows (2x) build fails first.
   build-darwin-arm64:
     name: Build & Package macOS Darwin ARM64
+    needs: build-windows-x86_64
     runs-on: macos-26
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -80,7 +89,9 @@ jobs:
 
   build-windows-x86_64:
     name: Build & Package Windows x86_64
+    needs: build-linux-arm64
     runs-on: windows-2022
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -148,6 +159,7 @@ jobs:
   build-linux-x86_64:
     name: Build & Package Linux x86_64
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -202,7 +214,9 @@ jobs:
 
   build-linux-arm64:
     name: Build & Package Linux ARM64
+    needs: build-linux-x86_64
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -263,6 +277,7 @@ jobs:
       - build-linux-x86_64
       - build-linux-arm64
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write

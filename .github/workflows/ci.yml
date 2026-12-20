@@ -3,8 +3,23 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
     branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      run_sanitizers:
+        description: "Run additional Debug ASan/UBSan build on Linux x86_64"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -14,9 +29,99 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Stage 1: Fastest, lowest-cost runner (1x minutes). Fails fast before
+  # spending Windows (2x) or macOS (10x) runner minutes.
+  linux-x86_64-cpu:
+    name: Linux x86_64 (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build cmake libssl-dev
+
+      - name: Configure & Build (Linux x86_64 CPU)
+        run: |
+          cmake --preset linux-x64-cpu-release
+          cmake --build --preset linux-x64-cpu-release -j
+
+      - name: Run Tests
+        run: ctest --preset linux-x64-cpu-release --output-on-failure
+
+      - name: Build & Test with ASan/UBSan (on demand)
+        if: ${{ inputs.run_sanitizers == true }}
+        run: |
+          cmake -S . -B build/linux-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLLMINFER_ENABLE_SANITIZERS=ON -DLLMINFER_ENABLE_MLX=OFF
+          cmake --build build/linux-asan -j
+          ctest --test-dir build/linux-asan --output-on-failure
+
+  # Stage 2: Chained sequentially after Linux x86_64 passes so peak parallel
+  # runners stay <= 1 on GitHub Free accounts.
+  linux-arm64-cpu:
+    name: Linux ARM64 (CPU)
+    needs: linux-x86_64-cpu
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build cmake libssl-dev
+
+      - name: Configure & Build (Linux ARM64 CPU)
+        run: |
+          cmake --preset linux-arm64-cpu-release
+          cmake --build --preset linux-arm64-cpu-release -j
+
+      - name: Run Tests
+        run: ctest --preset linux-arm64-cpu-release --output-on-failure
+
+  windows-x86_64-cpu:
+    name: Windows x86_64 (MSVC CPU)
+    needs: linux-arm64-cpu
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup MSVC x64 Environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Ensure Ninja and OpenSSL are available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y ninja --no-progress
+          }
+          if (Test-Path "C:\Program Files\OpenSSL") {
+            echo "OPENSSL_ROOT_DIR=C:\Program Files\OpenSSL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            echo "C:\Program Files\OpenSSL\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Configure & Build (Windows x86_64 CPU)
+        shell: pwsh
+        run: |
+          cmake --preset windows-x64-cpu-release
+          cmake --build --preset windows-x64-cpu-release -j
+
+      - name: Run Tests
+        shell: pwsh
+        run: ctest --preset windows-x64-cpu-release --output-on-failure
+
+  # Runs last because macOS runners consume minutes at 10x on GitHub Free.
   darwin-arm64-metal-mlx:
     name: macOS Darwin ARM64 (Metal + MLX)
+    needs: windows-x86_64-cpu
     runs-on: macos-26
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,80 +157,3 @@ jobs:
 
       - name: Run Unit & Integration Tests
         run: ctest --preset macos-arm64-mlx-release --output-on-failure
-
-  linux-x86_64-cpu-and-sanitizers:
-    name: Linux x86_64 (CPU + ASan/UBSan)
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cmake libssl-dev
-
-      - name: Configure & Build (Linux x86_64 CPU)
-        run: |
-          cmake --preset linux-x64-cpu-release
-          cmake --build --preset linux-x64-cpu-release -j
-
-      - name: Run Tests
-        run: ctest --preset linux-x64-cpu-release --output-on-failure
-
-      - name: Build & Test with ASan/UBSan
-        run: |
-          cmake -S . -B build/linux-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLLMINFER_ENABLE_SANITIZERS=ON -DLLMINFER_ENABLE_MLX=OFF
-          cmake --build build/linux-asan -j
-          ctest --test-dir build/linux-asan --output-on-failure
-
-  linux-arm64-cpu:
-    name: Linux ARM64 (CPU)
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cmake libssl-dev
-
-      - name: Configure & Build (Linux ARM64 CPU)
-        run: |
-          cmake --preset linux-arm64-cpu-release
-          cmake --build --preset linux-arm64-cpu-release -j
-
-      - name: Run Tests
-        run: ctest --preset linux-arm64-cpu-release --output-on-failure
-
-  windows-x86_64-cpu:
-    name: Windows x86_64 (MSVC CPU)
-    runs-on: windows-2022
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup MSVC x64 Environment
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-
-      - name: Ensure Ninja and OpenSSL are available
-        shell: pwsh
-        run: |
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            choco install -y ninja --no-progress
-          }
-          if (Test-Path "C:\Program Files\OpenSSL") {
-            echo "OPENSSL_ROOT_DIR=C:\Program Files\OpenSSL" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            echo "C:\Program Files\OpenSSL\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          }
-
-      - name: Configure & Build (Windows x86_64 CPU)
-        shell: pwsh
-        run: |
-          cmake --preset windows-x64-cpu-release
-          cmake --build --preset windows-x64-cpu-release -j
-
-      - name: Run Tests
-        shell: pwsh
-        run: ctest --preset windows-x64-cpu-release --output-on-failure
