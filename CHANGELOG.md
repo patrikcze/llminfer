@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- **Opt-In KV Prefix Cache Policy Across GGUF & MLX**: Added explicit `PrefixCachePolicy` (`Off` default on REST API, opt-in `SessionScoped` via `X-LLMinfer-Cache-Session`, CLI/REPL, and C ABI v2) with deterministic cached-vs-fresh token-ID parity tests, EOS/stop turn invariant checks, penalty parity checks, and cached-vs-uncached TTFT benchmarks across both GGUF and MLX backends.
+- **Structured Outputs & Strict JSON Schema Validation Across GGUF & MLX**: Added strict JSON Schema validation and GBNF compilation (`ToolCallParser`), guided generation support in `llminfer-mlx-worker` (with invalid schema/GBNF rejection and guided cancellation recovery), and OpenAI `/v1/chat/completions` `response_format` + `/v1/responses` `text.format` conformance.
+- **Expanded Chat Template Coverage**: Added `Thinking` omission, `ToolResult.is_error`, Mistral/DeepSeek, and modern architecture family template handling with `override_template` support on MLX.
+- **C ABI v2 & Go/CGO Stability**: Added `llminfer_generate_v2_options_t` / `llminfer_generate_ex`, `llminfer_count_tokens_json`, and prefix-cache telemetry (`cached_tokens`, `reused`) while preserving backwards compatibility with ABI v1; verified with ASan+UBSan, TSan, C ABI, and Go/CGO embedding tests.
+
+### Fixed
+- **Protocol Conformance & Error Containment**: Enforced strict 400 `invalid_request_error` validation for empty `/v1/responses` `input:[]`, invalid `tool_calls[].function.arguments` types, undeclared `tool_choice` names, invalid `thinking` configs, and invalid JSON schemas across OpenAI and Anthropic adapters.
+- **UBSan & Cross-Platform Compatibility**: Eliminated UBSan enum-load UB on invalid `prefix_cache_policy` values in `llminfer_generate_ex`, switched `test_api_server.cpp` env helpers to portable `_putenv_s` on Windows MSVC, and raised structured-output test token budgets for small CI fixture models.
+
 ## [0.2.1] - 2026-12-20
 
 ### Added
