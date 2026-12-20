@@ -1099,7 +1099,7 @@ Result<void> ApiServer::start() {
             write_protocol_error(res, inputs.error(), false);
             return;
         }
-        auto er = runtime_.embed(inputs.value());
+        auto er = runtime_.embed(inputs.value(), {}, model);
         if (!er.ok()) {
             write_protocol_error(res, er.error(), false);
             return;
@@ -1128,7 +1128,7 @@ Result<void> ApiServer::start() {
             write_protocol_error(res, parsed.error(), true);
             return;
         }
-        auto cnt = runtime_.count_tokens(parsed.value().messages, parsed.value().tools, parsed.value().tool_choice);
+        auto cnt = runtime_.count_tokens(parsed.value().messages, parsed.value().tools, parsed.value().tool_choice, "", parsed.value().model);
         if (!cnt.ok()) {
             write_protocol_error(res, cnt.error(), true);
             return;
@@ -1193,7 +1193,7 @@ Result<void> ApiServer::start() {
 
         // Pre-count input tokens accurately for message_start
         uint32_t est_input_tokens = 0;
-        if (auto c = runtime_.count_tokens(gen_req.messages, gen_req.tools, gen_req.tool_choice); c.ok()) {
+        if (auto c = runtime_.count_tokens(gen_req.messages, gen_req.tools, gen_req.tool_choice, "", gen_req.model); c.ok()) {
             est_input_tokens = c.value();
         }
 

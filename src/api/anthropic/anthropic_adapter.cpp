@@ -21,21 +21,25 @@ Result<void> validate_model(const std::string& requested, const InferenceRuntime
     if (requested.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "Missing required field 'model'", {}, "model");
     }
-    auto st = runtime.status();
-    if (!st.model_loaded) {
-        return Error::make(ErrorCode::ModelNotFound, "No model is currently loaded on the server");
-    }
+    const bool is_registered = runtime.model_manager().find_registered(requested).has_value();
+    const auto st = runtime.status();
+    const bool matches_active =
+        st.model_loaded && (requested == st.active_model_alias || requested == st.active_model_id || requested == "default");
+
     if ((requested.find('/') != std::string::npos || requested.find('\\') != std::string::npos ||
          requested.find("..") != std::string::npos) &&
-        requested != st.active_model_alias && requested != st.active_model_id) {
+        !is_registered && !matches_active) {
         return Error::make(ErrorCode::Forbidden, "Arbitrary filesystem paths are not allowed in 'model'", {}, "model");
     }
-    if (requested != st.active_model_alias && requested != st.active_model_id && requested != "default") {
-        return Error::make(ErrorCode::ModelNotFound,
-                           "Requested model '" + requested + "' is not loaded (active: '" + st.active_model_alias + "')",
-                           {}, "model");
+    if (is_registered || matches_active) {
+        return Result<void>::success();
     }
-    return Result<void>::success();
+    if (!st.model_loaded && runtime.model_manager().list_registered().empty()) {
+        return Error::make(ErrorCode::ModelNotFound, "No model is currently loaded on the server");
+    }
+    return Error::make(ErrorCode::ModelNotFound,
+                       "Requested model '" + requested + "' is not loaded or registered",
+                       {}, "model");
 }
 
 } // namespace
@@ -80,7 +84,7 @@ Result<GenerationRequest> parse_messages_request(
 
     GenerationRequest req;
     req.request_id = next_msg_id();
-    req.model = runtime.status().active_model_alias;
+    req.model = (model == "default") ? runtime.status().active_model_alias : model;
     req.session_boundary_id = client_boundary;
     if (body.contains("stream") && !body["stream"].is_null()) {
         if (!body["stream"].is_boolean()) {

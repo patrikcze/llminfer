@@ -10,6 +10,24 @@
 
 namespace llminfer {
 
+struct RegisteredModelConfig {
+    std::string id;
+    std::vector<std::string> aliases;
+    std::string path;
+    BackendType backend = BackendType::Auto;
+    std::string mmproj_path;
+    bool mmproj_use_gpu = true;
+    std::string draft_model_path;
+    int32_t draft_max_tokens = 5;
+    uint32_t context_size = 0;
+    int32_t gpu_layers = -1;
+    uint32_t max_parallel_sequences = 1;
+    bool embeddings = false;
+    bool pinned = false;
+    bool preload = false;
+    uint32_t idle_timeout_seconds = 0; // 0 = inherit runtime default
+};
+
 struct RuntimeConfig {
     BackendType backend = BackendType::Auto;
     uint32_t max_parallel_requests = 1;
@@ -19,6 +37,16 @@ struct RuntimeConfig {
     std::vector<std::string> model_search_dirs;
     std::map<std::string, std::string> model_aliases;
     std::string mlx_worker_path;
+    // Phase IV: Multi-model residency & memory budgeting
+    uint32_t max_resident_models = 4;
+    uint64_t memory_budget_bytes = 0; // 0 = conservative auto (75% of system/unified RAM)
+    uint32_t model_idle_timeout_seconds = 600;
+    uint32_t max_concurrent_loads = 1;
+    uint32_t model_load_timeout_seconds = 300;
+    std::string default_model_id;
+    std::vector<RegisteredModelConfig> registered_models;
+    // Phase IV: Media security (remote image URL fetching MUST default to false)
+    bool allow_remote_image_urls = false;
 };
 
 struct ModelConfig {
@@ -42,6 +70,13 @@ struct ModelConfig {
     std::string chat_template;
     bool embeddings = false;
     PrefixCachePolicy prefix_cache_policy = PrefixCachePolicy::SessionScoped;
+    std::string mmproj_path;
+    bool mmproj_use_gpu = true;
+    std::string draft_model_path;
+    int32_t draft_max_tokens = 5;
+    int32_t draft_min_tokens = 1;
+    int32_t draft_gpu_layers = -1;
+    uint32_t max_parallel_sequences = 1;
 };
 
 struct ServerConfig {

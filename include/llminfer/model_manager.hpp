@@ -1,10 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "llminfer/config.hpp"
 #include "llminfer/error.hpp"
 #include "llminfer/types.hpp"
 
@@ -18,7 +21,33 @@ struct DiscoveredModel {
     uint64_t size_bytes = 0;
     bool is_sharded = false;
     uint32_t shard_count = 1;
-    std::string source; // "alias", "search_dir", "hf_cache", "explicit"
+    std::string source; // "registry", "alias", "search_dir", "hf_cache", "explicit"
+};
+
+struct ModelRegistryEntry {
+    std::string id;
+    std::vector<std::string> aliases;
+    BackendType backend = BackendType::Auto;
+    std::string canonical_path;
+    ModelFormat format = ModelFormat::Unknown;
+    std::string architecture;
+    std::string quantization;
+    ModelLoadOptions load_options;
+    bool pinned = false;
+    bool preload = false;
+    uint32_t idle_timeout_seconds = 0; // 0 = inherit runtime default
+    // Memory accounting (clearly distinguishing estimated, reserved, and measured)
+    uint64_t estimated_memory_bytes = 0;
+    uint64_t reserved_memory_bytes = 0;
+    uint64_t measured_memory_bytes = 0;
+    // Lifecycle state machine & residency telemetry
+    ModelResidencyState state = ModelResidencyState::Registered;
+    std::chrono::steady_clock::time_point last_access{};
+    uint32_t active_leases = 0;
+    uint64_t load_count = 0;
+    uint64_t failure_count = 0;
+    double last_load_ms = 0.0;
+    std::string last_error;
 };
 
 struct ShardValidationResult {
@@ -65,9 +94,28 @@ public:
     // Inspects metadata for a resolved model identifier.
     Result<ModelMetadata> inspect(const std::string& identifier, bool allow_filesystem_path) const;
 
+    // Thread-safe multi-model registry operations (Phase IV).
+    Result<void> register_model(const RegisteredModelConfig& cfg, const ModelLoadOptions& base_opts = {});
+    bool unregister_model(const std::string& id);
+    std::optional<ModelRegistryEntry> find_registered(const std::string& id_or_alias) const;
+    std::vector<ModelRegistryEntry> list_registered() const;
+    void set_entry_state(
+        const std::string& id,
+        ModelResidencyState state,
+        uint64_t reserved_bytes = 0,
+        uint64_t measured_bytes = 0,
+        double load_ms = 0.0,
+        const std::string& error_msg = {});
+    void update_entry_leases(const std::string& id, uint32_t active_leases, bool touch_access = true);
+    void set_entry_idle_timeout(const std::string& id, uint32_t idle_timeout_seconds);
+    std::vector<std::string> select_lru_eviction_candidates(const std::string& exclude_id = {}) const;
+
 private:
+    mutable std::mutex registry_mu_;
     std::vector<std::string> search_dirs_;
     std::map<std::string, std::string> aliases_;
+    std::map<std::string, ModelRegistryEntry> registry_;
+    std::map<std::string, std::string> alias_to_id_;
     bool discover_hf_cache_ = true;
 };
 

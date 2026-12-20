@@ -100,9 +100,19 @@ struct ToolChoice {
 
 enum class ContentBlockType {
     Text,
+    Image,
     Thinking,
     ToolUse,
     ToolResult,
+};
+
+struct ImagePayload {
+    std::vector<uint8_t> bytes;
+    std::string media_type; // "image/png", "image/jpeg", "image/webp", "image/gif"
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::string detail;     // "auto" | "low" | "high"
+    std::string sha256_hex; // computed upon validation
 };
 
 struct ContentBlock {
@@ -113,7 +123,30 @@ struct ContentBlock {
     std::string tool_name;
     std::string tool_input_json;
     bool is_error = false;
+    // For Image (placed at end to preserve aggregate-init compatibility)
+    std::shared_ptr<const ImagePayload> image;
 };
+
+enum class ModelResidencyState {
+    Registered,
+    Unloaded,
+    Loading,
+    Ready,
+    Unloading,
+    Failed,
+};
+
+inline const char* model_residency_state_name(ModelResidencyState s) noexcept {
+    switch (s) {
+        case ModelResidencyState::Registered: return "registered";
+        case ModelResidencyState::Unloaded: return "unloaded";
+        case ModelResidencyState::Loading: return "loading";
+        case ModelResidencyState::Ready: return "ready";
+        case ModelResidencyState::Unloading: return "unloading";
+        case ModelResidencyState::Failed: return "failed";
+    }
+    return "unknown";
+}
 
 struct Message {
     Role role = Role::User;
@@ -186,6 +219,14 @@ struct ModelLoadOptions {
     ContextOverflowPolicy overflow_policy = ContextOverflowPolicy::Reject;
     std::string chat_template_override;
     PrefixCachePolicy prefix_cache_policy = PrefixCachePolicy::SessionScoped;
+    // Phase IV: Multimodal projector, speculative decoding, and continuous batching
+    std::string mmproj_path;
+    bool mmproj_use_gpu = true;
+    std::string draft_model_path;
+    int32_t draft_max_tokens = 5;
+    int32_t draft_min_tokens = 1;
+    int32_t draft_gpu_layers = -1;
+    uint32_t max_parallel_sequences = 1;
 };
 
 enum class FinishReason {
@@ -239,6 +280,11 @@ struct PerformanceMetrics {
     uint64_t vram_bytes = 0;
     bool prefix_cache_reused = false;
     std::string full_prefill_reason;
+    // Phase IV: Vision & speculative decoding telemetry
+    double image_preprocess_ms = 0.0;
+    bool speculative_active = false;
+    uint32_t draft_proposed_tokens = 0;
+    uint32_t draft_accepted_tokens = 0;
 };
 
 struct BackendCapabilities {
@@ -259,6 +305,8 @@ struct BackendCapabilities {
     bool supports_grammar = false;
     bool supports_tool_calling = true;
     bool supports_embeddings = false;
+    bool supports_vision = false;
+    bool supports_speculative_decoding = false;
     bool supports_cancellation = true;
     // Explicit concurrency & session capabilities (never conflated with HTTP connection count)
     uint32_t max_parallel_sessions = 1;
@@ -291,6 +339,9 @@ struct ModelMetadata {
     std::string chat_template;
     bool has_chat_template = false;
     bool supports_embeddings = false;
+    bool supports_vision = false;
+    std::string mmproj_path;
+    std::string draft_model_path;
     std::map<std::string, std::string> extra;
 };
 

@@ -63,6 +63,13 @@ ModelLoadOptions AppConfig::to_load_options() const {
     opts.overflow_policy = model.overflow_policy;
     opts.chat_template_override = model.chat_template;
     opts.prefix_cache_policy = model.prefix_cache_policy;
+    opts.mmproj_path = model.mmproj_path;
+    opts.mmproj_use_gpu = model.mmproj_use_gpu;
+    opts.draft_model_path = model.draft_model_path;
+    opts.draft_max_tokens = model.draft_max_tokens;
+    opts.draft_min_tokens = model.draft_min_tokens;
+    opts.draft_gpu_layers = model.draft_gpu_layers;
+    opts.max_parallel_sequences = model.max_parallel_sequences;
     return opts;
 }
 
@@ -130,7 +137,7 @@ Result<AppConfig> load_config_file(const std::string& path) {
     }
 
     auto chk = check_unknown_keys(root, "", {
-        "runtime", "model", "sampling", "server", "security", "tls"
+        "runtime", "model", "models", "sampling", "server", "security", "tls"
     });
     if (!chk.ok()) return chk.error();
 
@@ -139,7 +146,10 @@ Result<AppConfig> load_config_file(const std::string& path) {
     if (auto* tbl = root["runtime"].as_table()) {
         auto r = check_unknown_keys(*tbl, "runtime", {
             "backend", "max_parallel_requests", "max_queued_requests",
-            "log_level", "log_prompts", "model_search_dirs", "model_aliases", "mlx_worker_path"
+            "log_level", "log_prompts", "model_search_dirs", "model_aliases", "mlx_worker_path",
+            "max_resident_models", "memory_budget_bytes", "model_idle_timeout_seconds",
+            "max_concurrent_loads", "model_load_timeout_seconds", "default_model_id",
+            "allow_remote_image_urls"
         });
         if (!r.ok()) return r.error();
 
@@ -175,6 +185,73 @@ Result<AppConfig> load_config_file(const std::string& path) {
                 }
             }
         }
+        if (auto v = (*tbl)["max_resident_models"].value<int64_t>()) {
+            if (*v < 1 || *v > 64) {
+                return Error::make(ErrorCode::InvalidConfig, "runtime.max_resident_models must be in [1, 64]");
+            }
+            cfg.runtime.max_resident_models = static_cast<uint32_t>(*v);
+        }
+        if (auto v = (*tbl)["memory_budget_bytes"].value<int64_t>()) {
+            if (*v < 0) return Error::make(ErrorCode::InvalidConfig, "runtime.memory_budget_bytes must be >= 0");
+            cfg.runtime.memory_budget_bytes = static_cast<uint64_t>(*v);
+        }
+        if (auto v = (*tbl)["model_idle_timeout_seconds"].value<int64_t>()) {
+            if (*v < 0 || *v > 86400) {
+                return Error::make(ErrorCode::InvalidConfig, "runtime.model_idle_timeout_seconds must be in [0, 86400]");
+            }
+            cfg.runtime.model_idle_timeout_seconds = static_cast<uint32_t>(*v);
+        }
+        if (auto v = (*tbl)["max_concurrent_loads"].value<int64_t>()) {
+            if (*v < 1 || *v > 8) return Error::make(ErrorCode::InvalidConfig, "runtime.max_concurrent_loads must be in [1, 8]");
+            cfg.runtime.max_concurrent_loads = static_cast<uint32_t>(*v);
+        }
+        if (auto v = (*tbl)["model_load_timeout_seconds"].value<int64_t>()) {
+            if (*v < 5 || *v > 3600) return Error::make(ErrorCode::InvalidConfig, "runtime.model_load_timeout_seconds must be in [5, 3600]");
+            cfg.runtime.model_load_timeout_seconds = static_cast<uint32_t>(*v);
+        }
+        if (auto v = (*tbl)["default_model_id"].value<std::string>()) cfg.runtime.default_model_id = *v;
+        if (auto v = (*tbl)["allow_remote_image_urls"].value<bool>()) cfg.runtime.allow_remote_image_urls = *v;
+    }
+
+    if (auto* arr = root["models"].as_array()) {
+        for (const auto& elem : *arr) {
+            auto* mt = elem.as_table();
+            if (!mt) return Error::make(ErrorCode::InvalidConfig, "Each [[models]] entry must be a TOML table");
+            auto mr = check_unknown_keys(*mt, "models", {
+                "id", "aliases", "path", "backend", "mmproj_path", "mmproj_use_gpu",
+                "draft_model_path", "draft_max_tokens", "context_size", "gpu_layers",
+                "max_parallel_sequences", "embeddings", "pinned", "preload", "idle_timeout_seconds"
+            });
+            if (!mr.ok()) return mr.error();
+            RegisteredModelConfig rmc;
+            if (auto v = (*mt)["id"].value<std::string>()) rmc.id = *v;
+            if (auto v = (*mt)["path"].value<std::string>()) rmc.path = *v;
+            if (rmc.id.empty() || rmc.path.empty()) {
+                return Error::make(ErrorCode::InvalidConfig, "Each [[models]] entry requires non-empty 'id' and 'path'");
+            }
+            if (auto* a = (*mt)["aliases"].as_array()) {
+                for (const auto& ae : *a) {
+                    if (auto s = ae.value<std::string>()) rmc.aliases.push_back(*s);
+                }
+            }
+            if (auto v = (*mt)["backend"].value<std::string>()) {
+                auto b = parse_backend_type(*v);
+                if (!b.ok()) return b.error();
+                rmc.backend = b.value();
+            }
+            if (auto v = (*mt)["mmproj_path"].value<std::string>()) rmc.mmproj_path = *v;
+            if (auto v = (*mt)["mmproj_use_gpu"].value<bool>()) rmc.mmproj_use_gpu = *v;
+            if (auto v = (*mt)["draft_model_path"].value<std::string>()) rmc.draft_model_path = *v;
+            if (auto v = (*mt)["draft_max_tokens"].value<int64_t>()) rmc.draft_max_tokens = static_cast<int32_t>(std::clamp<int64_t>(*v, 1, 32));
+            if (auto v = (*mt)["context_size"].value<int64_t>()) rmc.context_size = static_cast<uint32_t>(std::clamp<int64_t>(*v, 0, 1048576));
+            if (auto v = (*mt)["gpu_layers"].value<int64_t>()) rmc.gpu_layers = static_cast<int32_t>(*v);
+            if (auto v = (*mt)["max_parallel_sequences"].value<int64_t>()) rmc.max_parallel_sequences = static_cast<uint32_t>(std::clamp<int64_t>(*v, 1, 16));
+            if (auto v = (*mt)["embeddings"].value<bool>()) rmc.embeddings = *v;
+            if (auto v = (*mt)["pinned"].value<bool>()) rmc.pinned = *v;
+            if (auto v = (*mt)["preload"].value<bool>()) rmc.preload = *v;
+            if (auto v = (*mt)["idle_timeout_seconds"].value<int64_t>()) rmc.idle_timeout_seconds = static_cast<uint32_t>(std::clamp<int64_t>(*v, 0, 86400));
+            cfg.runtime.registered_models.push_back(std::move(rmc));
+        }
     }
 
     if (auto* tbl = root["model"].as_table()) {
@@ -182,7 +259,9 @@ Result<AppConfig> load_config_file(const std::string& path) {
             "alias", "path", "context_size", "gpu_layers", "device", "tensor_split",
             "batch_size", "microbatch_size", "threads", "threads_batch",
             "flash_attention", "use_mmap", "use_mlock", "kv_cache_type_k", "kv_cache_type_v",
-            "allow_context_shift", "overflow_policy", "chat_template", "embeddings", "prefix_cache_policy"
+            "allow_context_shift", "overflow_policy", "chat_template", "embeddings", "prefix_cache_policy",
+            "mmproj_path", "mmproj_use_gpu", "draft_model_path", "draft_max_tokens", "draft_min_tokens",
+            "draft_gpu_layers", "max_parallel_sequences"
         });
         if (!r.ok()) return r.error();
 

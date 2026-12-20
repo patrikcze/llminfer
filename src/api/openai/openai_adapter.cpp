@@ -29,26 +29,28 @@ Result<void> validate_requested_model(const std::string& requested, const Infere
     if (requested.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "Missing required field 'model'", {}, "model");
     }
+    const bool is_registered = runtime.model_manager().find_registered(requested).has_value();
+    const auto st = runtime.status();
+    const bool matches_active =
+        st.model_loaded && (requested == st.active_model_alias || requested == st.active_model_id || requested == "default");
+
     if (requested.find('/') != std::string::npos || requested.find('\\') != std::string::npos ||
         requested.find("..") != std::string::npos) {
-        // Only allow if it explicitly matches the loaded model ID (e.g. HF repo id like mlx-community/Qwen3)
-        auto st = runtime.status();
-        if (!st.model_loaded || (requested != st.active_model_alias && requested != st.active_model_id)) {
+        if (!is_registered && !matches_active) {
             return Error::make(ErrorCode::Forbidden,
                                "Arbitrary filesystem paths are not permitted in API 'model' field",
                                "Query GET /v1/models for available model IDs", "model");
         }
     }
-    auto st = runtime.status();
-    if (!st.model_loaded) {
+    if (is_registered || matches_active) {
+        return Result<void>::success();
+    }
+    if (!st.model_loaded && runtime.model_manager().list_registered().empty()) {
         return Error::make(ErrorCode::ModelNotFound, "No model is currently loaded on the server");
     }
-    if (requested != st.active_model_alias && requested != st.active_model_id && requested != "default") {
-        return Error::make(ErrorCode::ModelNotFound,
-                           "Requested model '" + requested + "' is not loaded (active model: '" +
-                           st.active_model_alias + "')", {}, "model");
-    }
-    return Result<void>::success();
+    return Error::make(ErrorCode::ModelNotFound,
+                       "Requested model '" + requested + "' is not loaded or registered",
+                       "Query GET /v1/models for available model IDs", "model");
 }
 
 Result<void> parse_common_tools(
@@ -232,17 +234,37 @@ nlohmann::json format_error(const Error& err) {
 
 nlohmann::json build_models_list(const InferenceRuntime& runtime) {
     nlohmann::json data = nlohmann::json::array();
-    const auto st = runtime.status();
     const int64_t now = unix_now();
-    if (st.model_loaded) {
+    std::set<std::string> seen_ids;
+
+    // 1. Registered multi-model entries (never expose local filesystem paths)
+    for (const auto& reg : runtime.model_manager().list_registered()) {
+        seen_ids.insert(reg.id);
         data.push_back({
-            {"id", st.active_model_alias},
+            {"id", reg.id},
             {"object", "model"},
             {"created", now},
             {"owned_by", "local"},
-            {"backend", st.active_backend},
-            {"context_window", st.context_capacity}
+            {"backend", backend_type_name(reg.backend)},
+            {"residency", model_residency_state_name(reg.state)},
+            {"context_window", reg.load_options.context_size}
         });
+    }
+
+    // 2. Currently resident models (covers single-model CLI/serve mode)
+    for (const auto& res : runtime.list_resident_models()) {
+        const std::string disp_id = res.alias.empty() ? res.id : res.alias;
+        if (seen_ids.insert(disp_id).second && seen_ids.insert(res.id).second) {
+            data.push_back({
+                {"id", disp_id},
+                {"object", "model"},
+                {"created", now},
+                {"owned_by", "local"},
+                {"backend", res.backend},
+                {"residency", "ready"},
+                {"context_window", res.context_capacity}
+            });
+        }
     }
     return {
         {"object", "list"},
@@ -251,6 +273,17 @@ nlohmann::json build_models_list(const InferenceRuntime& runtime) {
 }
 
 Result<nlohmann::json> build_model_object(const InferenceRuntime& runtime, const std::string& model_id) {
+    if (auto reg = runtime.model_manager().find_registered(model_id); reg.has_value()) {
+        return nlohmann::json{
+            {"id", reg->id},
+            {"object", "model"},
+            {"created", unix_now()},
+            {"owned_by", "local"},
+            {"backend", backend_type_name(reg->backend)},
+            {"residency", model_residency_state_name(reg->state)},
+            {"context_window", reg->load_options.context_size}
+        };
+    }
     const auto st = runtime.status();
     if (!st.model_loaded || (model_id != st.active_model_alias && model_id != st.active_model_id)) {
         return Error::make(ErrorCode::ModelNotFound, "Model not found: " + model_id, {}, "model");
@@ -319,7 +352,7 @@ Result<GenerationRequest> parse_chat_completions_request(
 
     GenerationRequest req;
     req.request_id = next_prefixed_id("chatcmpl-");
-    req.model = runtime.status().active_model_alias;
+    req.model = (model == "default") ? runtime.status().active_model_alias : model;
     req.session_boundary_id = client_boundary;
     if (body.contains("stream") && !body["stream"].is_null()) {
         if (!body["stream"].is_boolean()) {
@@ -665,7 +698,7 @@ Result<ParsedResponsesRequest> parse_responses_request(
     out.response_id = next_prefixed_id("resp_");
     out.message_item_id = next_prefixed_id("msg_");
     out.gen_req.request_id = out.response_id;
-    out.gen_req.model = runtime.status().active_model_alias;
+    out.gen_req.model = (model == "default") ? runtime.status().active_model_alias : model;
     out.gen_req.session_boundary_id = client_boundary;
     if (body.contains("stream") && !body["stream"].is_null()) {
         if (!body["stream"].is_boolean()) {
@@ -933,7 +966,7 @@ Result<GenerationRequest> parse_legacy_completions_request(
 
     GenerationRequest req;
     req.request_id = next_prefixed_id("cmpl-");
-    req.model = runtime.status().active_model_alias;
+    req.model = (model == "default") ? runtime.status().active_model_alias : model;
     req.is_raw_completion = true;
     req.raw_prompt = body["prompt"].get<std::string>();
     req.session_boundary_id = client_boundary;
@@ -1088,7 +1121,7 @@ Result<std::vector<std::string>> parse_embeddings_request(
     const std::string model = body["model"].get<std::string>();
     auto mchk = validate_requested_model(model, runtime);
     if (!mchk.ok()) return mchk.error();
-    out_model = runtime.status().active_model_alias;
+    out_model = (model == "default") ? runtime.status().active_model_alias : model;
 
     if (!body.contains("input")) {
         return Error::make(ErrorCode::InvalidArgument, "Missing required field 'input'", {}, "input");

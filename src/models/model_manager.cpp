@@ -478,11 +478,156 @@ void ModelManager::set_search_dirs(std::vector<std::string> dirs) {
 }
 
 void ModelManager::set_aliases(std::map<std::string, std::string> aliases) {
+    std::lock_guard<std::mutex> lk(registry_mu_);
     aliases_ = std::move(aliases);
 }
 
 void ModelManager::add_alias(const std::string& alias, const std::string& path) {
+    std::lock_guard<std::mutex> lk(registry_mu_);
     aliases_[alias] = path;
+}
+
+Result<void> ModelManager::register_model(const RegisteredModelConfig& cfg, const ModelLoadOptions& base_opts) {
+    if (cfg.id.empty() || cfg.path.empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "Registered model requires non-empty id and path");
+    }
+    auto meta_res = inspect_model_path(cfg.path);
+    if (!meta_res.ok()) return meta_res.error();
+    const auto& meta = meta_res.value();
+
+    ModelRegistryEntry entry;
+    entry.id = cfg.id;
+    entry.aliases = cfg.aliases;
+    entry.backend = cfg.backend;
+    entry.canonical_path = meta.path;
+    entry.format = meta.format;
+    entry.architecture = meta.architecture;
+    entry.quantization = meta.quantization;
+    entry.load_options = base_opts;
+    if (cfg.backend != BackendType::Auto) entry.load_options.backend = cfg.backend;
+    if (cfg.context_size > 0) entry.load_options.context_size = cfg.context_size;
+    if (cfg.gpu_layers >= 0 || cfg.gpu_layers == -1) entry.load_options.gpu_layers = cfg.gpu_layers;
+    if (!cfg.mmproj_path.empty()) entry.load_options.mmproj_path = cfg.mmproj_path;
+    entry.load_options.mmproj_use_gpu = cfg.mmproj_use_gpu;
+    if (!cfg.draft_model_path.empty()) entry.load_options.draft_model_path = cfg.draft_model_path;
+    if (cfg.draft_max_tokens > 0) entry.load_options.draft_max_tokens = cfg.draft_max_tokens;
+    if (cfg.max_parallel_sequences > 1) entry.load_options.max_parallel_sequences = cfg.max_parallel_sequences;
+    entry.load_options.embeddings = cfg.embeddings;
+    entry.pinned = cfg.pinned;
+    entry.preload = cfg.preload;
+    entry.idle_timeout_seconds = cfg.idle_timeout_seconds;
+    // Conservative estimate: weights + 25% KV/scratch + optional mmproj/draft file sizes
+    uint64_t est = meta.file_size_bytes + (meta.file_size_bytes / 4) + (128ULL * 1024ULL * 1024ULL);
+    std::error_code ec;
+    if (!entry.load_options.mmproj_path.empty() && fs::exists(entry.load_options.mmproj_path, ec)) {
+        est += fs::file_size(entry.load_options.mmproj_path, ec);
+    }
+    if (!entry.load_options.draft_model_path.empty() && fs::exists(entry.load_options.draft_model_path, ec)) {
+        est += fs::file_size(entry.load_options.draft_model_path, ec);
+    }
+    entry.estimated_memory_bytes = est;
+    entry.state = ModelResidencyState::Unloaded;
+    entry.last_access = std::chrono::steady_clock::now();
+
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    registry_[entry.id] = entry;
+    for (const auto& a : entry.aliases) {
+        if (!a.empty()) alias_to_id_[a] = entry.id;
+    }
+    return Result<void>::success();
+}
+
+bool ModelManager::unregister_model(const std::string& id) {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    auto it = registry_.find(id);
+    if (it == registry_.end()) return false;
+    for (const auto& a : it->second.aliases) {
+        alias_to_id_.erase(a);
+    }
+    registry_.erase(it);
+    return true;
+}
+
+std::optional<ModelRegistryEntry> ModelManager::find_registered(const std::string& id_or_alias) const {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    if (auto it = registry_.find(id_or_alias); it != registry_.end()) {
+        return it->second;
+    }
+    if (auto ait = alias_to_id_.find(id_or_alias); ait != alias_to_id_.end()) {
+        if (auto it = registry_.find(ait->second); it != registry_.end()) {
+            return it->second;
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<ModelRegistryEntry> ModelManager::list_registered() const {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    std::vector<ModelRegistryEntry> out;
+    out.reserve(registry_.size());
+    for (const auto& [_, e] : registry_) out.push_back(e);
+    return out;
+}
+
+void ModelManager::set_entry_state(
+    const std::string& id,
+    ModelResidencyState state,
+    uint64_t reserved_bytes,
+    uint64_t measured_bytes,
+    double load_ms,
+    const std::string& error_msg) {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    auto it = registry_.find(id);
+    if (it == registry_.end()) return;
+    it->second.state = state;
+    if (state == ModelResidencyState::Ready) {
+        it->second.reserved_memory_bytes = reserved_bytes;
+        it->second.measured_memory_bytes = measured_bytes;
+        it->second.last_load_ms = load_ms;
+        it->second.load_count++;
+        it->second.last_error.clear();
+        it->second.last_access = std::chrono::steady_clock::now();
+    } else if (state == ModelResidencyState::Unloaded) {
+        it->second.reserved_memory_bytes = 0;
+        it->second.measured_memory_bytes = 0;
+    } else if (state == ModelResidencyState::Failed) {
+        it->second.reserved_memory_bytes = 0;
+        it->second.failure_count++;
+        it->second.last_error = error_msg;
+    }
+}
+
+void ModelManager::update_entry_leases(const std::string& id, uint32_t active_leases, bool touch_access) {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    auto it = registry_.find(id);
+    if (it == registry_.end()) return;
+    it->second.active_leases = active_leases;
+    if (touch_access) it->second.last_access = std::chrono::steady_clock::now();
+}
+
+void ModelManager::set_entry_idle_timeout(const std::string& id, uint32_t idle_timeout_seconds) {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    auto it = registry_.find(id);
+    if (it == registry_.end()) return;
+    it->second.idle_timeout_seconds = idle_timeout_seconds;
+}
+
+std::vector<std::string> ModelManager::select_lru_eviction_candidates(const std::string& exclude_id) const {
+    std::lock_guard<std::mutex> lk(registry_mu_);
+    std::vector<const ModelRegistryEntry*> cands;
+    for (const auto& [id, e] : registry_) {
+        if (id == exclude_id) continue;
+        if (e.state != ModelResidencyState::Ready) continue;
+        if (e.pinned || e.active_leases > 0) continue;
+        cands.push_back(&e);
+    }
+    std::sort(cands.begin(), cands.end(), [](const ModelRegistryEntry* a, const ModelRegistryEntry* b) {
+        return a->last_access < b->last_access;
+    });
+    std::vector<std::string> ids;
+    ids.reserve(cands.size());
+    for (const auto* e : cands) ids.push_back(e->id);
+    return ids;
 }
 
 std::vector<DiscoveredModel> ModelManager::list_models() const {
@@ -490,8 +635,26 @@ std::vector<DiscoveredModel> ModelManager::list_models() const {
     std::set<std::string> seen_paths;
     std::error_code ec;
 
+    // 0. Registered models first (thread-safe snapshot)
+    std::map<std::string, std::string> aliases_snap;
+    {
+        std::lock_guard<std::mutex> lk(registry_mu_);
+        aliases_snap = aliases_;
+        for (const auto& [id, e] : registry_) {
+            DiscoveredModel dm;
+            dm.id = e.id;
+            dm.alias = e.aliases.empty() ? e.id : e.aliases.front();
+            dm.path = e.canonical_path;
+            dm.format = e.format;
+            dm.size_bytes = e.estimated_memory_bytes;
+            dm.source = "registry";
+            seen_paths.insert(e.canonical_path);
+            out.push_back(std::move(dm));
+        }
+    }
+
     // 1. Registered aliases
-    for (const auto& [alias, path_str] : aliases_) {
+    for (const auto& [alias, path_str] : aliases_snap) {
         fs::path p(path_str);
         if (!fs::exists(p, ec)) continue;
         auto canon = fs::weakly_canonical(p, ec).string();
@@ -651,9 +814,28 @@ Result<DiscoveredModel> ModelManager::resolve_model(
         return Error::make(ErrorCode::InvalidArgument, "Model identifier must not be empty", {}, "model");
     }
 
+    // 0. Check thread-safe registry first (ID or alias)
+    if (auto reg = find_registered(identifier); reg.has_value()) {
+        DiscoveredModel dm;
+        dm.id = reg->id;
+        dm.alias = reg->aliases.empty() ? reg->id : reg->aliases.front();
+        dm.path = reg->canonical_path;
+        dm.format = reg->format;
+        dm.size_bytes = reg->estimated_memory_bytes;
+        dm.source = "registry";
+        return dm;
+    }
+
     // 1. Check aliases first
-    if (auto it = aliases_.find(identifier); it != aliases_.end()) {
-        auto meta = inspect_model_path(it->second);
+    std::optional<std::string> alias_target;
+    {
+        std::lock_guard<std::mutex> lk(registry_mu_);
+        if (auto it = aliases_.find(identifier); it != aliases_.end()) {
+            alias_target = it->second;
+        }
+    }
+    if (alias_target.has_value()) {
+        auto meta = inspect_model_path(*alias_target);
         if (!meta.ok()) return meta.error();
         DiscoveredModel dm;
         dm.id = identifier;

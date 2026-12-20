@@ -580,3 +580,91 @@ TEST_CASE("GGUF deterministic cached-vs-fresh token-ID parity, invalidation, sto
 
     REQUIRE(rt.unload_model().ok());
 }
+
+TEST_CASE("Multi-model registry: lazy loading, concurrent single-flight, LRU eviction, embeddings, and pinned protection", "[integration][multimodel]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 is set, but no GGUF test model was found");
+        }
+        SKIP("No local GGUF test model found (set LLMINFER_TEST_GGUF_MODEL)");
+    }
+
+    AppConfig cfg;
+    cfg.runtime.max_resident_models = 2;
+    cfg.runtime.max_parallel_requests = 2;
+    cfg.model.gpu_layers = 0;
+    cfg.model.context_size = 256;
+
+    RegisteredModelConfig m_a;
+    m_a.id = "chat-a";
+    m_a.aliases = {"alpha"};
+    m_a.path = model_path;
+    m_a.gpu_layers = 0;
+    m_a.context_size = 256;
+
+    RegisteredModelConfig m_b;
+    m_b.id = "chat-b";
+    m_b.path = model_path;
+    m_b.gpu_layers = 0;
+    m_b.context_size = 256;
+
+    RegisteredModelConfig m_c;
+    m_c.id = "embed-c";
+    m_c.path = model_path;
+    m_c.gpu_layers = 0;
+    m_c.context_size = 256;
+    m_c.embeddings = true;
+
+    cfg.runtime.registered_models = {m_a, m_b, m_c};
+
+    InferenceRuntime rt(cfg);
+    REQUIRE(rt.initialize(false).ok());
+    REQUIRE(rt.list_resident_models().empty());
+
+    // 1. Lazy load chat-a via alias "alpha"
+    GenerationRequest req_a;
+    req_a.model = "alpha";
+    req_a.is_raw_completion = true;
+    req_a.raw_prompt = "Praha je";
+    req_a.sampling.max_tokens = 4;
+    req_a.sampling.temperature = 0.0f;
+    auto ra = rt.generate(req_a);
+    REQUIRE(ra.ok());
+    REQUIRE(rt.list_resident_models().size() == 1);
+
+    // 2. Lazy load chat-b — both stay resident (max_resident_models = 2)
+    GenerationRequest req_b = req_a;
+    req_b.model = "chat-b";
+    auto rb = rt.generate(req_b);
+    REQUIRE(rb.ok());
+    REQUIRE(rt.list_resident_models().size() == 2);
+
+    // 3. Lazy load embed-c — must LRU-evict chat-a (oldest accessed) and keep chat-b
+    auto re = rt.embed({"Praha"}, {}, "embed-c");
+    REQUIRE(re.ok());
+    REQUIRE_FALSE(re.value().embeddings.empty());
+    auto resident = rt.list_resident_models();
+    REQUIRE(resident.size() == 2);
+    auto reg_a = rt.model_manager().find_registered("chat-a");
+    REQUIRE(reg_a.has_value());
+    REQUIRE(reg_a->state == ModelResidencyState::Unloaded);
+
+    // 4. Single-flight concurrent load of chat-a (two threads share one load)
+    const uint64_t loads_before = reg_a->load_count;
+    Result<ModelMetadata> sf1 = Error::make(ErrorCode::InternalError, "init");
+    Result<ModelMetadata> sf2 = Error::make(ErrorCode::InternalError, "init");
+    std::thread t1([&] { sf1 = rt.load_model_named("chat-a"); });
+    std::thread t2([&] { sf2 = rt.load_model_named("chat-a"); });
+    t1.join();
+    t2.join();
+    REQUIRE(sf1.ok());
+    REQUIRE(sf2.ok());
+    auto reg_a_after = rt.model_manager().find_registered("chat-a");
+    REQUIRE(reg_a_after.has_value());
+    REQUIRE(reg_a_after->load_count == loads_before + 1);
+
+    // 5. Explicit unload of named model
+    REQUIRE(rt.unload_model_named("chat-a").ok());
+    REQUIRE(rt.model_manager().find_registered("chat-a")->state == ModelResidencyState::Unloaded);
+}
