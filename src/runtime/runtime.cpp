@@ -7,6 +7,11 @@
 #include <fstream>
 #include <sstream>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include "llminfer/chat_template.hpp"
@@ -402,9 +407,14 @@ Result<GenerationResult> InferenceRuntime::generate(
                 }
                 eff_sampling.gbnf_grammar = gbnf.value();
             } else if (eff_sampling.response_format_json && eff_sampling.gbnf_grammar.empty()) {
-                if (state->backend_caps.supports_grammar) {
-                    eff_sampling.gbnf_grammar = ToolCallParser::generic_json_gbnf();
+                if (!state->backend_caps.supports_grammar) {
+                    final_result = Error::make(
+                        ErrorCode::UnsupportedFeature,
+                        "JSON object response_format is not supported by backend '" +
+                        state->backend_name + "' (no grammar constraint support)");
+                    return final_result.error();
                 }
+                eff_sampling.gbnf_grammar = ToolCallParser::generic_json_gbnf();
             }
 
             std::string formatted_prompt;
@@ -587,9 +597,29 @@ Result<GenerationResult> InferenceRuntime::generate(
                 }
             } filter;
 
+            // Wrap callback with exception containment so a faulty callback never crashes the runtime.
+            std::atomic<bool> cb_threw{false};
+            std::string cb_error_msg;
+            auto safe_on_event = [&](const GenerationEvent& ev) -> bool {
+                if (!on_event) return true;
+                try {
+                    return on_event(ev);
+                } catch (const std::exception& e) {
+                    cb_threw.store(true, std::memory_order_release);
+                    cb_error_msg = e.what();
+                    req.cancel.cancel();
+                    return false;
+                } catch (...) {
+                    cb_threw.store(true, std::memory_order_release);
+                    cb_error_msg = "Unknown exception in generation event callback";
+                    req.cancel.cancel();
+                    return false;
+                }
+            };
+
             filter.enabled = (!req.is_raw_completion && on_event != nullptr);
             filter.expose_reasoning = req.expose_reasoning;
-            filter.downstream = on_event;
+            filter.downstream = safe_on_event;
             if (!req.is_raw_completion) {
                 auto ends_with = [](const std::string& s, const std::string& suf) {
                     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
@@ -623,21 +653,26 @@ Result<GenerationResult> InferenceRuntime::generate(
                 if (gen_res.error().code == ErrorCode::WorkerCrashed || !state->session->is_healthy()) {
                     state->unhealthy.store(true, std::memory_order_release);
                 }
-                if (on_event) {
+                const Error reported_err = cb_threw.load(std::memory_order_acquire)
+                                               ? Error::make(ErrorCode::InternalError,
+                                                             "Generation event callback threw an exception",
+                                                             cb_error_msg)
+                                               : gen_res.error();
+                if (on_event && !cb_threw.load(std::memory_order_acquire)) {
                     GenerationEvent term_ev;
-                    if (gen_res.error().code == ErrorCode::Cancelled ||
-                        gen_res.error().code == ErrorCode::ClientDisconnected) {
+                    if (reported_err.code == ErrorCode::Cancelled ||
+                        reported_err.code == ErrorCode::ClientDisconnected) {
                         term_ev.type = GenerationEventType::Cancelled;
                         term_ev.finish_reason = FinishReason::Cancelled;
                     } else {
                         term_ev.type = GenerationEventType::Error;
                         term_ev.finish_reason = FinishReason::Error;
                     }
-                    term_ev.error = gen_res.error();
-                    on_event(term_ev);
+                    term_ev.error = reported_err;
+                    (void)safe_on_event(term_ev);
                 }
-                final_result = gen_res.error();
-                return gen_res.error();
+                final_result = reported_err;
+                return reported_err;
             }
 
             auto out = std::move(gen_res.value());
@@ -694,22 +729,69 @@ Result<GenerationResult> InferenceRuntime::generate(
                 }
                 trace_j["tool_parser_decisions"] = std::move(tc_diag);
                 if (trace_env && *trace_env) {
+                    const std::string line = trace_j.dump() + "\n";
+#if !defined(_WIN32)
+                    // Create with restrictive 0600 permissions atomically and refuse symlinks (O_NOFOLLOW).
+                    const int fd = ::open(trace_env, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+                    if (fd < 0) {
+                        log_warn("Failed to safely open diagnostic trace file '" + std::string(trace_env) +
+                                 "': " + std::strerror(errno));
+                    } else {
+                        size_t off = 0;
+                        while (off < line.size()) {
+                            const ssize_t w = ::write(fd, line.data() + off, line.size() - off);
+                            if (w < 0) {
+                                if (errno == EINTR) continue;
+                                log_warn("Failed writing diagnostic trace file");
+                                break;
+                            }
+                            off += static_cast<size_t>(w);
+                        }
+                        ::close(fd);
+                    }
+#else
                     std::ofstream ofs(trace_env, std::ios::app);
                     if (ofs.is_open()) {
-                        ofs << trace_j.dump() << "\n";
+                        ofs << line;
                         ofs.close();
-                        set_owner_only_permissions(trace_env);
+                    } else {
+                        log_warn("Failed to open diagnostic trace file");
                     }
+#endif
                 } else {
                     log_debug("[diagnostic_trace] " + trace_j.dump());
                 }
             }
 
+            // Never emit Completed after cancellation or callback exception
+            if (cb_threw.load(std::memory_order_acquire)) {
+                final_result = Error::make(ErrorCode::InternalError,
+                                           "Generation event callback threw an exception",
+                                           cb_error_msg);
+                return final_result.error();
+            }
+            if (req.cancel.is_cancelled()) {
+                const auto code = req.cancel.is_client_disconnected()
+                                      ? ErrorCode::ClientDisconnected
+                                      : ErrorCode::Cancelled;
+                final_result = Error::make(code, "Request cancelled before completion");
+                return final_result.error();
+            }
+
             total_prompt_tokens_.fetch_add(out.usage.prompt_tokens, std::memory_order_relaxed);
             total_completion_tokens_.fetch_add(out.usage.completion_tokens, std::memory_order_relaxed);
 
-            // Emit structured canonical tool-call events (Start -> Delta -> Complete) before Completed
+            // Emit structured canonical tool-call events (Start -> Delta -> Complete) before Completed,
+            // strictly respecting every callback return value.
             if (on_event) {
+                auto emit_or_cancel = [&](const GenerationEvent& ev) -> bool {
+                    if (!safe_on_event(ev)) {
+                        req.cancel.cancel();
+                        return false;
+                    }
+                    return true;
+                };
+
                 uint32_t tc_idx = 0;
                 for (const auto& tc : out.tool_calls) {
                     if (tc.status != ToolCallStatus::Valid) continue;
@@ -718,7 +800,7 @@ Result<GenerationResult> InferenceRuntime::generate(
                     start_ev.tool_call_index = tc_idx;
                     start_ev.tool_call_id = tc.id;
                     start_ev.tool_call_name = tc.name;
-                    on_event(start_ev);
+                    if (!emit_or_cancel(start_ev)) break;
 
                     GenerationEvent delta_ev;
                     delta_ev.type = GenerationEventType::ToolCallDelta;
@@ -726,7 +808,7 @@ Result<GenerationResult> InferenceRuntime::generate(
                     delta_ev.tool_call_id = tc.id;
                     delta_ev.tool_call_name = tc.name;
                     delta_ev.arguments_delta = tc.arguments_json;
-                    on_event(delta_ev);
+                    if (!emit_or_cancel(delta_ev)) break;
 
                     GenerationEvent comp_ev;
                     comp_ev.type = GenerationEventType::ToolCallComplete;
@@ -734,8 +816,22 @@ Result<GenerationResult> InferenceRuntime::generate(
                     comp_ev.tool_call_id = tc.id;
                     comp_ev.tool_call_name = tc.name;
                     comp_ev.tool_call = tc;
-                    on_event(comp_ev);
+                    if (!emit_or_cancel(comp_ev)) break;
                     ++tc_idx;
+                }
+
+                if (cb_threw.load(std::memory_order_acquire)) {
+                    final_result = Error::make(ErrorCode::InternalError,
+                                               "Generation event callback threw an exception",
+                                               cb_error_msg);
+                    return final_result.error();
+                }
+                if (req.cancel.is_cancelled()) {
+                    const auto code = req.cancel.is_client_disconnected()
+                                          ? ErrorCode::ClientDisconnected
+                                          : ErrorCode::Cancelled;
+                    final_result = Error::make(code, "Request cancelled during event delivery");
+                    return final_result.error();
                 }
 
                 GenerationEvent done_ev;
@@ -744,7 +840,13 @@ Result<GenerationResult> InferenceRuntime::generate(
                 done_ev.stop_sequence_matched = out.stop_sequence_matched;
                 done_ev.usage = out.usage;
                 done_ev.metrics = out.metrics;
-                on_event(done_ev);
+                (void)emit_or_cancel(done_ev);
+                if (cb_threw.load(std::memory_order_acquire)) {
+                    final_result = Error::make(ErrorCode::InternalError,
+                                               "Generation event callback threw an exception",
+                                               cb_error_msg);
+                    return final_result.error();
+                }
             }
 
             final_result = std::move(out);

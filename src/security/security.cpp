@@ -190,14 +190,20 @@ bool RateLimiter::allow(const std::string& client_key) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto now = std::chrono::steady_clock::now();
 
-    // Prevent unbounded growth of client map under spoofing/DoS
-    if (buckets_.size() > 16384 && buckets_.find(client_key) == buckets_.end()) {
+    // Hard memory ceiling to prevent unbounded map growth under IP spoofing / DoS
+    static constexpr size_t kMaxBuckets = 16384;
+    if (buckets_.size() >= kMaxBuckets && buckets_.find(client_key) == buckets_.end()) {
         for (auto it = buckets_.begin(); it != buckets_.end();) {
             if (now - it->second.last_refill > std::chrono::minutes(5)) {
                 it = buckets_.erase(it);
             } else {
                 ++it;
             }
+        }
+        // If all entries are still fresh, fail closed by rejecting new unknown keys
+        // rather than allowing unbounded memory growth.
+        if (buckets_.size() >= kMaxBuckets) {
+            return false;
         }
     }
 

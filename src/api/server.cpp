@@ -1,5 +1,6 @@
 #include "llminfer/server.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -9,6 +10,13 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
+
+#if defined(_WIN32)
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -34,20 +42,47 @@ int64_t unix_now() {
 }
 
 // Bounded thread-safe queue connecting the generation callback to cpp-httplib's chunked SSE writer.
-// Prevents unbounded memory growth when a streaming client stalls or disconnects.
+// Enforces both event-count and byte ceilings with deadline-aware waits so a slow or disconnected
+// client cannot stall generation or grow memory without bound.
 struct BoundedSseQueue {
     static constexpr size_t kMaxBuffered = 64;
+    static constexpr size_t kMaxBufferedBytes = 2 * 1024 * 1024; // 2 MiB
+    static constexpr std::chrono::seconds kDefaultPushTimeout{30};
+    static constexpr std::chrono::seconds kHeartbeatInterval{15};
+
+    enum class PopStatus { Item, Finished, Timeout };
+
     std::mutex mu;
     std::condition_variable cv_not_empty;
     std::condition_variable cv_not_full;
     std::deque<std::string> items;
+    size_t buffered_bytes = 0;
     bool finished = false;
     bool consumer_aborted = false;
 
-    bool push(std::string chunk) {
+    bool is_aborted() {
+        std::lock_guard<std::mutex> lock(mu);
+        return consumer_aborted;
+    }
+
+    bool push(std::string chunk,
+              std::chrono::steady_clock::time_point deadline =
+                  std::chrono::steady_clock::now() + kDefaultPushTimeout) {
+        const size_t chunk_size = chunk.size();
         std::unique_lock<std::mutex> lock(mu);
-        cv_not_full.wait(lock, [&] { return items.size() < kMaxBuffered || consumer_aborted; });
-        if (consumer_aborted) return false;
+        const bool ready = cv_not_full.wait_until(lock, deadline, [&] {
+            if (consumer_aborted || finished) return true;
+            if (items.empty()) return true; // always allow at least 1 item so oversized single events cannot deadlock
+            return items.size() < kMaxBuffered &&
+                   buffered_bytes + chunk_size <= kMaxBufferedBytes;
+        });
+        if (!ready) {
+            consumer_aborted = true;
+            cv_not_empty.notify_all();
+            return false;
+        }
+        if (consumer_aborted || finished) return false;
+        buffered_bytes += chunk_size;
         items.push_back(std::move(chunk));
         cv_not_empty.notify_one();
         return true;
@@ -59,6 +94,7 @@ struct BoundedSseQueue {
             finished = true;
         }
         cv_not_empty.notify_all();
+        cv_not_full.notify_all();
     }
 
     void abort_consumer() {
@@ -70,16 +106,50 @@ struct BoundedSseQueue {
         cv_not_empty.notify_all();
     }
 
-    bool pop(std::string& out) {
+    PopStatus pop(std::string& out,
+                  std::chrono::milliseconds timeout = kHeartbeatInterval) {
         std::unique_lock<std::mutex> lock(mu);
-        cv_not_empty.wait(lock, [&] { return !items.empty() || finished || consumer_aborted; });
-        if (items.empty()) return false;
+        const bool woke = cv_not_empty.wait_for(lock, timeout, [&] {
+            return !items.empty() || finished || consumer_aborted;
+        });
+        if (!woke) {
+            return PopStatus::Timeout;
+        }
+        if (items.empty()) {
+            return PopStatus::Finished;
+        }
         out = std::move(items.front());
+        buffered_bytes -= std::min(buffered_bytes, out.size());
         items.pop_front();
         cv_not_full.notify_one();
-        return true;
+        return PopStatus::Item;
     }
 };
+
+struct QueueFinishGuard {
+    std::shared_ptr<BoundedSseQueue> queue;
+    ~QueueFinishGuard() {
+        if (queue) queue->finish();
+    }
+};
+
+bool is_valid_ip_literal(const std::string& candidate) {
+    if (candidate.empty() || candidate.size() > 64) return false;
+    unsigned char buf[sizeof(struct in6_addr)]{};
+#if defined(_WIN32)
+    return InetPtonA(AF_INET, candidate.c_str(), buf) == 1 ||
+           InetPtonA(AF_INET6, candidate.c_str(), buf) == 1;
+#else
+    return ::inet_pton(AF_INET, candidate.c_str(), buf) == 1 ||
+           ::inet_pton(AF_INET6, candidate.c_str(), buf) == 1;
+#endif
+}
+
+std::string trim_ascii_ws(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
+}
 
 bool is_anthropic_path(const std::string& path) {
     return path.rfind("/v1/messages", 0) == 0;
@@ -94,19 +164,36 @@ void write_protocol_error(httplib::Response& res, const Error& err, bool anthrop
 }
 
 std::string extract_client_ip(const httplib::Request& req, const ServerConfig& scfg) {
-    std::string ip = req.remote_addr;
-    if (is_trusted_proxy(scfg, ip)) {
-        if (req.has_header("X-Forwarded-For")) {
-            std::string xff = req.get_header_value("X-Forwarded-For");
-            if (auto comma = xff.find(','); comma != std::string::npos) {
-                xff = xff.substr(0, comma);
-            }
-            while (!xff.empty() && xff.front() == ' ') xff.erase(xff.begin());
-            while (!xff.empty() && xff.back() == ' ') xff.pop_back();
-            if (!xff.empty()) ip = xff;
+    std::string peer_ip = req.remote_addr;
+    if (!is_trusted_proxy(scfg, peer_ip) || !req.has_header("X-Forwarded-For")) {
+        return peer_ip;
+    }
+
+    // Walk X-Forwarded-For right-to-left: skip valid trusted proxy hops and stop at
+    // the first valid untrusted IP. Any invalid entry fails closed to peer_ip.
+    const std::string xff = req.get_header_value("X-Forwarded-For");
+    std::vector<std::string> hops;
+    size_t start = 0;
+    while (start <= xff.size()) {
+        const size_t comma = xff.find(',', start);
+        const std::string raw = (comma == std::string::npos)
+                                    ? xff.substr(start)
+                                    : xff.substr(start, comma - start);
+        std::string hop = trim_ascii_ws(raw);
+        if (!hop.empty()) hops.push_back(std::move(hop));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+
+    for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+        if (!is_valid_ip_literal(*it)) {
+            return peer_ip;
+        }
+        if (!is_trusted_proxy(scfg, *it)) {
+            return *it;
         }
     }
-    return ip;
+    return peer_ip;
 }
 
 std::string extract_auth_token(const httplib::Request& req) {
@@ -155,8 +242,12 @@ std::string make_client_boundary(
     const char* protocol_prefix,
     const httplib::Request& req,
     const ServerConfig& scfg) {
+    // Include a monotonic per-request nonce so distinct end-user conversations sharing
+    // the same API key or IP never reuse each other's KV prefix cache by default.
+    static std::atomic<uint64_t> req_nonce{1};
+    const uint64_t nonce = req_nonce.fetch_add(1, std::memory_order_relaxed);
     return std::string(protocol_prefix) + "-" + extract_client_ip(req, scfg) + "-" +
-           hash_secret_token(extract_auth_token(req));
+           hash_secret_token(extract_auth_token(req)) + "-r" + std::to_string(nonce);
 }
 
 } // namespace
@@ -164,6 +255,36 @@ std::string make_client_boundary(
 struct ApiServer::Impl {
     std::unique_ptr<httplib::Server> server;
     std::thread server_thread;
+    std::mutex active_mu;
+    std::unordered_map<std::string, uint32_t> active_by_principal;
+    uint32_t max_per_principal = 8;
+
+    struct SlotLease {
+        ApiServer::Impl* owner = nullptr;
+        std::string key;
+        ~SlotLease() {
+            if (!owner) return;
+            std::lock_guard<std::mutex> lock(owner->active_mu);
+            auto it = owner->active_by_principal.find(key);
+            if (it != owner->active_by_principal.end()) {
+                if (it->second <= 1) {
+                    owner->active_by_principal.erase(it);
+                } else {
+                    --it->second;
+                }
+            }
+        }
+    };
+
+    std::shared_ptr<SlotLease> try_acquire_slot(const std::string& key) {
+        std::lock_guard<std::mutex> lock(active_mu);
+        uint32_t& count = active_by_principal[key];
+        if (count >= max_per_principal) {
+            return nullptr;
+        }
+        ++count;
+        return std::shared_ptr<SlotLease>(new SlotLease{this, key});
+    }
 };
 
 ApiServer::ApiServer(InferenceRuntime& runtime, AppConfig config)
@@ -212,6 +333,7 @@ Result<void> ApiServer::start() {
 
     auto& srv = *impl_->server;
     const size_t max_threads = std::max<size_t>(2, std::min<size_t>(config_.server.max_connections, 64));
+    impl_->max_per_principal = std::max<uint32_t>(2, std::min<uint32_t>(config_.server.max_connections, 8));
     srv.new_task_queue = [max_threads] { return new httplib::ThreadPool(max_threads); };
     srv.set_payload_max_length(config_.server.max_request_bytes);
     srv.set_read_timeout(static_cast<time_t>(config_.server.request_timeout_seconds), 0);
@@ -352,6 +474,11 @@ Result<void> ApiServer::start() {
 
         // Isolate KV cache per authenticated client / request boundary (SHA-256 keyed)
         const std::string boundary = make_client_boundary("api-openai", req, config_.server);
+        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
+        if (!lease) {
+            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), false);
+            return;
+        }
         bool include_usage = false;
         auto parsed_res = api::openai::parse_chat_completions_request(body, runtime_, boundary, &include_usage);
         if (!parsed_res.ok()) {
@@ -380,49 +507,72 @@ Result<void> ApiServer::start() {
         const bool has_tools = !gen_req.tools.empty();
 
         auto worker = std::make_shared<std::thread>(
-            [this, gen_req = std::move(gen_req), queue, created_ts, cmpl_id, model_name, include_usage, has_tools]() mutable {
-                // Initial role chunk
-                auto first_chunk = api::openai::format_chat_completion_chunk(
-                    cmpl_id, model_name, created_ts, std::string("assistant"), std::string(""), std::nullopt, std::nullopt);
-                queue->push("data: " + first_chunk.dump() + "\n\n");
-
-                auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
-                    if (ev.type == GenerationEventType::TextDelta) {
-                        // If tools are declared, hold text until final parsing if tool tags appear; otherwise stream live!
-                        if (!has_tools) {
-                            auto c = api::openai::format_chat_completion_chunk(
-                                cmpl_id, model_name, created_ts, std::nullopt, ev.text, std::nullopt, std::nullopt);
-                            return queue->push("data: " + c.dump() + "\n\n");
-                        }
+            [this, lease, gen_req = std::move(gen_req), queue, cancel_tok, created_ts, cmpl_id, model_name, include_usage, has_tools]() mutable {
+                QueueFinishGuard finish_guard{queue};
+                try {
+                    // Initial role chunk
+                    auto first_chunk = api::openai::format_chat_completion_chunk(
+                        cmpl_id, model_name, created_ts, std::string("assistant"), std::string(""), std::nullopt, std::nullopt);
+                    if (!queue->push("data: " + first_chunk.dump() + "\n\n")) {
+                        cancel_tok.cancel(true);
+                        return;
                     }
-                    return !queue->consumer_aborted;
-                });
 
-                if (res_gen.ok()) {
-                    const auto& out = res_gen.value();
-                    if (has_tools) {
-                        if (!out.text.empty()) {
-                            auto c = api::openai::format_chat_completion_chunk(
-                                cmpl_id, model_name, created_ts, std::nullopt, out.text, std::nullopt, std::nullopt);
-                            queue->push("data: " + c.dump() + "\n\n");
+                    auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
+                        if (queue->is_aborted()) {
+                            cancel_tok.cancel(true);
+                            return false;
                         }
-                        if (!out.tool_calls.empty()) {
-                            auto tc_chunk = api::openai::format_chat_completion_chunk(
-                                cmpl_id, model_name, created_ts, std::nullopt, std::nullopt, out.tool_calls, std::nullopt);
-                            queue->push("data: " + tc_chunk.dump() + "\n\n");
+                        if (ev.type == GenerationEventType::TextDelta) {
+                            // If tools are declared, hold text until final parsing if tool tags appear; otherwise stream live!
+                            if (!has_tools) {
+                                auto c = api::openai::format_chat_completion_chunk(
+                                    cmpl_id, model_name, created_ts, std::nullopt, ev.text, std::nullopt, std::nullopt);
+                                if (!queue->push("data: " + c.dump() + "\n\n")) {
+                                    cancel_tok.cancel(true);
+                                    return false;
+                                }
+                            }
                         }
+                        return !queue->is_aborted();
+                    });
+
+                    if (res_gen.ok() && !queue->is_aborted() && !cancel_tok.is_cancelled()) {
+                        const auto& out = res_gen.value();
+                        if (has_tools) {
+                            if (!out.text.empty()) {
+                                auto c = api::openai::format_chat_completion_chunk(
+                                    cmpl_id, model_name, created_ts, std::nullopt, out.text, std::nullopt, std::nullopt);
+                                if (!queue->push("data: " + c.dump() + "\n\n")) return;
+                            }
+                            if (!out.tool_calls.empty()) {
+                                auto tc_chunk = api::openai::format_chat_completion_chunk(
+                                    cmpl_id, model_name, created_ts, std::nullopt, std::nullopt, out.tool_calls, std::nullopt);
+                                if (!queue->push("data: " + tc_chunk.dump() + "\n\n")) return;
+                            }
+                        }
+                        auto final_chunk = api::openai::format_chat_completion_chunk(
+                            cmpl_id, model_name, created_ts, std::nullopt, std::nullopt, std::nullopt,
+                            std::string(finish_reason_openai(out.finish_reason)),
+                            include_usage ? std::optional<TokenUsage>(out.usage) : std::nullopt);
+                        if (!queue->push("data: " + final_chunk.dump() + "\n\n")) return;
+                        (void)queue->push("data: [DONE]\n\n");
+                    } else if (!res_gen.ok() && res_gen.error().code != ErrorCode::Cancelled &&
+                               res_gen.error().code != ErrorCode::ClientDisconnected &&
+                               !queue->is_aborted()) {
+                        (void)queue->push("data: " + api::openai::format_error(res_gen.error()).dump() + "\n\n");
+                        (void)queue->push("data: [DONE]\n\n");
                     }
-                    auto final_chunk = api::openai::format_chat_completion_chunk(
-                        cmpl_id, model_name, created_ts, std::nullopt, std::nullopt, std::nullopt,
-                        std::string(finish_reason_openai(out.finish_reason)),
-                        include_usage ? std::optional<TokenUsage>(out.usage) : std::nullopt);
-                    queue->push("data: " + final_chunk.dump() + "\n\n");
-                    queue->push("data: [DONE]\n\n");
-                } else if (res_gen.error().code != ErrorCode::Cancelled) {
-                    queue->push("data: " + api::openai::format_error(res_gen.error()).dump() + "\n\n");
-                    queue->push("data: [DONE]\n\n");
+                } catch (const std::exception& e) {
+                    log_error(std::string("OpenAI chat SSE worker exception: ") + e.what());
+                    if (!queue->is_aborted()) {
+                        (void)queue->push("data: " + api::openai::format_error(
+                            Error::make(ErrorCode::InternalError, "Streaming worker error")).dump() + "\n\n");
+                        (void)queue->push("data: [DONE]\n\n");
+                    }
+                } catch (...) {
+                    log_error("OpenAI chat SSE worker unknown exception");
                 }
-                queue->finish();
             });
 
         res.set_header("Cache-Control", "no-cache");
@@ -431,9 +581,19 @@ Result<void> ApiServer::start() {
             "text/event-stream",
             [queue, cancel_tok](size_t, httplib::DataSink& sink) {
                 std::string chunk;
-                if (!queue->pop(chunk)) {
+                const auto st = queue->pop(chunk);
+                if (st == BoundedSseQueue::PopStatus::Finished) {
                     sink.done();
                     return false;
+                }
+                if (st == BoundedSseQueue::PopStatus::Timeout) {
+                    static constexpr char kHeartbeat[] = ": keep-alive\n\n";
+                    if (!sink.write(kHeartbeat, sizeof(kHeartbeat) - 1)) {
+                        cancel_tok.cancel(true);
+                        queue->abort_consumer();
+                        return false;
+                    }
+                    return true;
                 }
                 if (!sink.write(chunk.data(), chunk.size())) {
                     cancel_tok.cancel(true);
@@ -460,6 +620,11 @@ Result<void> ApiServer::start() {
         }
 
         const std::string boundary = make_client_boundary("api-resp", req, config_.server);
+        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
+        if (!lease) {
+            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), false);
+            return;
+        }
         auto parsed_res = api::openai::parse_responses_request(body, runtime_, boundary);
         if (!parsed_res.ok()) {
             write_protocol_error(res, parsed_res.error(), false);
@@ -486,152 +651,168 @@ Result<void> ApiServer::start() {
         auto queue = std::make_shared<BoundedSseQueue>();
         auto cancel_tok = parsed.gen_req.cancel;
         const bool has_tools = !parsed.gen_req.tools.empty();
-        auto worker = std::make_shared<std::thread>([this, parsed = std::move(parsed), queue, created_ts, has_tools]() mutable {
-            int seq = 0;
-            auto emit = [&](const std::string& ev_type, nlohmann::json payload) -> bool {
-                payload["type"] = ev_type;
-                payload["sequence_number"] = seq++;
-                return queue->push("event: " + ev_type + "\ndata: " + payload.dump() + "\n\n");
-            };
+        auto worker = std::make_shared<std::thread>([this, lease, parsed = std::move(parsed), queue, cancel_tok, created_ts, has_tools]() mutable {
+            QueueFinishGuard finish_guard{queue};
+            try {
+                int seq = 0;
+                auto emit = [&](const std::string& ev_type, nlohmann::json payload) -> bool {
+                    payload["type"] = ev_type;
+                    payload["sequence_number"] = seq++;
+                    if (!queue->push("event: " + ev_type + "\ndata: " + payload.dump() + "\n\n")) {
+                        cancel_tok.cancel(true);
+                        return false;
+                    }
+                    return true;
+                };
 
-            GenerationResult empty_res;
-            empty_res.model = parsed.gen_req.model;
-            auto initial_resp = api::openai::format_responses_object(parsed, empty_res, created_ts, 0, "in_progress");
-            initial_resp["output"] = nlohmann::json::array();
-            emit("response.created", {{"response", initial_resp}});
-            emit("response.in_progress", {{"response", initial_resp}});
+                GenerationResult empty_res;
+                empty_res.model = parsed.gen_req.model;
+                auto initial_resp = api::openai::format_responses_object(parsed, empty_res, created_ts, 0, "in_progress");
+                initial_resp["output"] = nlohmann::json::array();
+                if (!emit("response.created", {{"response", initial_resp}})) return;
+                if (!emit("response.in_progress", {{"response", initial_resp}})) return;
 
-            bool msg_item_opened = false;
-            int next_output_index = 0;
+                bool msg_item_opened = false;
+                int next_output_index = 0;
 
-            auto open_message_item = [&]() -> bool {
-                if (msg_item_opened) return true;
-                msg_item_opened = true;
-                if (!emit("response.output_item.added", {
-                        {"output_index", next_output_index},
-                        {"item", {
-                            {"id", parsed.message_item_id},
-                            {"type", "message"},
-                            {"status", "in_progress"},
-                            {"role", "assistant"},
-                            {"content", nlohmann::json::array()}
-                        }}
-                    })) {
-                    return false;
-                }
-                return emit("response.content_part.added", {
-                    {"item_id", parsed.message_item_id},
-                    {"output_index", next_output_index},
-                    {"content_index", 0},
-                    {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", nlohmann::json::array()}}}
-                });
-            };
-
-            if (!has_tools) {
-                open_message_item();
-            }
-
-            auto r = runtime_.generate(parsed.gen_req, [&](const GenerationEvent& ev) -> bool {
-                if (ev.type == GenerationEventType::TextDelta && !has_tools) {
-                    if (!open_message_item()) return false;
-                    return emit("response.output_text.delta", {
+                auto open_message_item = [&]() -> bool {
+                    if (msg_item_opened) return true;
+                    msg_item_opened = true;
+                    if (!emit("response.output_item.added", {
+                            {"output_index", next_output_index},
+                            {"item", {
+                                {"id", parsed.message_item_id},
+                                {"type", "message"},
+                                {"status", "in_progress"},
+                                {"role", "assistant"},
+                                {"content", nlohmann::json::array()}
+                            }}
+                        })) {
+                        return false;
+                    }
+                    return emit("response.content_part.added", {
                         {"item_id", parsed.message_item_id},
                         {"output_index", next_output_index},
                         {"content_index", 0},
-                        {"delta", ev.text}
+                        {"part", {{"type", "output_text"}, {"text", ""}, {"annotations", nlohmann::json::array()}}}
                     });
-                }
-                return !queue->consumer_aborted;
-            });
+                };
 
-            if (r.ok()) {
-                const auto& out = r.value();
-                if (msg_item_opened || !out.text.empty() || out.tool_calls.empty()) {
-                    if (!msg_item_opened) {
-                        open_message_item();
-                        if (!out.text.empty()) {
-                            emit("response.output_text.delta", {
+                if (!has_tools) {
+                    if (!open_message_item()) return;
+                }
+
+                auto r = runtime_.generate(parsed.gen_req, [&](const GenerationEvent& ev) -> bool {
+                    if (queue->is_aborted()) {
+                        cancel_tok.cancel(true);
+                        return false;
+                    }
+                    if (ev.type == GenerationEventType::TextDelta && !has_tools) {
+                        if (!open_message_item()) return false;
+                        return emit("response.output_text.delta", {
+                            {"item_id", parsed.message_item_id},
+                            {"output_index", next_output_index},
+                            {"content_index", 0},
+                            {"delta", ev.text}
+                        });
+                    }
+                    return !queue->is_aborted();
+                });
+
+                if (r.ok() && !queue->is_aborted() && !cancel_tok.is_cancelled()) {
+                    const auto& out = r.value();
+                    if (msg_item_opened || !out.text.empty() || out.tool_calls.empty()) {
+                        if (!msg_item_opened) {
+                            if (!open_message_item()) return;
+                            if (!out.text.empty()) {
+                                if (!emit("response.output_text.delta", {
+                                        {"item_id", parsed.message_item_id},
+                                        {"output_index", next_output_index},
+                                        {"content_index", 0},
+                                        {"delta", out.text}
+                                    })) return;
+                            }
+                        }
+                        if (!emit("response.output_text.done", {
                                 {"item_id", parsed.message_item_id},
                                 {"output_index", next_output_index},
                                 {"content_index", 0},
-                                {"delta", out.text}
-                            });
-                        }
+                                {"text", out.text}
+                            })) return;
+                        if (!emit("response.content_part.done", {
+                                {"item_id", parsed.message_item_id},
+                                {"output_index", next_output_index},
+                                {"content_index", 0},
+                                {"part", {{"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}}}
+                            })) return;
+                        if (!emit("response.output_item.done", {
+                                {"output_index", next_output_index},
+                                {"item", {
+                                    {"id", parsed.message_item_id},
+                                    {"type", "message"},
+                                    {"status", "completed"},
+                                    {"role", "assistant"},
+                                    {"content", nlohmann::json::array({{
+                                        {"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}
+                                    }})}
+                                }}
+                            })) return;
+                        ++next_output_index;
                     }
-                    emit("response.output_text.done", {
-                        {"item_id", parsed.message_item_id},
-                        {"output_index", next_output_index},
-                        {"content_index", 0},
-                        {"text", out.text}
-                    });
-                    emit("response.content_part.done", {
-                        {"item_id", parsed.message_item_id},
-                        {"output_index", next_output_index},
-                        {"content_index", 0},
-                        {"part", {{"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}}}
-                    });
-                    emit("response.output_item.done", {
-                        {"output_index", next_output_index},
-                        {"item", {
-                            {"id", parsed.message_item_id},
-                            {"type", "message"},
-                            {"status", "completed"},
-                            {"role", "assistant"},
-                            {"content", nlohmann::json::array({{
-                                {"type", "output_text"}, {"text", out.text}, {"annotations", nlohmann::json::array()}
-                            }})}
-                        }}
-                    });
-                    ++next_output_index;
-                }
 
-                // Emit distinct semantic function_call items for all valid tool calls
-                for (const auto& tc : out.tool_calls) {
-                    if (tc.status != ToolCallStatus::Valid) continue;
-                    const std::string fc_item_id = "fc_" + tc.id;
-                    emit("response.output_item.added", {
-                        {"output_index", next_output_index},
-                        {"item", {
-                            {"id", fc_item_id},
-                            {"type", "function_call"},
-                            {"status", "in_progress"},
-                            {"call_id", tc.id},
-                            {"name", tc.name},
-                            {"arguments", ""}
-                        }}
-                    });
-                    emit("response.function_call_arguments.delta", {
-                        {"item_id", fc_item_id},
-                        {"output_index", next_output_index},
-                        {"delta", tc.arguments_json}
-                    });
-                    emit("response.function_call_arguments.done", {
-                        {"item_id", fc_item_id},
-                        {"output_index", next_output_index},
-                        {"arguments", tc.arguments_json}
-                    });
-                    emit("response.output_item.done", {
-                        {"output_index", next_output_index},
-                        {"item", {
-                            {"id", fc_item_id},
-                            {"type", "function_call"},
-                            {"status", "completed"},
-                            {"call_id", tc.id},
-                            {"name", tc.name},
-                            {"arguments", tc.arguments_json}
-                        }}
-                    });
-                    ++next_output_index;
-                }
+                    // Emit distinct semantic function_call items for all valid tool calls
+                    for (const auto& tc : out.tool_calls) {
+                        if (tc.status != ToolCallStatus::Valid) continue;
+                        const std::string fc_item_id = "fc_" + tc.id;
+                        if (!emit("response.output_item.added", {
+                                {"output_index", next_output_index},
+                                {"item", {
+                                    {"id", fc_item_id},
+                                    {"type", "function_call"},
+                                    {"status", "in_progress"},
+                                    {"call_id", tc.id},
+                                    {"name", tc.name},
+                                    {"arguments", ""}
+                                }}
+                            })) return;
+                        if (!emit("response.function_call_arguments.delta", {
+                                {"item_id", fc_item_id},
+                                {"output_index", next_output_index},
+                                {"delta", tc.arguments_json}
+                            })) return;
+                        if (!emit("response.function_call_arguments.done", {
+                                {"item_id", fc_item_id},
+                                {"output_index", next_output_index},
+                                {"arguments", tc.arguments_json}
+                            })) return;
+                        if (!emit("response.output_item.done", {
+                                {"output_index", next_output_index},
+                                {"item", {
+                                    {"id", fc_item_id},
+                                    {"type", "function_call"},
+                                    {"status", "completed"},
+                                    {"call_id", tc.id},
+                                    {"name", tc.name},
+                                    {"arguments", tc.arguments_json}
+                                }}
+                            })) return;
+                        ++next_output_index;
+                    }
 
-                const bool incomplete = (out.finish_reason == FinishReason::Length);
-                const std::string status = incomplete ? "incomplete" : "completed";
-                auto final_resp = api::openai::format_responses_object(parsed, out, created_ts, unix_now(), status);
-                emit(incomplete ? "response.incomplete" : "response.completed", {{"response", final_resp}});
-            } else if (r.error().code != ErrorCode::Cancelled && r.error().code != ErrorCode::ClientDisconnected) {
-                emit("response.failed", {{"error", api::openai::format_error(r.error())["error"]}});
+                    const bool incomplete = (out.finish_reason == FinishReason::Length);
+                    const std::string status = incomplete ? "incomplete" : "completed";
+                    auto final_resp = api::openai::format_responses_object(parsed, out, created_ts, unix_now(), status);
+                    (void)emit(incomplete ? "response.incomplete" : "response.completed", {{"response", final_resp}});
+                } else if (!r.ok() && r.error().code != ErrorCode::Cancelled &&
+                           r.error().code != ErrorCode::ClientDisconnected &&
+                           !queue->is_aborted()) {
+                    (void)emit("response.failed", {{"error", api::openai::format_error(r.error())["error"]}});
+                }
+            } catch (const std::exception& e) {
+                log_error(std::string("OpenAI Responses SSE worker exception: ") + e.what());
+            } catch (...) {
+                log_error("OpenAI Responses SSE worker unknown exception");
             }
-            queue->finish();
         });
 
         res.set_header("Cache-Control", "no-cache");
@@ -640,9 +821,19 @@ Result<void> ApiServer::start() {
             "text/event-stream",
             [queue, cancel_tok](size_t, httplib::DataSink& sink) {
                 std::string chunk;
-                if (!queue->pop(chunk)) {
+                const auto st = queue->pop(chunk);
+                if (st == BoundedSseQueue::PopStatus::Finished) {
                     sink.done();
                     return false;
+                }
+                if (st == BoundedSseQueue::PopStatus::Timeout) {
+                    static constexpr char kHeartbeat[] = ": keep-alive\n\n";
+                    if (!sink.write(kHeartbeat, sizeof(kHeartbeat) - 1)) {
+                        cancel_tok.cancel(true);
+                        queue->abort_consumer();
+                        return false;
+                    }
+                    return true;
                 }
                 if (!sink.write(chunk.data(), chunk.size())) {
                     cancel_tok.cancel(true);
@@ -746,6 +937,11 @@ Result<void> ApiServer::start() {
         }
 
         const std::string boundary = make_client_boundary("api-anth", req, config_.server);
+        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
+        if (!lease) {
+            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), true);
+            return;
+        }
         auto parsed_res = api::anthropic::parse_messages_request(body, runtime_, boundary, /*require_max_tokens=*/true);
         if (!parsed_res.ok()) {
             write_protocol_error(res, parsed_res.error(), true);
@@ -778,117 +974,137 @@ Result<void> ApiServer::start() {
         }
 
         auto worker = std::make_shared<std::thread>(
-            [this, gen_req = std::move(gen_req), queue, msg_id, model_name, est_input_tokens, has_tools]() mutable {
-                // 1. message_start
-                queue->push(api::anthropic::format_sse_event("message_start", {
-                    {"type", "message_start"},
-                    {"message", {
-                        {"id", msg_id},
-                        {"type", "message"},
-                        {"role", "assistant"},
-                        {"model", model_name},
-                        {"content", nlohmann::json::array()},
-                        {"stop_reason", nullptr},
-                        {"stop_sequence", nullptr},
-                        {"usage", {{"input_tokens", est_input_tokens}, {"output_tokens", 0}}}
-                    }}
-                }));
+            [this, lease, gen_req = std::move(gen_req), queue, cancel_tok, msg_id, model_name, est_input_tokens, has_tools]() mutable {
+                QueueFinishGuard finish_guard{queue};
+                try {
+                    auto push_or_cancel = [&](std::string chunk) -> bool {
+                        if (!queue->push(std::move(chunk))) {
+                            cancel_tok.cancel(true);
+                            return false;
+                        }
+                        return true;
+                    };
 
-                int block_index = 0;
-                bool text_block_started = false;
+                    // 1. message_start
+                    if (!push_or_cancel(api::anthropic::format_sse_event("message_start", {
+                            {"type", "message_start"},
+                            {"message", {
+                                {"id", msg_id},
+                                {"type", "message"},
+                                {"role", "assistant"},
+                                {"model", model_name},
+                                {"content", nlohmann::json::array()},
+                                {"stop_reason", nullptr},
+                                {"stop_sequence", nullptr},
+                                {"usage", {{"input_tokens", est_input_tokens}, {"output_tokens", 0}}}
+                            }}
+                        }))) return;
 
-                auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
-                    if (ev.type == GenerationEventType::TextDelta && !has_tools) {
-                        if (!text_block_started) {
-                            text_block_started = true;
-                            if (!queue->push(api::anthropic::format_sse_event("content_block_start", {
+                    int block_index = 0;
+                    bool text_block_started = false;
+
+                    auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
+                        if (queue->is_aborted()) {
+                            cancel_tok.cancel(true);
+                            return false;
+                        }
+                        if (ev.type == GenerationEventType::TextDelta && !has_tools) {
+                            if (!text_block_started) {
+                                text_block_started = true;
+                                if (!push_or_cancel(api::anthropic::format_sse_event("content_block_start", {
+                                        {"type", "content_block_start"},
+                                        {"index", block_index},
+                                        {"content_block", {{"type", "text"}, {"text", ""}}}
+                                    }))) {
+                                    return false;
+                                }
+                            }
+                            return push_or_cancel(api::anthropic::format_sse_event("content_block_delta", {
+                                {"type", "content_block_delta"},
+                                {"index", block_index},
+                                {"delta", {{"type", "text_delta"}, {"text", ev.text}}}
+                            }));
+                        }
+                        return !queue->is_aborted();
+                    });
+
+                    if (res_gen.ok() && !queue->is_aborted() && !cancel_tok.is_cancelled()) {
+                        const auto& out = res_gen.value();
+                        if (text_block_started) {
+                            if (!push_or_cancel(api::anthropic::format_sse_event("content_block_stop", {
+                                    {"type", "content_block_stop"},
+                                    {"index", block_index++}
+                                }))) return;
+                        } else if (!out.text.empty() || out.tool_calls.empty()) {
+                            if (!push_or_cancel(api::anthropic::format_sse_event("content_block_start", {
                                     {"type", "content_block_start"},
                                     {"index", block_index},
                                     {"content_block", {{"type", "text"}, {"text", ""}}}
-                                }))) {
-                                return false;
+                                }))) return;
+                            if (!out.text.empty()) {
+                                if (!push_or_cancel(api::anthropic::format_sse_event("content_block_delta", {
+                                        {"type", "content_block_delta"},
+                                        {"index", block_index},
+                                        {"delta", {{"type", "text_delta"}, {"text", out.text}}}
+                                    }))) return;
                             }
+                            if (!push_or_cancel(api::anthropic::format_sse_event("content_block_stop", {
+                                    {"type", "content_block_stop"},
+                                    {"index", block_index++}
+                                }))) return;
                         }
-                        return queue->push(api::anthropic::format_sse_event("content_block_delta", {
-                            {"type", "content_block_delta"},
-                            {"index", block_index},
-                            {"delta", {{"type", "text_delta"}, {"text", ev.text}}}
-                        }));
-                    }
-                    return !queue->consumer_aborted;
-                });
 
-                if (res_gen.ok()) {
-                    const auto& out = res_gen.value();
-                    if (text_block_started) {
-                        queue->push(api::anthropic::format_sse_event("content_block_stop", {
-                            {"type", "content_block_stop"},
-                            {"index", block_index++}
-                        }));
-                    } else if (!out.text.empty() || out.tool_calls.empty()) {
-                        queue->push(api::anthropic::format_sse_event("content_block_start", {
-                            {"type", "content_block_start"},
-                            {"index", block_index},
-                            {"content_block", {{"type", "text"}, {"text", ""}}}
-                        }));
-                        if (!out.text.empty()) {
-                            queue->push(api::anthropic::format_sse_event("content_block_delta", {
-                                {"type", "content_block_delta"},
-                                {"index", block_index},
-                                {"delta", {{"type", "text_delta"}, {"text", out.text}}}
-                            }));
+                        // Emit tool_use blocks with input_json_delta
+                        for (const auto& tc : out.tool_calls) {
+                            if (tc.status != ToolCallStatus::Valid) continue;
+                            if (!push_or_cancel(api::anthropic::format_sse_event("content_block_start", {
+                                    {"type", "content_block_start"},
+                                    {"index", block_index},
+                                    {"content_block", {
+                                        {"type", "tool_use"},
+                                        {"id", tc.id},
+                                        {"name", tc.name},
+                                        {"input", nlohmann::json::object()}
+                                    }}
+                                }))) return;
+                            if (!push_or_cancel(api::anthropic::format_sse_event("content_block_delta", {
+                                    {"type", "content_block_delta"},
+                                    {"index", block_index},
+                                    {"delta", {{"type", "input_json_delta"}, {"partial_json", tc.arguments_json}}}
+                                }))) return;
+                            if (!push_or_cancel(api::anthropic::format_sse_event("content_block_stop", {
+                                    {"type", "content_block_stop"},
+                                    {"index", block_index++}
+                                }))) return;
                         }
-                        queue->push(api::anthropic::format_sse_event("content_block_stop", {
-                            {"type", "content_block_stop"},
-                            {"index", block_index++}
-                        }));
-                    }
 
-                    // Emit tool_use blocks with input_json_delta
-                    for (const auto& tc : out.tool_calls) {
-                        if (tc.status != ToolCallStatus::Valid) continue;
-                        queue->push(api::anthropic::format_sse_event("content_block_start", {
-                            {"type", "content_block_start"},
-                            {"index", block_index},
-                            {"content_block", {
-                                {"type", "tool_use"},
-                                {"id", tc.id},
-                                {"name", tc.name},
-                                {"input", nlohmann::json::object()}
-                            }}
+                        std::string stop_reason = finish_reason_anthropic(out.finish_reason);
+                        if (!out.stop_sequence_matched.empty() && out.finish_reason == FinishReason::Stop) {
+                            stop_reason = "stop_sequence";
+                        }
+                        if (!push_or_cancel(api::anthropic::format_sse_event("message_delta", {
+                                {"type", "message_delta"},
+                                {"delta", {
+                                    {"stop_reason", stop_reason},
+                                    {"stop_sequence", out.stop_sequence_matched.empty()
+                                                          ? nlohmann::json(nullptr)
+                                                          : nlohmann::json(out.stop_sequence_matched)}
+                                }},
+                                {"usage", {{"output_tokens", out.usage.completion_tokens}}}
+                            }))) return;
+                        (void)push_or_cancel(api::anthropic::format_sse_event("message_stop", {
+                            {"type", "message_stop"}
                         }));
-                        queue->push(api::anthropic::format_sse_event("content_block_delta", {
-                            {"type", "content_block_delta"},
-                            {"index", block_index},
-                            {"delta", {{"type", "input_json_delta"}, {"partial_json", tc.arguments_json}}}
-                        }));
-                        queue->push(api::anthropic::format_sse_event("content_block_stop", {
-                            {"type", "content_block_stop"},
-                            {"index", block_index++}
-                        }));
+                    } else if (!res_gen.ok() && res_gen.error().code != ErrorCode::Cancelled &&
+                               res_gen.error().code != ErrorCode::ClientDisconnected &&
+                               !queue->is_aborted()) {
+                        (void)queue->push(api::anthropic::format_sse_event("error", api::anthropic::format_error(res_gen.error())));
                     }
-
-                    std::string stop_reason = finish_reason_anthropic(out.finish_reason);
-                    if (!out.stop_sequence_matched.empty() && out.finish_reason == FinishReason::Stop) {
-                        stop_reason = "stop_sequence";
-                    }
-                    queue->push(api::anthropic::format_sse_event("message_delta", {
-                        {"type", "message_delta"},
-                        {"delta", {
-                            {"stop_reason", stop_reason},
-                            {"stop_sequence", out.stop_sequence_matched.empty()
-                                                  ? nlohmann::json(nullptr)
-                                                  : nlohmann::json(out.stop_sequence_matched)}
-                        }},
-                        {"usage", {{"output_tokens", out.usage.completion_tokens}}}
-                    }));
-                    queue->push(api::anthropic::format_sse_event("message_stop", {
-                        {"type", "message_stop"}
-                    }));
-                } else if (res_gen.error().code != ErrorCode::Cancelled) {
-                    queue->push(api::anthropic::format_sse_event("error", api::anthropic::format_error(res_gen.error())));
+                } catch (const std::exception& e) {
+                    log_error(std::string("Anthropic SSE worker exception: ") + e.what());
+                } catch (...) {
+                    log_error("Anthropic SSE worker unknown exception");
                 }
-                queue->finish();
             });
 
         res.set_header("Cache-Control", "no-cache");
@@ -897,9 +1113,19 @@ Result<void> ApiServer::start() {
             "text/event-stream",
             [queue, cancel_tok](size_t, httplib::DataSink& sink) {
                 std::string chunk;
-                if (!queue->pop(chunk)) {
+                const auto st = queue->pop(chunk);
+                if (st == BoundedSseQueue::PopStatus::Finished) {
                     sink.done();
                     return false;
+                }
+                if (st == BoundedSseQueue::PopStatus::Timeout) {
+                    static constexpr char kHeartbeat[] = ": keep-alive\n\n";
+                    if (!sink.write(kHeartbeat, sizeof(kHeartbeat) - 1)) {
+                        cancel_tok.cancel(true);
+                        queue->abort_consumer();
+                        return false;
+                    }
+                    return true;
                 }
                 if (!sink.write(chunk.data(), chunk.size())) {
                     cancel_tok.cancel(true);
