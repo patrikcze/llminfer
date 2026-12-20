@@ -140,6 +140,7 @@ if(LLMINFER_BUILD_SERVER)
 
     add_library(llminfer_server STATIC
         src/api/server.cpp
+        src/models/model_downloader.cpp
     )
     target_include_directories(llminfer_server
         PUBLIC

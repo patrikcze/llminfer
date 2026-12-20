@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "llminfer/config.hpp"
+#include "llminfer/model_downloader.hpp"
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/server.hpp"
@@ -716,4 +717,170 @@ TEST_CASE("REST API server: v0.3.0 protocol conformance, structured outputs, err
     }
 
     fs::remove(key_file);
+}
+
+TEST_CASE("Model downloader: verified pull, redirect credential stripping, traversal guard, and offline verify",
+          "[integration][downloader]") {
+    REQUIRE(validate_safe_relative_filename("model-q4.gguf").ok());
+    REQUIRE(validate_safe_relative_filename("weights/shard-00001-of-00002.gguf").ok());
+    REQUIRE_FALSE(validate_safe_relative_filename("../escape.gguf").ok());
+    REQUIRE_FALSE(validate_safe_relative_filename("a/../../escape.gguf").ok());
+    REQUIRE_FALSE(validate_safe_relative_filename("/etc/passwd").ok());
+    REQUIRE_FALSE(validate_safe_relative_filename("sub\\evil.gguf").ok());
+    REQUIRE_FALSE(validate_safe_relative_filename("C:evil.gguf").ok());
+
+    const std::string fixture_payload = "GGUF_TEST_PAYLOAD_PHASE4_VERIFIED_BYTES";
+    const fs::path tmp_root = fs::temp_directory_path() / "llminfer_dl_test_root";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(tmp_root, ec);
+    const fs::path seed_file = tmp_root / "seed.bin";
+    {
+        std::ofstream ofs(seed_file, std::ios::binary);
+        ofs << fixture_payload;
+    }
+    auto expected_sha_res = compute_file_sha256_hex(seed_file.string());
+    REQUIRE(expected_sha_res.ok());
+    const std::string expected_sha = expected_sha_res.value();
+
+    std::atomic<bool> cdn_saw_auth_header{false};
+    httplib::Server cdn_srv;
+    cdn_srv.Get("/cdn/tiny.gguf", [&](const httplib::Request& req, httplib::Response& res) {
+        if (req.has_header("Authorization")) {
+            cdn_saw_auth_header.store(true);
+        }
+        res.set_content(fixture_payload, "application/octet-stream");
+    });
+    const int cdn_port = cdn_srv.bind_to_any_port("127.0.0.1");
+    REQUIRE(cdn_port > 0);
+    std::thread cdn_thr([&]() { cdn_srv.listen_after_bind(); });
+
+    std::atomic<bool> origin_saw_auth_header{false};
+    httplib::Server hf_srv;
+    hf_srv.Get("/api/models/org/tiny/revision/main", [&](const httplib::Request& req, httplib::Response& res) {
+        if (req.get_header_value("Authorization") == "Bearer secret-hf-token") {
+            origin_saw_auth_header.store(true);
+        }
+        nlohmann::json meta = {
+            {"sha", "deadbeef1234567890abcdef1234567890abcdef"},
+            {"siblings", nlohmann::json::array({
+                {{"rfilename", "tiny.gguf"},
+                 {"size", fixture_payload.size()},
+                 {"lfs", {{"oid", expected_sha}}}}
+            })}
+        };
+        res.set_content(meta.dump(), "application/json");
+    });
+    hf_srv.Get("/org/tiny/resolve/deadbeef1234567890abcdef1234567890abcdef/tiny.gguf",
+               [&](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", "http://localhost:" + std::to_string(cdn_port) + "/cdn/tiny.gguf");
+    });
+    hf_srv.Get("/api/models/org/badsha/revision/main", [&](const httplib::Request&, httplib::Response& res) {
+        nlohmann::json meta = {
+            {"sha", "1111111111111111111111111111111111111111"},
+            {"siblings", nlohmann::json::array({
+                {{"rfilename", "tiny.gguf"},
+                 {"size", fixture_payload.size()},
+                 {"lfs", {{"oid", "0000000000000000000000000000000000000000000000000000000000000000"}}}}
+            })}
+        };
+        res.set_content(meta.dump(), "application/json");
+    });
+    hf_srv.Get("/org/badsha/resolve/1111111111111111111111111111111111111111/tiny.gguf",
+               [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(fixture_payload, "application/octet-stream");
+    });
+    hf_srv.Get("/api/models/org/nosha/revision/main", [&](const httplib::Request&, httplib::Response& res) {
+        nlohmann::json meta = {
+            {"sha", "2222222222222222222222222222222222222222"},
+            {"siblings", nlohmann::json::array({{{"rfilename", "tiny.gguf"}}})}
+        };
+        res.set_content(meta.dump(), "application/json");
+    });
+    hf_srv.Get("/api/models/org/traversal/revision/main", [&](const httplib::Request&, httplib::Response& res) {
+        nlohmann::json meta = {
+            {"sha", "3333333333333333333333333333333333333333"},
+            {"siblings", nlohmann::json::array({{{"rfilename", "../escape.gguf"}}})}
+        };
+        res.set_content(meta.dump(), "application/json");
+    });
+
+    const int hf_port = hf_srv.bind_to_any_port("127.0.0.1");
+    REQUIRE(hf_port > 0);
+    std::thread hf_thr([&]() { hf_srv.listen_after_bind(); });
+
+    const std::string hf_base = "http://127.0.0.1:" + std::to_string(hf_port);
+    const fs::path dest_dir = tmp_root / "models";
+
+    {
+        PullOptions popts;
+        popts.source = "hf://org/tiny";
+        popts.destination_dir = dest_dir.string();
+        popts.auth_token = "secret-hf-token";
+        popts.hf_base_url = hf_base;
+        popts.strict = true;
+        popts.allow_insecure_loopback = true;
+
+        auto pr = pull_model(popts);
+        REQUIRE(pr.ok());
+        REQUIRE(pr.value().resolved_revision == "deadbeef1234567890abcdef1234567890abcdef");
+        REQUIRE(pr.value().files.size() == 1);
+        REQUIRE(pr.value().files[0].verified);
+        REQUIRE(pr.value().files[0].sha256 == expected_sha);
+        REQUIRE(origin_saw_auth_header.load());
+        REQUIRE_FALSE(cdn_saw_auth_header.load());
+
+        auto vr = verify_model_manifest(pr.value().model_dir);
+        REQUIRE(vr.ok());
+        REQUIRE(vr.value().files_verified == 1);
+
+        {
+            std::ofstream ofs(pr.value().files[0].local_path, std::ios::binary | std::ios::app);
+            ofs << "X";
+        }
+        auto vr_bad = verify_model_manifest(pr.value().model_dir);
+        REQUIRE_FALSE(vr_bad.ok());
+        REQUIRE(vr_bad.error().code == ErrorCode::ModelInvalid);
+    }
+
+    {
+        PullOptions popts;
+        popts.source = "hf://org/badsha";
+        popts.destination_dir = dest_dir.string();
+        popts.hf_base_url = hf_base;
+        popts.allow_insecure_loopback = true;
+        auto pr = pull_model(popts);
+        REQUIRE_FALSE(pr.ok());
+        REQUIRE(pr.error().code == ErrorCode::ModelInvalid);
+    }
+
+    {
+        PullOptions popts;
+        popts.source = "hf://org/nosha";
+        popts.destination_dir = dest_dir.string();
+        popts.hf_base_url = hf_base;
+        popts.strict = true;
+        popts.allow_insecure_loopback = true;
+        auto pr = pull_model(popts);
+        REQUIRE_FALSE(pr.ok());
+        REQUIRE(pr.error().code == ErrorCode::Forbidden);
+    }
+
+    {
+        PullOptions popts;
+        popts.source = "hf://org/traversal";
+        popts.destination_dir = dest_dir.string();
+        popts.hf_base_url = hf_base;
+        popts.allow_insecure_loopback = true;
+        auto pr = pull_model(popts);
+        REQUIRE_FALSE(pr.ok());
+        REQUIRE(pr.error().code == ErrorCode::Forbidden);
+    }
+
+    hf_srv.stop();
+    cdn_srv.stop();
+    hf_thr.join();
+    cdn_thr.join();
+    fs::remove_all(tmp_root, ec);
 }

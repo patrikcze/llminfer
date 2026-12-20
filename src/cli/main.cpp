@@ -21,6 +21,7 @@
 #include "llminfer/runtime.hpp"
 #include "llminfer/security.hpp"
 #if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
+#include "llminfer/model_downloader.hpp"
 #include "llminfer/server.hpp"
 #endif
 #include "llminfer/utf8.hpp"
@@ -1311,6 +1312,28 @@ int main(int argc, char** argv) {
     sub_models_inspect->add_option("-c,--config", mi_config, "Configuration file");
     sub_models_inspect->add_flag("--json", mi_json, "Output as JSON");
 
+    auto* sub_models_pull = sub_models->add_subcommand("pull", "Explicitly download and SHA-256 verify a model");
+    std::string mp_source;
+    std::string mp_dest;
+    std::string mp_revision = "main";
+    std::string mp_file;
+    std::string mp_sha256;
+    bool mp_strict = false;
+    bool mp_json = false;
+    sub_models_pull->add_option("source", mp_source, "Model source (hf://org/repo[@rev] or https://...)")->required();
+    sub_models_pull->add_option("--dir", mp_dest, "Destination models directory (default: ~/.llminfer/models)");
+    sub_models_pull->add_option("--revision", mp_revision, "Repository branch, tag, or commit SHA");
+    sub_models_pull->add_option("--file", mp_file, "Filename or substring filter (e.g. Q4_K_M.gguf)");
+    sub_models_pull->add_option("--sha256", mp_sha256, "Expected SHA-256 hex digest");
+    sub_models_pull->add_flag("--strict", mp_strict, "Require trusted expected SHA-256 for every file");
+    sub_models_pull->add_flag("--json", mp_json, "Output as JSON");
+
+    auto* sub_models_verify = sub_models->add_subcommand("verify", "Verify local model files against llminfer-manifest.json");
+    std::string mv_path;
+    bool mv_json = false;
+    sub_models_verify->add_option("path", mv_path, "Model directory or path to llminfer-manifest.json")->required();
+    sub_models_verify->add_flag("--json", mv_json, "Output as JSON");
+
     // 5. run
     auto* sub_run = app.add_subcommand("run", "Run non-interactive inference on a prompt");
     add_model_cli_options(sub_run, opts);
@@ -1393,6 +1416,88 @@ int main(int argc, char** argv) {
             cfg = std::move(r.value());
         }
         return cmd_models_inspect(cfg, mi_target, mi_json);
+    }
+    if (*sub_models_pull) {
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
+        PullOptions popts;
+        popts.source = mp_source;
+        popts.revision = mp_revision;
+        popts.file_filter = mp_file;
+        popts.expected_sha256 = mp_sha256;
+        popts.strict = mp_strict;
+        if (mp_dest.empty()) {
+            const char* home = std::getenv("HOME");
+            if (!home) home = std::getenv("USERPROFILE");
+            popts.destination_dir = home ? (std::string(home) + "/.llminfer/models") : "./models";
+        } else {
+            popts.destination_dir = mp_dest;
+        }
+        if (const char* tok = std::getenv("HF_TOKEN"); tok && *tok) {
+            popts.auth_token = tok;
+        }
+        auto pr = pull_model(popts, [&](const PullProgress& p) {
+            if (!mp_json && p.total_bytes > 0) {
+                const double pct = 100.0 * static_cast<double>(p.downloaded_bytes) / static_cast<double>(p.total_bytes);
+                std::cerr << "\r[" << (p.file_index + 1) << "/" << p.total_files << "] "
+                          << p.filename << " " << std::fixed << std::setprecision(1) << pct << "%   " << std::flush;
+            }
+        });
+        if (!mp_json) std::cerr << "\n";
+        if (!pr.ok()) {
+            std::cerr << "Error: " << pr.error().format() << "\n";
+            return 1;
+        }
+        const auto& r = pr.value();
+        if (mp_json) {
+            nlohmann::json j;
+            j["source"] = r.source;
+            j["repo_id"] = r.repo_id;
+            j["resolved_revision"] = r.resolved_revision;
+            j["model_dir"] = r.model_dir;
+            j["manifest_path"] = r.manifest_path;
+            j["files"] = nlohmann::json::array();
+            for (const auto& f : r.files) {
+                j["files"].push_back({{"filename", f.filename}, {"size_bytes", f.size_bytes},
+                                      {"sha256", f.sha256}, {"verified", f.verified},
+                                      {"verification_source", f.verification_source}});
+            }
+            std::cout << j.dump(2) << "\n";
+        } else {
+            std::cout << "Pulled " << r.files.size() << " file(s) from " << r.source
+                      << " (revision " << r.resolved_revision << ")\n"
+                      << "Directory: " << r.model_dir << "\n"
+                      << "Manifest:  " << r.manifest_path << "\n";
+        }
+        return 0;
+#else
+        std::cerr << "Error: 'models pull' requires a build with HTTP/TLS networking enabled (LLMINFER_BUILD_SERVER=ON)\n";
+        return 1;
+#endif
+    }
+    if (*sub_models_verify) {
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
+        auto vr = verify_model_manifest(mv_path);
+        if (!vr.ok()) {
+            std::cerr << "Verification FAILED: " << vr.error().format() << "\n";
+            return 1;
+        }
+        if (mv_json) {
+            nlohmann::json j;
+            j["verified"] = true;
+            j["manifest_path"] = vr.value().manifest_path;
+            j["resolved_revision"] = vr.value().resolved_revision;
+            j["files_checked"] = vr.value().files_checked;
+            j["files_verified"] = vr.value().files_verified;
+            std::cout << j.dump(2) << "\n";
+        } else {
+            std::cout << "Verified " << vr.value().files_verified << "/" << vr.value().files_checked
+                      << " file(s) OK (" << vr.value().manifest_path << ")\n";
+        }
+        return 0;
+#else
+        std::cerr << "Error: 'models verify' requires LLMINFER_BUILD_SERVER=ON\n";
+        return 1;
+#endif
     }
 
     CLI::App* active_sub = nullptr;
