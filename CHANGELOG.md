@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.1] - 2026-12-21
+
+### Fixed
+- **Multi-Model Lifecycle & Concurrency (P0)**: Linearized LRU and idle eviction under a single `unique_lock(meta_mu_)` with atomic `unloading` state guards; converted `LoadedModelState::last_access`, `idle_timeout_seconds`, `unloading`, and `unload_after_use` to atomics (verified zero data races under ThreadSanitizer); fixed first-model memory-budget bypass with overflow-safe accounting and RAII in-flight reservations; rejected duplicate/colliding model IDs and aliases and resident re-registration.
+- **Secure Model Acquisition (P0)**: Upgraded `llminfer models pull` to transactional directory-level atomic publication (staging all files + `llminfer-manifest.json` and validating before a single directory rename, preserving prior valid installs on failure, idempotent re-pull), full ancestor symlink checks, `getaddrinfo()` DNS-resolved IPv4/IPv6 SSRF protection, strict TCP port `[1..65535]`, full-origin `(scheme, host, port)` redirect credential stripping, 4 MiB metadata cap, and strict 64-hex SHA-256 + expected-size verification.
+- **Native MLX Vision Parity & IPC Bounds**: Aligned `MediaLimits::max_total_media_bytes` (20 MiB) with the 32 MiB bounded IPC frame across C++ and Swift; hardened `WorkerMain.swift` VLM branch with post-vision context-limit enforcement, repetition penalties, stop-sequence holdback, `.toolCall` preservation, accurate timing telemetry, and explicit rejection of unsupported guided JSON on VLM.
+- **Speculative Decoding & Ollama `keep_alive`**: Upgraded draft/target vocabulary validation to verify vocab type, size, BOS/EOS/EOT, and token text/EOG/attribute equivalence; checked `llama_memory_seq_rm()` return values explicitly; propagated cancellation/deadlines into draft prefill/generation; fixed Ollama `keep_alive: 0` immediate unload on lease release, clamped positive `keep_alive` strictly to administrative idle ceiling, and rejected malformed durations with HTTP 400.
+
+### Added
+- **Additive Native C ABI v3**: Added `llminfer_model_register_json`, size-versioned `llminfer_generate_v3_options_t` / `llminfer_generate_v3` (`model_id`, `images_json_utf8`), and `llminfer_embed_json` preserving 100% v1/v2 binary compatibility.
+- **Regression & Sanitizer Coverage**: Added barrier-synchronized lease-vs-eviction tests, 8-slot continuous batching multi-wave slot-reuse tests, speculative partial-rejection parity tests, and C ABI v3 multi-model tests (36/36 CTest, ASan+UBSan, TSan, and Go/CGO verified).
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
