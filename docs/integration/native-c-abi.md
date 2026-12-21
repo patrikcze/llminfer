@@ -70,3 +70,16 @@ All `ABI v0.1` (`LLMINFER_C_ABI_VERSION_MAJOR == 0U`, `LLMINFER_C_ABI_VERSION_MI
   - `llminfer_result_prefix_cache_reused(res)` returns `true` when KV prefix state was reused.
 - **Backend capabilities JSON (`llminfer_runtime_capabilities_json()`):**
   - Includes additive boolean fields `supports_prefix_cache`, `supports_structured_output`, `supports_native_json_schema`, and `supports_grammar` per backend.
+
+## 6. Additive ABI v3 Extensions (`Phase IV / V`)
+
+All v1/v2 structs and functions remain 100% unchanged and binary-compatible:
+
+- **Multi-model registration & lifecycle:**
+  - `llminfer_model_register_json(rt, config_json_utf8, out_err)` registers named models (aliases, GGUF/MLX backend, context size, GPU layers, `mmproj_path`, `draft_model_path`, `max_parallel_sequences`, `embeddings`, `pinned`, `idle_timeout_seconds`).
+  - `llminfer_models_list_json(rt, out_json, out_err)` returns resident and registered model states as JSON (freed via `llminfer_string_free()`).
+  - `llminfer_model_load_named(rt, id_or_alias, out_err)` and `llminfer_model_unload_named(rt, id_or_alias, out_err)` manage named residency.
+- **Per-request model selection & multimodal inputs (`llminfer_generate_v3_options_t` / `llminfer_generate_v3()`):**
+  - Size-versioned struct initialized via `llminfer_generate_v3_options_default()`, adding `model_id` and `images_json_utf8` (never reinterprets v1/v2 structs).
+- **Direct in-process embeddings (`llminfer_embed_json()`):**
+  - Computes embeddings on a named or active embedding model and returns JSON `{"embeddings":[...], "prompt_tokens": N, "total_ms": ...}` (freed via `llminfer_string_free()`).
