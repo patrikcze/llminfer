@@ -15,6 +15,7 @@
 #include "llminfer/config.hpp"
 #include "llminfer/error.hpp"
 #include "llminfer/logging.hpp"
+#include "llminfer/media.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/version.hpp"
 
@@ -1221,6 +1222,229 @@ llminfer_status_t llminfer_model_unload_named(
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
     } catch (...) {
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown error in llminfer_model_unload_named");
+    }
+}
+
+llminfer_generate_v3_options_t llminfer_generate_v3_options_default(void) {
+    llminfer_generate_v3_options_t o{};
+    o.struct_size = static_cast<uint32_t>(sizeof(llminfer_generate_v3_options_t));
+    o.max_tokens = 256;
+    o.temperature = 0.7f;
+    o.top_p = 0.95f;
+    o.top_k = 40;
+    o.prefix_cache_policy = LLMINFER_PREFIX_CACHE_OFF;
+    return o;
+}
+
+llminfer_status_t llminfer_model_register_json(
+    llminfer_runtime_t* rt,
+    const char* config_json_utf8,
+    llminfer_error_t** out_err) {
+    if (!rt || !rt->impl || !config_json_utf8 || !*config_json_utf8) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and config_json_utf8 must not be null/empty");
+    }
+    try {
+        nlohmann::json j = nlohmann::json::parse(config_json_utf8);
+        if (!j.is_object()) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Model registration config must be a JSON object");
+        }
+        llminfer::RegisteredModelConfig cfg;
+        cfg.id = j.value("id", "");
+        cfg.path = j.value("path", "");
+        if (j.contains("aliases") && j["aliases"].is_array()) {
+            for (const auto& a : j["aliases"]) {
+                if (a.is_string()) cfg.aliases.push_back(a.get<std::string>());
+            }
+        }
+        const std::string bk = j.value("backend", "auto");
+        if (bk == "gguf") cfg.backend = llminfer::BackendType::GGUF;
+        else if (bk == "mlx") cfg.backend = llminfer::BackendType::MLX;
+        else cfg.backend = llminfer::BackendType::Auto;
+        cfg.context_size = j.value("context_size", 0u);
+        cfg.gpu_layers = j.value("gpu_layers", -1);
+        cfg.mmproj_path = j.value("mmproj_path", "");
+        cfg.mmproj_use_gpu = j.value("mmproj_use_gpu", true);
+        cfg.draft_model_path = j.value("draft_model_path", "");
+        cfg.draft_max_tokens = j.value("draft_max_tokens", 5u);
+        cfg.max_parallel_sequences = j.value("max_parallel_sequences", 1u);
+        cfg.embeddings = j.value("embeddings", false);
+        cfg.pinned = j.value("pinned", false);
+        cfg.preload = j.value("preload", false);
+        cfg.idle_timeout_seconds = j.value("idle_timeout_seconds", 0u);
+
+        auto r = rt->impl->register_model(cfg);
+        if (!r.ok()) return set_err_from(out_err, r.error());
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, std::string("Invalid model config JSON: ") + e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown error in llminfer_model_register_json");
+    }
+}
+
+llminfer_status_t llminfer_generate_v3(
+    llminfer_runtime_t* rt,
+    const llminfer_generate_v3_options_t* opts,
+    llminfer_cancel_token_t* cancel,
+    llminfer_event_callback_t callback,
+    void* user_data,
+    llminfer_generation_result_t** out_result,
+    llminfer_error_t** out_err) {
+    if (!rt || !rt->impl || !opts || !out_result) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt, opts, and out_result must not be null");
+    }
+    if (opts->struct_size != sizeof(llminfer_generate_v3_options_t)) {
+        return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH, "llminfer_generate_v3_options_t.struct_size mismatch");
+    }
+    try {
+        int32_t raw_policy = 0;
+        std::memcpy(&raw_policy, &opts->prefix_cache_policy, sizeof(raw_policy));
+        if (raw_policy != static_cast<int32_t>(LLMINFER_PREFIX_CACHE_OFF) &&
+            raw_policy != static_cast<int32_t>(LLMINFER_PREFIX_CACHE_SESSION_SCOPED)) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Invalid prefix_cache_policy value");
+        }
+
+        llminfer::GenerationRequest req;
+        if (opts->model_id && *opts->model_id) req.model = opts->model_id;
+        req.is_raw_completion = opts->is_raw_completion;
+        req.stream = opts->stream || (callback != nullptr);
+        req.expose_reasoning = opts->expose_reasoning;
+        req.prefix_cache_policy = (raw_policy == static_cast<int32_t>(LLMINFER_PREFIX_CACHE_SESSION_SCOPED))
+                                      ? llminfer::PrefixCachePolicy::SessionScoped
+                                      : llminfer::PrefixCachePolicy::Off;
+        if (opts->session_boundary_id && *opts->session_boundary_id) {
+            req.session_boundary_id = opts->session_boundary_id;
+        }
+        if (opts->timeout_ms > 0) req.timeout_ms = opts->timeout_ms;
+        if (cancel) req.cancel = cancel->token;
+
+        req.sampling.max_tokens = opts->max_tokens > 0 ? opts->max_tokens : 256;
+        req.sampling.temperature = opts->temperature;
+        req.sampling.top_p = opts->top_p;
+        req.sampling.top_k = opts->top_k;
+        if (opts->has_seed) req.sampling.seed = opts->seed;
+        req.sampling.response_format_json = opts->response_format_json;
+        if (opts->json_schema_utf8 && *opts->json_schema_utf8) {
+            req.sampling.json_schema = opts->json_schema_utf8;
+            req.sampling.response_format_json = true;
+        }
+
+        if (opts->is_raw_completion) {
+            if (!opts->prompt_utf8) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "prompt_utf8 is required for raw completion");
+            }
+            const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
+            req.raw_prompt.assign(opts->prompt_utf8, len);
+        } else if (opts->messages_json_utf8 && *opts->messages_json_utf8) {
+            const llminfer_status_t mst = parse_messages_json(opts->messages_json_utf8, req.messages, out_err);
+            if (mst != LLMINFER_STATUS_OK) return mst;
+        } else {
+            if (opts->system_prompt_utf8 && *opts->system_prompt_utf8) {
+                req.messages.push_back(llminfer::Message{llminfer::Role::System, opts->system_prompt_utf8, {}, {}, {}, {}});
+            }
+            if (!opts->prompt_utf8) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Either prompt_utf8 or messages_json_utf8 is required");
+            }
+            const size_t len = (opts->prompt_len > 0) ? opts->prompt_len : std::strlen(opts->prompt_utf8);
+            req.messages.push_back(llminfer::Message{llminfer::Role::User, std::string(opts->prompt_utf8, len), {}, {}, {}, {}});
+        }
+
+        if (opts->images_json_utf8 && *opts->images_json_utf8) {
+            if (req.is_raw_completion || req.messages.empty()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "images_json_utf8 requires chat message mode");
+            }
+            nlohmann::json imgs = nlohmann::json::parse(opts->images_json_utf8);
+            if (!imgs.is_array()) {
+                return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "images_json_utf8 must be a JSON array");
+            }
+            auto& target_msg = req.messages.back();
+            if (target_msg.blocks.empty() && !target_msg.content.empty()) {
+                llminfer::ContentBlock tb;
+                tb.type = llminfer::ContentBlockType::Text;
+                tb.text = target_msg.content;
+                target_msg.blocks.push_back(std::move(tb));
+            }
+            for (const auto& item : imgs) {
+                llminfer::Result<std::shared_ptr<const llminfer::ImagePayload>> parsed =
+                    llminfer::Error::make(llminfer::ErrorCode::InvalidArgument, "Invalid image entry");
+                if (item.is_string()) {
+                    const std::string s = item.get<std::string>();
+                    parsed = (s.rfind("data:", 0) == 0)
+                                 ? llminfer::parse_image_data_uri(s)
+                                 : llminfer::parse_image_base64(s, "");
+                } else if (item.is_object() && item.contains("data") && item["data"].is_string()) {
+                    parsed = llminfer::parse_image_base64(
+                        item["data"].get<std::string>(), item.value("media_type", ""));
+                }
+                if (!parsed.ok()) return set_err_from(out_err, parsed.error());
+                llminfer::ContentBlock ib;
+                ib.type = llminfer::ContentBlockType::Image;
+                ib.image = parsed.value();
+                target_msg.blocks.push_back(std::move(ib));
+            }
+        }
+
+        if (opts->tools_json_utf8 && *opts->tools_json_utf8) {
+            const llminfer_status_t tst = parse_tools_json(opts->tools_json_utf8, req.tools, out_err);
+            if (tst != LLMINFER_STATUS_OK) return tst;
+        }
+        const llminfer_status_t tcst = parse_tool_choice_json(opts->tool_choice_json_utf8, req.tools, req.tool_choice, out_err);
+        if (tcst != LLMINFER_STATUS_OK) return tcst;
+
+        return execute_generate_request(rt, req, callback, user_data, out_result, out_err);
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown C++ exception in llminfer_generate_v3");
+    }
+}
+
+llminfer_status_t llminfer_embed_json(
+    llminfer_runtime_t* rt,
+    const char* model_id,
+    const char* inputs_json_utf8,
+    llminfer_cancel_token_t* cancel,
+    char** out_json,
+    llminfer_error_t** out_err) {
+    if (!rt || !rt->impl || !inputs_json_utf8 || !out_json) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt, inputs_json_utf8, and out_json must not be null");
+    }
+    try {
+        nlohmann::json j = nlohmann::json::parse(inputs_json_utf8);
+        std::vector<std::string> inputs;
+        if (j.is_string()) {
+            inputs.push_back(j.get<std::string>());
+        } else if (j.is_array()) {
+            for (const auto& s : j) {
+                if (!s.is_string()) {
+                    return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "All embedding inputs must be strings");
+                }
+                inputs.push_back(s.get<std::string>());
+            }
+        } else {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "inputs_json_utf8 must be a JSON string or array of strings");
+        }
+        llminfer::CancelToken ctok = cancel ? cancel->token : llminfer::CancelToken{};
+        auto r = rt->impl->embed(inputs, ctok, (model_id && *model_id) ? std::string(model_id) : std::string{});
+        if (!r.ok()) return set_err_from(out_err, r.error());
+
+        nlohmann::json out = {
+            {"embeddings", r.value().embeddings},
+            {"prompt_tokens", r.value().usage.prompt_tokens},
+            {"total_ms", r.value().metrics.total_ms}
+        };
+        const std::string dump = out.dump();
+        char* buf = static_cast<char*>(std::malloc(dump.size() + 1));
+        if (!buf) {
+            return set_err(out_err, LLMINFER_STATUS_OUT_OF_MEMORY, "Out of memory allocating embeddings JSON");
+        }
+        std::memcpy(buf, dump.data(), dump.size() + 1);
+        *out_json = buf;
+        return LLMINFER_STATUS_OK;
+    } catch (const std::exception& e) {
+        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, std::string("Invalid embeddings JSON: ") + e.what());
+    } catch (...) {
+        return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, "Unknown error in llminfer_embed_json");
     }
 }
 

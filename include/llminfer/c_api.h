@@ -280,6 +280,63 @@ LLMINFER_API llminfer_status_t llminfer_model_unload_named(
     const char* id_or_alias,
     llminfer_error_t** out_err);
 
+/* ============================================================================
+ * Phase V Additive C ABI v3 Extensions (strictly additive; v1/v2 unchanged)
+ *   - Multi-model registration via JSON
+ *   - Explicit per-request model_id selection & multimodal images in v3 options
+ *   - Native embeddings via JSON
+ * ============================================================================ */
+typedef struct llminfer_generate_v3_options {
+    uint32_t struct_size;
+    const char* model_id;                /* optional named model ID or alias; NULL = active model */
+    const char* prompt_utf8;
+    size_t prompt_len;
+    const char* system_prompt_utf8;
+    const char* messages_json_utf8;
+    const char* tools_json_utf8;
+    const char* tool_choice_json_utf8;
+    const char* images_json_utf8;        /* optional JSON array of data URIs or {media_type,data} */
+    const char* session_boundary_id;
+    const char* chat_template_override;
+    const char* json_schema_utf8;
+    int32_t max_tokens;
+    float temperature;
+    float top_p;
+    int32_t top_k;
+    uint32_t seed;
+    bool has_seed;
+    bool is_raw_completion;
+    bool stream;
+    bool expose_reasoning;
+    bool response_format_json;
+    uint32_t timeout_ms;
+    llminfer_prefix_cache_policy_t prefix_cache_policy;
+} llminfer_generate_v3_options_t;
+
+LLMINFER_API llminfer_generate_v3_options_t llminfer_generate_v3_options_default(void);
+
+LLMINFER_API llminfer_status_t llminfer_model_register_json(
+    llminfer_runtime_t* rt,
+    const char* config_json_utf8,
+    llminfer_error_t** out_err);
+
+LLMINFER_API llminfer_status_t llminfer_generate_v3(
+    llminfer_runtime_t* rt,
+    const llminfer_generate_v3_options_t* opts,
+    llminfer_cancel_token_t* cancel,
+    llminfer_event_callback_t callback,
+    void* user_data,
+    llminfer_generation_result_t** out_result,
+    llminfer_error_t** out_err);
+
+LLMINFER_API llminfer_status_t llminfer_embed_json(
+    llminfer_runtime_t* rt,
+    const char* model_id,
+    const char* inputs_json_utf8,
+    llminfer_cancel_token_t* cancel,
+    char** out_json,
+    llminfer_error_t** out_err);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
