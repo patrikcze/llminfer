@@ -880,6 +880,53 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         REQUIRE(pr.error().code == ErrorCode::Forbidden);
     }
 
+    // Phase V P0-05: malformed SHA-256 format rejected before download
+    {
+        PullOptions popts;
+        popts.source = "hf://org/tiny";
+        popts.destination_dir = dest_dir.string();
+        popts.hf_base_url = hf_base;
+        popts.expected_sha256 = "not-a-64-char-hex-sha";
+        popts.allow_insecure_loopback = true;
+        auto pr = pull_model(popts);
+        REQUIRE_FALSE(pr.ok());
+        REQUIRE(pr.error().code == ErrorCode::InvalidArgument);
+    }
+
+    // Phase V P0-05: parent symlink directory rejected (no traversal)
+    {
+        const fs::path real_target = tmp_root / "real_target";
+        fs::create_directories(real_target, ec);
+        const fs::path sym_root = tmp_root / "sym_models";
+        fs::create_directory_symlink(real_target, sym_root, ec);
+        if (!ec) {
+            PullOptions popts;
+            popts.source = "hf://org/tiny";
+            popts.destination_dir = sym_root.string();
+            popts.hf_base_url = hf_base;
+            popts.allow_insecure_loopback = true;
+            auto pr = pull_model(popts);
+            REQUIRE_FALSE(pr.ok());
+            REQUIRE(pr.error().code == ErrorCode::Forbidden);
+        }
+    }
+
+    // Phase V P0-05: idempotent re-pull of verified immutable revision
+    {
+        const fs::path idem_dest = tmp_root / "idem_models";
+        PullOptions popts;
+        popts.source = "hf://org/tiny";
+        popts.destination_dir = idem_dest.string();
+        popts.hf_base_url = hf_base;
+        popts.strict = true;
+        popts.allow_insecure_loopback = true;
+        auto pr1 = pull_model(popts);
+        REQUIRE(pr1.ok());
+        auto pr2 = pull_model(popts);
+        REQUIRE(pr2.ok());
+        REQUIRE(pr2.value().model_dir == pr1.value().model_dir);
+    }
+
     hf_srv.stop();
     cdn_srv.stop();
     hf_thr.join();
