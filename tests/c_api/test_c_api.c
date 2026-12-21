@@ -318,13 +318,49 @@ int main(void) {
             CHECK(r_unsup == NULL && err != NULL);
             llminfer_error_free(err);
             err = NULL;
-            /* Phase IV additive multi-model inspection API */
+            /* Phase IV/V additive multi-model v3 API (zero HTTP server) */
             char* models_json = NULL;
             CHECK(llminfer_models_list_json(rt, &models_json, &err) == LLMINFER_STATUS_OK);
             CHECK(models_json != NULL);
             CHECK(strstr(models_json, "\"resident\"") != NULL);
             CHECK(strstr(models_json, "\"registered\"") != NULL);
             llminfer_string_free(models_json);
+
+            /* Register named chat model A and embedding model B via JSON */
+            char reg_a[1024];
+            char reg_b[1024];
+            snprintf(reg_a, sizeof(reg_a),
+                     "{\"id\":\"c-model-a\",\"aliases\":[\"alpha\"],\"path\":\"%s\",\"gpu_layers\":0,\"context_size\":256}",
+                     model_path);
+            snprintf(reg_b, sizeof(reg_b),
+                     "{\"id\":\"c-model-b\",\"path\":\"%s\",\"gpu_layers\":0,\"context_size\":256,\"embeddings\":true}",
+                     model_path);
+            CHECK(llminfer_model_register_json(rt, reg_a, &err) == LLMINFER_STATUS_OK);
+            CHECK(llminfer_model_register_json(rt, reg_b, &err) == LLMINFER_STATUS_OK);
+
+            /* Generate against named model A via alias "alpha" using v3 options */
+            llminfer_generate_v3_options_t v3 = llminfer_generate_v3_options_default();
+            v3.model_id = "alpha";
+            v3.prompt_utf8 = "Praha je";
+            v3.is_raw_completion = true;
+            v3.max_tokens = 6;
+            v3.temperature = 0.0f;
+            llminfer_generation_result_t* r_v3 = NULL;
+            CHECK(llminfer_generate_v3(rt, &v3, NULL, NULL, NULL, &r_v3, &err) == LLMINFER_STATUS_OK);
+            CHECK(r_v3 != NULL);
+            CHECK(llminfer_result_completion_tokens(r_v3) > 0);
+            llminfer_result_free(r_v3);
+
+            /* Compute embeddings against named model B */
+            char* emb_json = NULL;
+            CHECK(llminfer_embed_json(rt, "c-model-b", "[\"Praha\"]", NULL, &emb_json, &err) == LLMINFER_STATUS_OK);
+            CHECK(emb_json != NULL);
+            CHECK(strstr(emb_json, "\"embeddings\"") != NULL);
+            llminfer_string_free(emb_json);
+
+            /* Unload idle named models cleanly */
+            CHECK(llminfer_model_unload_named(rt, "c-model-a", &err) == LLMINFER_STATUS_OK);
+            CHECK(llminfer_model_unload_named(rt, "c-model-b", &err) == LLMINFER_STATUS_OK);
         }
 
         CHECK(llminfer_model_unload(rt, &err) == LLMINFER_STATUS_OK);

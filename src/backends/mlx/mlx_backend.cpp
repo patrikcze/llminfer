@@ -40,7 +40,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr uint32_t kMaxIpcFrameBytes = 16U * 1024U * 1024U; // 16 MiB hard cap
+constexpr uint32_t kMaxIpcFrameBytes = 32U * 1024U * 1024U; // 32 MiB hard cap (aligned with 20 MiB MediaLimits base64)
 constexpr int kStartupTimeoutMs = 15000;
 constexpr int kControlTimeoutMs = 30000;
 constexpr int kLoadTimeoutMs = 300000;

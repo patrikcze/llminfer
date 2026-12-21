@@ -1,4 +1,5 @@
 #include "llminfer/model_manager.hpp"
+#include "llminfer/hardware.hpp"
 
 #include <algorithm>
 #include <array>
@@ -491,16 +492,44 @@ void ModelManager::add_alias(const std::string& alias, const std::string& path) 
 }
 
 Result<void> ModelManager::register_model(const RegisteredModelConfig& cfg, const ModelLoadOptions& base_opts) {
-    if (cfg.id.empty() || cfg.path.empty()) {
-        return Error::make(ErrorCode::InvalidArgument, "Registered model requires non-empty id and path");
+    auto is_valid_identifier = [](const std::string& s) -> bool {
+        if (s.empty() || s.size() > 128) return false;
+        if (s.front() == '/' || s.front() == '\\' || s.front() == '~') return false;
+        if (s.find("..") != std::string::npos || s.find('\\') != std::string::npos) return false;
+        for (unsigned char c : s) {
+            if (c <= 0x20 || c == 0x7F) return false;
+        }
+        return true;
+    };
+    auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (b > UINT64_MAX - a) ? UINT64_MAX : (a + b);
+    };
+
+    if (!is_valid_identifier(cfg.id) || cfg.path.empty()) {
+        return Error::make(ErrorCode::InvalidArgument,
+                           "Registered model requires a valid non-empty id (no whitespace/traversal) and path");
     }
+    // Validate aliases for format and intra-model duplicates
+    std::vector<std::string> clean_aliases;
+    for (const auto& a : cfg.aliases) {
+        if (!is_valid_identifier(a)) {
+            return Error::make(ErrorCode::InvalidArgument, "Invalid model alias '" + a + "' for model '" + cfg.id + "'");
+        }
+        if (a == cfg.id) continue;
+        if (std::find(clean_aliases.begin(), clean_aliases.end(), a) != clean_aliases.end()) {
+            return Error::make(ErrorCode::InvalidArgument,
+                               "Duplicate alias '" + a + "' in registration for model '" + cfg.id + "'");
+        }
+        clean_aliases.push_back(a);
+    }
+
     auto meta_res = inspect_model_path(cfg.path);
     if (!meta_res.ok()) return meta_res.error();
     const auto& meta = meta_res.value();
 
     ModelRegistryEntry entry;
     entry.id = cfg.id;
-    entry.aliases = cfg.aliases;
+    entry.aliases = std::move(clean_aliases);
     entry.backend = cfg.backend;
     entry.canonical_path = meta.path;
     entry.format = meta.format;
@@ -519,23 +548,68 @@ Result<void> ModelManager::register_model(const RegisteredModelConfig& cfg, cons
     entry.pinned = cfg.pinned;
     entry.preload = cfg.preload;
     entry.idle_timeout_seconds = cfg.idle_timeout_seconds;
-    // Conservative estimate: weights + 25% KV/scratch + optional mmproj/draft file sizes
-    uint64_t est = meta.file_size_bytes + (meta.file_size_bytes / 4) + (128ULL * 1024ULL * 1024ULL);
+
+    // Overflow-safe conservative memory estimate covering weights (all shards), KV cache scaled by
+    // context_size * parallel_sequences, compute scratch, mmproj projector, and draft model + draft KV.
+    const uint32_t seq_mult = std::max<uint32_t>(1, entry.load_options.max_parallel_sequences);
+    const auto mem_est = estimate_model_memory(meta, entry.load_options, seq_mult);
+    uint64_t est = mem_est.total_bytes;
+    if (est == 0) {
+        est = sat_add(sat_add(meta.file_size_bytes, meta.file_size_bytes / 4), 128ULL * 1024ULL * 1024ULL);
+    }
     std::error_code ec;
     if (!entry.load_options.mmproj_path.empty() && fs::exists(entry.load_options.mmproj_path, ec)) {
-        est += fs::file_size(entry.load_options.mmproj_path, ec);
+        const uint64_t mm_sz = fs::file_size(entry.load_options.mmproj_path, ec);
+        if (!ec) est = sat_add(est, sat_add(mm_sz, mm_sz / 4));
     }
     if (!entry.load_options.draft_model_path.empty() && fs::exists(entry.load_options.draft_model_path, ec)) {
-        est += fs::file_size(entry.load_options.draft_model_path, ec);
+        const uint64_t d_sz = fs::file_size(entry.load_options.draft_model_path, ec);
+        if (!ec) est = sat_add(est, sat_add(d_sz, d_sz / 4));
     }
     entry.estimated_memory_bytes = est;
     entry.state = ModelResidencyState::Unloaded;
     entry.last_access = std::chrono::steady_clock::now();
 
     std::lock_guard<std::mutex> lk(registry_mu_);
+    // Reject re-registration while model is Loading, Ready, or Unloading
+    if (auto existing = registry_.find(entry.id); existing != registry_.end()) {
+        if (existing->second.state == ModelResidencyState::Loading ||
+            existing->second.state == ModelResidencyState::Ready ||
+            existing->second.state == ModelResidencyState::Unloading) {
+            return Error::make(
+                ErrorCode::InvalidArgument,
+                "Cannot re-register model '" + entry.id + "' while it is " +
+                    std::string(model_residency_state_name(existing->second.state)) + "; unload it first");
+        }
+    }
+    // Reject ID colliding with an existing alias of a different model
+    if (auto ait = alias_to_id_.find(entry.id); ait != alias_to_id_.end() && ait->second != entry.id) {
+        return Error::make(
+            ErrorCode::InvalidArgument,
+            "Model id '" + entry.id + "' collides with an alias already owned by model '" + ait->second + "'");
+    }
+    // Reject any alias colliding with another model's ID or alias
+    for (const auto& a : entry.aliases) {
+        if (registry_.count(a) > 0 && a != entry.id) {
+            return Error::make(
+                ErrorCode::InvalidArgument,
+                "Alias '" + a + "' collides with existing model id '" + a + "'");
+        }
+        if (auto ait = alias_to_id_.find(a); ait != alias_to_id_.end() && ait->second != entry.id) {
+            return Error::make(
+                ErrorCode::InvalidArgument,
+                "Alias '" + a + "' is already registered to model '" + ait->second + "'");
+        }
+    }
+    // Clean stale aliases if updating an existing unloaded/failed entry
+    if (auto existing = registry_.find(entry.id); existing != registry_.end()) {
+        for (const auto& old_a : existing->second.aliases) {
+            alias_to_id_.erase(old_a);
+        }
+    }
     registry_[entry.id] = entry;
     for (const auto& a : entry.aliases) {
-        if (!a.empty()) alias_to_id_[a] = entry.id;
+        alias_to_id_[a] = entry.id;
     }
     return Result<void>::success();
 }

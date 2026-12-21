@@ -47,12 +47,26 @@ InferenceRuntime::InferenceRuntime(const AppConfig& config)
 
 void InferenceRuntime::ModelLease::release() {
     if (owner && state) {
+        const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        state->last_access_ns.store(now_ns, std::memory_order_relaxed);
         const uint32_t prev = state->active_executions.fetch_sub(1, std::memory_order_acq_rel);
         const uint32_t now_active = (prev > 0) ? (prev - 1) : 0;
-        state->last_access = std::chrono::steady_clock::now();
-        if (!state->model_id.empty()) {
-            owner->model_manager_.update_entry_leases(state->model_id, now_active, true);
+        const bool should_unload =
+            (now_active == 0) &&
+            state->unload_after_use.load(std::memory_order_acquire) &&
+            !state->pinned &&
+            !state->model_id.empty();
+        const std::string mid = state->model_id;
+        InferenceRuntime* rt = owner;
+        if (!mid.empty()) {
+            rt->model_manager_.update_entry_leases(mid, now_active, true);
         }
+        state.reset();
+        owner = nullptr;
+        if (should_unload) {
+            (void)rt->unload_model_named(mid);
+        }
+        return;
     }
     state.reset();
     owner = nullptr;
@@ -259,11 +273,27 @@ Result<void> InferenceRuntime::evict_to_fit_locked(uint64_t needed_bytes, const 
     const uint64_t budget = effective_memory_budget_bytes();
     const uint32_t max_res = std::max<uint32_t>(1, config_.runtime.max_resident_models);
 
+    // Reject models that exceed the entire configured budget even when no other model is resident.
+    if (needed_bytes > budget) {
+        return Error::make(
+            ErrorCode::OutOfMemory,
+            "Requested model exceeds configured memory budget (" +
+                std::to_string(needed_bytes / (1024ULL * 1024ULL)) + " MiB > " +
+                std::to_string(budget / (1024ULL * 1024ULL)) + " MiB)",
+            "Increase runtime.memory_budget_bytes or use a smaller quantization");
+    }
+
     auto current_usage = [&]() -> std::pair<size_t, uint64_t> {
         std::shared_lock<std::shared_mutex> mlk(meta_mu_);
-        uint64_t sum = 0;
+        uint64_t sum = inflight_reserved_bytes_.load(std::memory_order_acquire);
         for (const auto& [id, st] : resident_models_) {
-            if (id != exclude_id && st) sum += st->reserved_memory_bytes;
+            if (id != exclude_id && st && !st->unloading.load(std::memory_order_acquire)) {
+                if (st->reserved_memory_bytes > UINT64_MAX - sum) {
+                    sum = UINT64_MAX;
+                } else {
+                    sum += st->reserved_memory_bytes;
+                }
+            }
         }
         return {resident_models_.size(), sum};
     };
@@ -271,23 +301,41 @@ Result<void> InferenceRuntime::evict_to_fit_locked(uint64_t needed_bytes, const 
     while (true) {
         auto [count, reserved] = current_usage();
         const bool over_slots = (count >= max_res);
-        const bool over_mem = (needed_bytes > 0 && reserved > 0 && (reserved + needed_bytes) > budget);
+        // Overflow-safe check: reserved + needed_bytes > budget  <=>  reserved > budget - needed_bytes
+        const bool over_mem = (needed_bytes > 0 && reserved > (budget - needed_bytes));
         if (!over_slots && !over_mem) {
             return Result<void>::success();
         }
         auto cands = model_manager_.select_lru_eviction_candidates(exclude_id);
         std::string victim_id;
-        for (const auto& cid : cands) {
-            std::shared_lock<std::shared_mutex> mlk(meta_mu_);
-            auto it = resident_models_.find(cid);
-            if (it != resident_models_.end() && it->second &&
-                !it->second->pinned &&
-                it->second->active_executions.load(std::memory_order_acquire) == 0) {
+        std::shared_ptr<LoadedModelState> victim;
+
+        // Linearizable eviction transaction: validate idle state, mark unloading=true,
+        // and detach from resident_models_ atomically under the single unique_lock(meta_mu_).
+        {
+            std::unique_lock<std::shared_mutex> mlk(meta_mu_);
+            for (const auto& cid : cands) {
+                auto it = resident_models_.find(cid);
+                if (it == resident_models_.end() || !it->second) continue;
+                auto& st = it->second;
+                if (st->pinned || st->unloading.load(std::memory_order_acquire)) continue;
+                if (st->active_executions.load(std::memory_order_acquire) != 0) continue;
+
+                st->unloading.store(true, std::memory_order_release);
                 victim_id = cid;
+                victim = std::move(st);
+                resident_models_.erase(it);
+                if (active_state_ == victim) {
+                    active_state_.reset();
+                    if (!resident_models_.empty()) {
+                        active_state_ = resident_models_.begin()->second;
+                    }
+                }
                 break;
             }
         }
-        if (victim_id.empty()) {
+
+        if (victim_id.empty() || !victim) {
             return Error::make(
                 ErrorCode::OutOfMemory,
                 "Insufficient memory budget or resident model capacity to load requested model",
@@ -297,22 +345,7 @@ Result<void> InferenceRuntime::evict_to_fit_locked(uint64_t needed_bytes, const 
         }
 
         model_manager_.set_entry_state(victim_id, ModelResidencyState::Unloading);
-        std::shared_ptr<LoadedModelState> victim;
         {
-            std::unique_lock<std::shared_mutex> mlk(meta_mu_);
-            auto it = resident_models_.find(victim_id);
-            if (it != resident_models_.end()) {
-                victim = std::move(it->second);
-                resident_models_.erase(it);
-                if (active_state_ == victim) {
-                    active_state_.reset();
-                    if (!resident_models_.empty()) {
-                        active_state_ = resident_models_.begin()->second;
-                    }
-                }
-            }
-        }
-        if (victim) {
             std::lock_guard<std::mutex> exec_lk(victim->session_exec_mu);
             victim->session.reset();
             if (victim->owned_backend) {
@@ -345,8 +378,10 @@ Result<ModelMetadata> InferenceRuntime::load_model_named(const std::string& id_o
         std::shared_lock<std::shared_mutex> mlk(meta_mu_);
         auto it = resident_models_.find(canonical_id);
         if (it != resident_models_.end() && it->second && it->second->session &&
+            !it->second->unloading.load(std::memory_order_acquire) &&
             !it->second->unhealthy.load(std::memory_order_acquire) && it->second->session->is_healthy()) {
-            it->second->last_access = std::chrono::steady_clock::now();
+            it->second->last_access_ns.store(
+                std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
             return it->second->metadata;
         }
     }
@@ -409,6 +444,17 @@ Result<ModelMetadata> InferenceRuntime::load_model_named(const std::string& id_o
         return finish_flight(evict_r.error());
     }
 
+    // Reserve in-flight memory budget and guarantee release on any error or early return (RAII)
+    inflight_reserved_bytes_.fetch_add(entry.estimated_memory_bytes, std::memory_order_acq_rel);
+    struct InFlightReservationGuard {
+        std::atomic<uint64_t>& counter;
+        uint64_t bytes;
+        bool active = true;
+        ~InFlightReservationGuard() {
+            if (active && bytes > 0) counter.fetch_sub(bytes, std::memory_order_acq_rel);
+        }
+    } inflight_guard{inflight_reserved_bytes_, entry.estimated_memory_bytes};
+
     auto b_res = create_and_init_backend(entry.load_options.backend, entry.format);
     if (!b_res.ok()) {
         model_manager_.set_entry_state(canonical_id, ModelResidencyState::Failed, 0, 0, 0.0, b_res.error().format());
@@ -445,10 +491,13 @@ Result<ModelMetadata> InferenceRuntime::load_model_named(const std::string& id_o
     st->model_load_ms = st->backend->last_model_load_ms();
     st->reserved_memory_bytes = entry.estimated_memory_bytes;
     st->pinned = entry.pinned;
-    st->idle_timeout_seconds = entry.idle_timeout_seconds > 0
-                                   ? entry.idle_timeout_seconds
-                                   : config_.runtime.model_idle_timeout_seconds;
-    st->last_access = std::chrono::steady_clock::now();
+    st->idle_timeout_seconds.store(
+        entry.idle_timeout_seconds > 0
+            ? entry.idle_timeout_seconds
+            : config_.runtime.model_idle_timeout_seconds,
+        std::memory_order_release);
+    st->last_access_ns.store(
+        std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 
     const uint64_t measured_bytes = st->session->memory_stats().model_bytes + st->session->memory_stats().kv_cache_bytes;
     model_manager_.set_entry_state(
@@ -467,6 +516,8 @@ Result<ModelMetadata> InferenceRuntime::load_model_named(const std::string& id_o
             if (r) max_cap = std::max(max_cap, r->backend_caps.max_parallel_sessions);
         }
     }
+    inflight_reserved_bytes_.fetch_sub(entry.estimated_memory_bytes, std::memory_order_acq_rel);
+    inflight_guard.active = false;
     if (scheduler_) {
         scheduler_->set_backend_concurrency_limit(max_cap);
     }
@@ -489,6 +540,7 @@ Result<void> InferenceRuntime::unload_model_named(const std::string& id_or_alias
             return Error::make(ErrorCode::QueueFull,
                                "Cannot unload model '" + target_id + "' while active requests hold a lease");
         }
+        if (it->second) it->second->unloading.store(true, std::memory_order_release);
         victim = std::move(it->second);
         resident_models_.erase(it);
         if (active_state_ == victim) {
@@ -512,34 +564,45 @@ Result<void> InferenceRuntime::unload_model_named(const std::string& id_or_alias
 
 size_t InferenceRuntime::evict_idle_models() {
     std::lock_guard<std::mutex> life_lk(lifecycle_mu_);
-    const auto now = std::chrono::steady_clock::now();
-    std::vector<std::string> expired_ids;
+    const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::vector<std::pair<std::string, std::shared_ptr<LoadedModelState>>> victims;
+
     {
-        std::shared_lock<std::shared_mutex> mlk(meta_mu_);
-        for (const auto& [id, st] : resident_models_) {
-            if (!st || st->pinned || st->idle_timeout_seconds == 0) continue;
-            if (st->active_executions.load(std::memory_order_acquire) > 0) continue;
-            const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(now - st->last_access).count();
-            if (idle_s >= static_cast<int64_t>(st->idle_timeout_seconds)) {
-                expired_ids.push_back(id);
+        std::unique_lock<std::shared_mutex> mlk(meta_mu_);
+        for (auto it = resident_models_.begin(); it != resident_models_.end(); ) {
+            auto& st = it->second;
+            if (!st || st->pinned || st->unloading.load(std::memory_order_acquire) ||
+                st->active_executions.load(std::memory_order_acquire) > 0) {
+                ++it;
+                continue;
             }
-        }
-    }
-    size_t evicted = 0;
-    for (const auto& id : expired_ids) {
-        std::shared_ptr<LoadedModelState> victim;
-        {
-            std::unique_lock<std::shared_mutex> mlk(meta_mu_);
-            auto it = resident_models_.find(id);
-            if (it == resident_models_.end() || !it->second) continue;
-            if (it->second->active_executions.load(std::memory_order_acquire) > 0) continue;
-            victim = std::move(it->second);
-            resident_models_.erase(it);
-            if (active_state_ == victim) {
+            const bool immediate = st->unload_after_use.load(std::memory_order_acquire);
+            const uint32_t timeout_s = st->idle_timeout_seconds.load(std::memory_order_acquire);
+            bool expired = immediate;
+            if (!expired && timeout_s > 0) {
+                const int64_t last_ns = st->last_access_ns.load(std::memory_order_relaxed);
+                const int64_t idle_s = (now_ns > last_ns) ? ((now_ns - last_ns) / 1000000000LL) : 0;
+                expired = (idle_s >= static_cast<int64_t>(timeout_s));
+            }
+            if (!expired) {
+                ++it;
+                continue;
+            }
+            st->unloading.store(true, std::memory_order_release);
+            std::string vid = it->first;
+            std::shared_ptr<LoadedModelState> vst = std::move(st);
+            it = resident_models_.erase(it);
+            if (active_state_ == vst) {
                 active_state_.reset();
                 if (!resident_models_.empty()) active_state_ = resident_models_.begin()->second;
             }
+            victims.emplace_back(std::move(vid), std::move(vst));
         }
+    }
+
+    size_t evicted = 0;
+    for (auto& [id, victim] : victims) {
+        model_manager_.set_entry_state(id, ModelResidencyState::Unloading);
         if (victim) {
             std::lock_guard<std::mutex> exec_lk(victim->session_exec_mu);
             victim->session.reset();
@@ -556,15 +619,38 @@ size_t InferenceRuntime::evict_idle_models() {
 }
 
 void InferenceRuntime::set_model_keep_alive(const std::string& id_or_alias, uint32_t idle_timeout_seconds) {
-    // Administrative idle timeout ceiling takes precedence over unbounded client requests.
-    const uint32_t max_allowed = std::max<uint32_t>(config_.runtime.model_idle_timeout_seconds, 3600);
-    const uint32_t clamped = std::min(idle_timeout_seconds, max_allowed);
     auto entry_opt = model_manager_.find_registered(id_or_alias);
     const std::string canonical_id = entry_opt.has_value() ? entry_opt->id : id_or_alias;
+
+    if (idle_timeout_seconds == 0) {
+        model_manager_.set_entry_idle_timeout(canonical_id, 0);
+        bool should_unload_now = false;
+        {
+            std::shared_lock<std::shared_mutex> mlk(meta_mu_);
+            if (auto it = resident_models_.find(canonical_id); it != resident_models_.end() && it->second) {
+                it->second->idle_timeout_seconds.store(0, std::memory_order_release);
+                if (!it->second->pinned) {
+                    it->second->unload_after_use.store(true, std::memory_order_release);
+                    should_unload_now = (it->second->active_executions.load(std::memory_order_acquire) == 0);
+                }
+            }
+        }
+        if (should_unload_now) {
+            (void)unload_model_named(canonical_id);
+        }
+        return;
+    }
+
+    const uint32_t admin_ceiling =
+        (config_.runtime.model_idle_timeout_seconds > 0)
+            ? config_.runtime.model_idle_timeout_seconds
+            : 3600u;
+    const uint32_t clamped = std::min(idle_timeout_seconds, admin_ceiling);
     model_manager_.set_entry_idle_timeout(canonical_id, clamped);
     std::shared_lock<std::shared_mutex> mlk(meta_mu_);
     if (auto it = resident_models_.find(canonical_id); it != resident_models_.end() && it->second) {
-        it->second->idle_timeout_seconds = clamped;
+        it->second->unload_after_use.store(false, std::memory_order_release);
+        it->second->idle_timeout_seconds.store(clamped, std::memory_order_release);
     }
 }
 
@@ -587,7 +673,7 @@ std::vector<ResidentModelInfo> InferenceRuntime::list_resident_models() const {
         info.pinned = st->pinned;
         info.supports_vision = st->metadata.supports_vision || !st->load_opts.mmproj_path.empty();
         info.supports_embeddings = st->load_opts.embeddings || st->metadata.supports_embeddings;
-        info.idle_timeout_seconds = st->idle_timeout_seconds;
+        info.idle_timeout_seconds = st->idle_timeout_seconds.load(std::memory_order_relaxed);
         info.model_load_ms = st->model_load_ms;
         out.push_back(std::move(info));
     };
@@ -603,34 +689,39 @@ std::vector<ResidentModelInfo> InferenceRuntime::list_resident_models() const {
 }
 
 Result<InferenceRuntime::ModelLease> InferenceRuntime::acquire_model_lease(const std::string& requested_model_id) {
+    auto try_lease_state = [](const std::shared_ptr<LoadedModelState>& st) -> std::shared_ptr<LoadedModelState> {
+        if (!st || !st->session ||
+            st->unloading.load(std::memory_order_acquire) ||
+            st->unhealthy.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        st->active_executions.fetch_add(1, std::memory_order_acq_rel);
+        if (st->unloading.load(std::memory_order_acquire)) {
+            st->active_executions.fetch_sub(1, std::memory_order_acq_rel);
+            return nullptr;
+        }
+        st->last_access_ns.store(
+            std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        return st;
+    };
+
     auto try_lease_resident = [&](const std::string& key) -> std::shared_ptr<LoadedModelState> {
         std::shared_lock<std::shared_mutex> mlk(meta_mu_);
         if (key.empty()) {
-            if (active_state_ && active_state_->session) {
-                active_state_->active_executions.fetch_add(1, std::memory_order_acq_rel);
-                active_state_->last_access = std::chrono::steady_clock::now();
-                return active_state_;
-            }
-            return nullptr;
+            return try_lease_state(active_state_);
         }
-        if (auto it = resident_models_.find(key); it != resident_models_.end() && it->second && it->second->session) {
-            it->second->active_executions.fetch_add(1, std::memory_order_acq_rel);
-            it->second->last_access = std::chrono::steady_clock::now();
-            return it->second;
+        if (auto it = resident_models_.find(key); it != resident_models_.end()) {
+            if (auto leased = try_lease_state(it->second)) return leased;
         }
         for (const auto& [_, st] : resident_models_) {
-            if (st && st->session && (st->model_alias == key || st->metadata.id == key)) {
-                st->active_executions.fetch_add(1, std::memory_order_acq_rel);
-                st->last_access = std::chrono::steady_clock::now();
-                return st;
+            if (st && (st->model_alias == key || st->metadata.id == key)) {
+                if (auto leased = try_lease_state(st)) return leased;
             }
         }
-        if (active_state_ && active_state_->session &&
+        if (active_state_ &&
             (active_state_->model_alias == key || active_state_->metadata.id == key ||
              active_state_->model_id == key || active_state_->metadata.path == key)) {
-            active_state_->active_executions.fetch_add(1, std::memory_order_acq_rel);
-            active_state_->last_access = std::chrono::steady_clock::now();
-            return active_state_;
+            if (auto leased = try_lease_state(active_state_)) return leased;
         }
         return nullptr;
     };

@@ -754,9 +754,11 @@ public:
             const uint32_t d_n_ctx = llama_n_ctx(draft_ctx_.get());
             const uint32_t d_n_batch = llama_n_batch(draft_ctx_.get());
 
-            // Prefill draft model with prompt_tokens
+            // Prefill draft model with prompt_tokens (honoring cancel + unified deadline)
             bool draft_ok = (prompt_tokens.size() + 2 < d_n_ctx);
             for (size_t off = 0; draft_ok && off < prompt_tokens.size(); off += d_n_batch) {
+                if (cancel.is_cancelled()) { finish_reason = FinishReason::Cancelled; draft_ok = false; break; }
+                if (deadline_exceeded()) { timed_out = true; finish_reason = FinishReason::Error; draft_ok = false; break; }
                 const size_t end = std::min(prompt_tokens.size(), off + static_cast<size_t>(d_n_batch));
                 llama_batch_ext_clear(draft_batch_.get());
                 for (size_t i = off; i < end; ++i) {
@@ -769,6 +771,10 @@ public:
                 if (draft_ok && llama_process(draft_ctx_.get(), LLAMA_PROCESS_TYPE_DECODE, draft_batch_.get()) != 0) {
                     draft_ok = false;
                 }
+            }
+            if (finish_reason == FinishReason::Cancelled || timed_out) {
+                speculative_active = true; // skip fallback loop so we return cancel/timeout immediately
+                draft_ok = false;
             }
 
             if (draft_ok) {
@@ -828,11 +834,13 @@ public:
                         continue;
                     }
 
-                    // 1. Draft proposes up to K tokens sequentially
+                    // 1. Draft proposes up to K tokens sequentially (honoring cancel + deadline)
                     std::vector<llama_token> draft_tokens;
                     draft_tokens.reserve(K);
                     llama_token d_in = last_accepted;
                     for (uint32_t j = 0; j < K; ++j) {
+                        if (cancel.is_cancelled()) { finish_reason = FinishReason::Cancelled; keep_going = false; break; }
+                        if (deadline_exceeded()) { timed_out = true; finish_reason = FinishReason::Error; keep_going = false; break; }
                         llama_batch_ext_clear(draft_batch_.get());
                         int32_t didx = llama_batch_ext_add_token(draft_batch_.get(), 0, d_in);
                         if (didx < 0) break;
@@ -847,6 +855,7 @@ public:
                         d_in = dtok;
                         if (llama_vocab_is_eog(draft_vocab_, dtok)) break;
                     }
+                    if (!keep_going) break;
                     const size_t m = draft_tokens.size();
                     if (m == 0) {
                         spec_enabled = false;
@@ -915,15 +924,23 @@ public:
                         }
                     }
 
-                    // 4. Exact KV cache rollback on target and draft
+                    // 4. Exact KV cache rollback on target and draft (check return values explicitly!)
                     const llama_pos new_pos = cur_pos + static_cast<llama_pos>(1 + n_accepted);
-                    llama_memory_seq_rm(mem, 0, new_pos, -1);
+                    if (!llama_memory_seq_rm(mem, 0, new_pos, -1)) {
+                        reset_context();
+                        return Error::make(
+                            ErrorCode::InferenceFailed,
+                            "Target KV cache rollback (llama_memory_seq_rm) failed during speculative decoding");
+                    }
                     cur_pos = new_pos;
 
                     if (dmem) {
                         if (draft_pos > new_pos) {
-                            llama_memory_seq_rm(dmem, 0, new_pos, -1);
-                            draft_pos = new_pos;
+                            if (!llama_memory_seq_rm(dmem, 0, new_pos, -1)) {
+                                spec_enabled = false;
+                            } else {
+                                draft_pos = new_pos;
+                            }
                         } else if (draft_pos < new_pos && m > 0) {
                             // All m draft tokens accepted: sync draft KV with draft_tokens[m-1] at draft_pos
                             llama_batch_ext_clear(draft_batch_.get());
@@ -2172,16 +2189,46 @@ public:
             }
             const llama_vocab* tv = llama_model_get_vocab(model_.get());
             const llama_vocab* dv = llama_model_get_vocab(raw_draft);
-            if (!tv || !dv ||
-                llama_vocab_n_tokens(tv) != llama_vocab_n_tokens(dv) ||
-                llama_vocab_bos(tv) != llama_vocab_bos(dv) ||
-                llama_vocab_eos(tv) != llama_vocab_eos(dv)) {
+            auto vocabs_compatible = [](const llama_vocab* a, const llama_vocab* b) -> bool {
+                if (!a || !b) return false;
+                const int32_t na = llama_vocab_n_tokens(a);
+                const int32_t nb = llama_vocab_n_tokens(b);
+                if (na <= 0 || na != nb) return false;
+                if (llama_vocab_type(a) != llama_vocab_type(b)) return false;
+                if (llama_vocab_bos(a) != llama_vocab_bos(b) ||
+                    llama_vocab_eos(a) != llama_vocab_eos(b) ||
+                    llama_vocab_eot(a) != llama_vocab_eot(b)) {
+                    return false;
+                }
+                // Verify token text, EOG status, and attributes across head, tail, and stride samples
+                const int32_t step = std::max<int32_t>(1, na / 256);
+                auto check_id = [&](llama_token tid) -> bool {
+                    if (llama_vocab_is_eog(a, tid) != llama_vocab_is_eog(b, tid)) return false;
+                    if (llama_vocab_get_attr(a, tid) != llama_vocab_get_attr(b, tid)) return false;
+                    const char* ta = llama_vocab_get_text(a, tid);
+                    const char* tb = llama_vocab_get_text(b, tid);
+                    if ((ta == nullptr) != (tb == nullptr)) return false;
+                    if (ta && std::strcmp(ta, tb) != 0) return false;
+                    return true;
+                };
+                for (int32_t i = 0; i < std::min<int32_t>(na, 64); ++i) {
+                    if (!check_id(i)) return false;
+                }
+                for (int32_t i = std::max<int32_t>(0, na - 64); i < na; ++i) {
+                    if (!check_id(i)) return false;
+                }
+                for (int32_t i = 0; i < na; i += step) {
+                    if (!check_id(i)) return false;
+                }
+                return true;
+            };
+            if (!vocabs_compatible(tv, dv)) {
                 llama_model_free(raw_draft);
                 unload_model();
                 return Error::make(
                     ErrorCode::ModelInvalid,
-                    "Speculative draft model vocabulary is incompatible with target model",
-                    "Target and draft models must share identical vocabulary size and BOS/EOS tokens");
+                    "Speculative draft model vocabulary/tokenizer is incompatible with target model",
+                    "Target and draft models must share identical vocabulary type, size, special tokens, and token-ID mappings");
             }
             draft_model_.reset(raw_draft);
         }

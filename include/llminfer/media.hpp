@@ -14,7 +14,7 @@ namespace llminfer {
 struct MediaLimits {
     size_t max_images_per_request = 4;
     size_t max_encoded_image_bytes = 10U * 1024U * 1024U; // 10 MiB decoded bytes per image
-    size_t max_total_media_bytes = 24U * 1024U * 1024U;   // 24 MiB total per request
+    size_t max_total_media_bytes = 20U * 1024U * 1024U;   // 20 MiB total (~26.7 MiB base64, fits inside 32 MiB IPC frame)
     uint32_t max_image_width = 4096;
     uint32_t max_image_height = 4096;
     uint64_t max_image_pixels = 16ULL * 1024ULL * 1024ULL; // 16 MP decompression-bomb guard

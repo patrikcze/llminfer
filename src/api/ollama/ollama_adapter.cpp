@@ -33,35 +33,59 @@ int64_t ms_to_ns(double ms) {
     return static_cast<int64_t>(ms * 1e6);
 }
 
-std::optional<uint32_t> parse_keep_alive(const nlohmann::json& body) {
-    if (!body.contains("keep_alive") || body["keep_alive"].is_null()) return std::nullopt;
+Result<std::optional<uint32_t>> parse_keep_alive(const nlohmann::json& body) {
+    if (!body.contains("keep_alive") || body["keep_alive"].is_null()) {
+        return std::optional<uint32_t>{std::nullopt};
+    }
     const auto& ka = body["keep_alive"];
     if (ka.is_number_integer()) {
         const int64_t v = ka.get<int64_t>();
-        if (v < 0) return 3600u;
-        return static_cast<uint32_t>(std::min<int64_t>(v, 86400));
+        if (v < 0) return std::optional<uint32_t>{3600u};
+        return std::optional<uint32_t>{static_cast<uint32_t>(std::min<int64_t>(v, 86400))};
+    }
+    if (ka.is_number_float()) {
+        const double v = ka.get<double>();
+        if (!std::isfinite(v)) {
+            return Error::make(ErrorCode::InvalidArgument, "Invalid non-finite 'keep_alive' value", {}, "keep_alive");
+        }
+        if (v < 0.0) return std::optional<uint32_t>{3600u};
+        return std::optional<uint32_t>{static_cast<uint32_t>(std::min<double>(v, 86400.0))};
     }
     if (ka.is_string()) {
         std::string s = ka.get<std::string>();
-        if (s.empty()) return std::nullopt;
-        if (s == "-1") return 3600u;
+        if (s.empty()) {
+            return Error::make(ErrorCode::InvalidArgument, "'keep_alive' string must not be empty", {}, "keep_alive");
+        }
         char unit = s.back();
+        std::string num_part = s;
+        double mult = 1.0;
+        if (unit == 's' || unit == 'm' || unit == 'h') {
+            num_part = s.substr(0, s.size() - 1);
+            if (unit == 'm') mult = 60.0;
+            else if (unit == 'h') mult = 3600.0;
+        }
+        if (num_part.empty()) {
+            return Error::make(ErrorCode::InvalidArgument, "Malformed 'keep_alive' duration: " + s, {}, "keep_alive");
+        }
+        size_t consumed = 0;
         double val = 0.0;
         try {
-            if (unit == 's' || unit == 'm' || unit == 'h') {
-                val = std::stod(s.substr(0, s.size() - 1));
-                if (unit == 'm') val *= 60.0;
-                else if (unit == 'h') val *= 3600.0;
-            } else {
-                val = std::stod(s);
-            }
+            val = std::stod(num_part, &consumed);
         } catch (...) {
-            return std::nullopt;
+            return Error::make(ErrorCode::InvalidArgument, "Malformed 'keep_alive' duration: " + s, {}, "keep_alive");
         }
-        if (val <= 0.0) return 0u;
-        return static_cast<uint32_t>(std::min<double>(val, 86400.0));
+        if (consumed != num_part.size() || !std::isfinite(val)) {
+            return Error::make(ErrorCode::InvalidArgument, "Malformed 'keep_alive' duration: " + s, {}, "keep_alive");
+        }
+        if (val < 0.0) return std::optional<uint32_t>{3600u};
+        const double secs = val * mult;
+        if (!std::isfinite(secs) || secs > 86400.0) {
+            return std::optional<uint32_t>{86400u};
+        }
+        return std::optional<uint32_t>{static_cast<uint32_t>(secs)};
     }
-    return std::nullopt;
+    return Error::make(ErrorCode::InvalidArgument,
+                       "'keep_alive' must be a number (seconds) or duration string (e.g. '5m', '0')", {}, "keep_alive");
 }
 
 bool looks_like_filesystem_path(const std::string& id) {
@@ -360,7 +384,9 @@ Result<ParsedOllamaRequest> parse_chat_request(
     if (auto r = parse_ollama_options(body, out.gen_req.sampling); !r.ok()) return r.error();
     if (auto r = parse_ollama_format(body, out.gen_req.sampling); !r.ok()) return r.error();
     out.gen_req.session_boundary_id = client_boundary;
-    out.keep_alive_seconds = parse_keep_alive(body);
+    auto ka_res = parse_keep_alive(body);
+    if (!ka_res.ok()) return ka_res.error();
+    out.keep_alive_seconds = ka_res.value();
     return out;
 }
 
@@ -410,7 +436,9 @@ Result<ParsedOllamaRequest> parse_generate_request(
     if (auto r = parse_ollama_options(body, out.gen_req.sampling); !r.ok()) return r.error();
     if (auto r = parse_ollama_format(body, out.gen_req.sampling); !r.ok()) return r.error();
     out.gen_req.session_boundary_id = client_boundary;
-    out.keep_alive_seconds = parse_keep_alive(body);
+    auto ka_res = parse_keep_alive(body);
+    if (!ka_res.ok()) return ka_res.error();
+    out.keep_alive_seconds = ka_res.value();
     return out;
 }
 
