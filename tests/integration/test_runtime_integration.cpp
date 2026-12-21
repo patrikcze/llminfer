@@ -10,6 +10,7 @@
 #include "llminfer/config.hpp"
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
+#include "llminfer/tool_parser.hpp"
 #include "llminfer/utf8.hpp"
 
 namespace fs = std::filesystem;
@@ -1042,5 +1043,124 @@ TEST_CASE("Phase V P0: budget enforcement, alias collisions, barrier lease-vs-ev
         // live-a should now be automatically unloaded by keep_alive: 0 on lease release!
         REQUIRE(rt.list_resident_models().empty());
         REQUIRE(rt.model_manager().find_registered("live-a")->state == ModelResidencyState::Unloaded);
+    }
+}
+
+TEST_CASE("Phase V P1: 8-slot continuous batching with unequal lengths, stop sequences, GBNF, and slot reuse",
+          "[integration][phase5][batching]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 but no GGUF fixture found");
+        }
+        SKIP("No local GGUF model found");
+    }
+
+    AppConfig cfg;
+    cfg.runtime.max_parallel_requests = 8;
+    cfg.runtime.max_queued_requests = 32;
+    InferenceRuntime rt(cfg);
+    REQUIRE(rt.initialize(false).ok());
+    ModelLoadOptions opts = cfg.to_load_options();
+    opts.context_size = 128;
+    opts.gpu_layers = 0;
+    opts.max_parallel_sequences = 8;
+    REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+    // Two consecutive waves of 8 concurrent requests (16 total through 8 slots = full slot reuse)
+    for (int wave = 0; wave < 2; ++wave) {
+        std::vector<Result<GenerationResult>> results(8, Error::make(ErrorCode::InternalError, "init"));
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 8; ++i) {
+            workers.emplace_back([&, i]() {
+                GenerationRequest req;
+                req.is_raw_completion = true;
+                req.raw_prompt = (i % 2 == 0) ? "Praha je" : "Brno je";
+                req.sampling.temperature = 0.0f;
+                req.sampling.repeat_penalty = 1.0f;
+                req.sampling.max_tokens = 4 + (i % 4) * 3; // unequal lengths: 4, 7, 10, 13
+                if (i == 6) {
+                    req.sampling.stop_sequences = {","};
+                } else if (i == 7) {
+                    req.raw_prompt = "JSON:";
+                    req.sampling.gbnf_grammar = ToolCallParser::strict_json_object_gbnf();
+                    req.sampling.max_tokens = 16;
+                }
+                results[static_cast<size_t>(i)] = rt.generate(req);
+            });
+        }
+        for (auto& t : workers) t.join();
+        for (int i = 0; i < 8; ++i) {
+            REQUIRE(results[static_cast<size_t>(i)].ok());
+            REQUIRE_FALSE(results[static_cast<size_t>(i)].value().text.empty());
+        }
+        // Verify identical prompts with identical lengths produce identical tokens (zero cross-slot bleed)
+        REQUIRE(results[0].value().completion_token_ids == results[4].value().completion_token_ids);
+        REQUIRE(results[7].value().text.find('{') != std::string::npos);
+    }
+}
+
+TEST_CASE("Phase V P1: speculative decoding partial rejection parity and stop-sequence handling",
+          "[integration][phase5][speculative]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 but no GGUF fixture found");
+        }
+        SKIP("No local GGUF model found");
+    }
+
+    // With repeat_penalty=1.25, target overrides greedy draft tokens -> forces partial rejections & KV rollbacks!
+    std::vector<int32_t> target_only_ids;
+    {
+        AppConfig cfg;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+        ModelLoadOptions opts = cfg.to_load_options();
+        opts.context_size = 256;
+        opts.gpu_layers = 0;
+        REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+        GenerationRequest req;
+        req.is_raw_completion = true;
+        req.raw_prompt = "Praha je hlavni mesto";
+        req.sampling.temperature = 0.0f;
+        req.sampling.repeat_penalty = 1.25f;
+        req.sampling.max_tokens = 20;
+        auto r = rt.generate(req);
+        REQUIRE(r.ok());
+        target_only_ids = r.value().completion_token_ids;
+    }
+
+    {
+        AppConfig cfg;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+        ModelLoadOptions opts = cfg.to_load_options();
+        opts.context_size = 256;
+        opts.gpu_layers = 0;
+        opts.draft_model_path = model_path;
+        opts.draft_max_tokens = 4;
+        REQUIRE(rt.load_model(model_path, opts, true).ok());
+
+        GenerationRequest req;
+        req.is_raw_completion = true;
+        req.raw_prompt = "Praha je hlavni mesto";
+        req.sampling.temperature = 0.0f;
+        req.sampling.repeat_penalty = 1.25f;
+        req.sampling.max_tokens = 20;
+        auto r = rt.generate(req);
+        REQUIRE(r.ok());
+        REQUIRE(r.value().metrics.speculative_active);
+        // Must match target-only token IDs 100% even across draft rejections and KV rollbacks!
+        REQUIRE(r.value().completion_token_ids == target_only_ids);
+
+        // Stop sequence during speculative decoding
+        GenerationRequest sreq = req;
+        sreq.sampling.repeat_penalty = 1.0f;
+        sreq.sampling.stop_sequences = {","};
+        auto sr = rt.generate(sreq);
+        REQUIRE(sr.ok());
+        REQUIRE(sr.value().text.find(',') == std::string::npos);
     }
 }

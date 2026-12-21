@@ -1087,6 +1087,13 @@ TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tag
             "application/json");
         REQUIRE(rpath);
         REQUIRE(rpath->status == 403);
+
+        // Malformed keep_alive duration MUST return 400 InvalidArgument
+        auto rbad_ka = cli.Post("/api/chat", hdrs,
+            R"({"model":"ollama-tiny","stream":false,"keep_alive":"bogus_duration","messages":[{"role":"user","content":"hi"}]})",
+            "application/json");
+        REQUIRE(rbad_ka);
+        REQUIRE(rbad_ka->status == 400);
     }
 
     srv.stop();
