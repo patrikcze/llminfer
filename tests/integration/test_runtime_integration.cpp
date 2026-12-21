@@ -871,3 +871,176 @@ TEST_CASE("GGUF speculative decoding: exact greedy parity, telemetry, cancellati
         REQUIRE(r_after.value().completion_token_ids == ref_ids);
     }
 }
+
+TEST_CASE("Phase V P0: budget enforcement, alias collisions, barrier lease-vs-eviction, and keep_alive ceiling",
+          "[integration][phase5][multimodel]") {
+    const std::string model_path = find_test_gguf();
+    if (model_path.empty()) {
+        if (const char* req = std::getenv("LLMINFER_REQUIRE_REAL_MODEL_TESTS"); req && std::string(req) == "1") {
+            FAIL("LLMINFER_REQUIRE_REAL_MODEL_TESTS=1 but no GGUF fixture found");
+        }
+        SKIP("No local GGUF model found");
+    }
+
+    // 1. First model larger than configured memory_budget_bytes MUST be rejected (no bypass)
+    {
+        AppConfig cfg;
+        cfg.runtime.memory_budget_bytes = 1024ULL * 1024ULL; // 1 MiB < 130 MiB model
+        cfg.runtime.max_resident_models = 2;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+
+        RegisteredModelConfig m;
+        m.id = "too-big";
+        m.path = model_path;
+        m.gpu_layers = 0;
+        m.context_size = 256;
+        REQUIRE(rt.register_model(m).ok());
+
+        auto lr = rt.load_model_named("too-big");
+        REQUIRE_FALSE(lr.ok());
+        REQUIRE(lr.error().code == ErrorCode::OutOfMemory);
+        REQUIRE(rt.list_resident_models().empty());
+    }
+
+    // 2. Registry identity & alias collision validation + resident re-registration rejection
+    {
+        AppConfig cfg;
+        cfg.runtime.max_resident_models = 2;
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+
+        RegisteredModelConfig m1;
+        m1.id = "model-a";
+        m1.aliases = {"shared-alias", "alias-1"};
+        m1.path = model_path;
+        m1.gpu_layers = 0;
+        m1.context_size = 256;
+        REQUIRE(rt.register_model(m1).ok());
+
+        // Duplicate alias within same model
+        RegisteredModelConfig m_dup;
+        m_dup.id = "model-dup";
+        m_dup.aliases = {"x", "x"};
+        m_dup.path = model_path;
+        REQUIRE_FALSE(rt.register_model(m_dup).ok());
+
+        // Alias colliding with existing model's alias
+        RegisteredModelConfig m_col1;
+        m_col1.id = "model-b";
+        m_col1.aliases = {"shared-alias"};
+        m_col1.path = model_path;
+        REQUIRE_FALSE(rt.register_model(m_col1).ok());
+
+        // Alias colliding with existing model's ID
+        RegisteredModelConfig m_col2;
+        m_col2.id = "model-c";
+        m_col2.aliases = {"model-a"};
+        m_col2.path = model_path;
+        REQUIRE_FALSE(rt.register_model(m_col2).ok());
+
+        // ID colliding with existing model's alias
+        RegisteredModelConfig m_col3;
+        m_col3.id = "alias-1";
+        m_col3.path = model_path;
+        REQUIRE_FALSE(rt.register_model(m_col3).ok());
+
+        // Load model-a -> re-registering while Ready MUST fail
+        REQUIRE(rt.load_model_named("model-a").ok());
+        REQUIRE_FALSE(rt.register_model(m1).ok());
+
+        // Unload -> re-registering with updated aliases succeeds & removes stale alias
+        REQUIRE(rt.unload_model_named("model-a").ok());
+        m1.aliases = {"alias-2"};
+        REQUIRE(rt.register_model(m1).ok());
+        REQUIRE_FALSE(rt.model_manager().find_registered("alias-1").has_value());
+        REQUIRE(rt.model_manager().find_registered("alias-2").has_value());
+    }
+
+    // 3. Barrier-synchronized active-lease vs eviction/unload + keep_alive:0 & admin ceiling
+    {
+        AppConfig cfg;
+        cfg.runtime.max_resident_models = 1;
+        cfg.runtime.max_parallel_requests = 4;
+        cfg.runtime.model_idle_timeout_seconds = 60; // strict admin ceiling = 60s
+        InferenceRuntime rt(cfg);
+        REQUIRE(rt.initialize(false).ok());
+
+        RegisteredModelConfig m1;
+        m1.id = "live-a";
+        m1.path = model_path;
+        m1.gpu_layers = 0;
+        m1.context_size = 256;
+        REQUIRE(rt.register_model(m1).ok());
+
+        RegisteredModelConfig m2;
+        m2.id = "live-b";
+        m2.path = model_path;
+        m2.gpu_layers = 0;
+        m2.context_size = 256;
+        REQUIRE(rt.register_model(m2).ok());
+
+        REQUIRE(rt.load_model_named("live-a").ok());
+
+        // Admin ceiling clamps client keep_alive(900) down to 60s
+        rt.set_model_keep_alive("live-a", 900);
+        auto res_list = rt.list_resident_models();
+        REQUIRE(res_list.size() == 1);
+        REQUIRE(res_list[0].idle_timeout_seconds == 60);
+
+        // Hold an active lease on live-a via streaming callback barrier while another thread tries to unload/evict it
+        std::mutex bmu;
+        std::condition_variable bcv;
+        bool in_generation = false;
+        bool release_generation = false;
+
+        Result<GenerationResult> gen_res = Error::make(ErrorCode::InternalError, "init");
+        std::thread gen_thr([&]() {
+            GenerationRequest req;
+            req.model = "live-a";
+            req.is_raw_completion = true;
+            req.raw_prompt = "Praha je";
+            req.sampling.temperature = 0.0f;
+            req.sampling.max_tokens = 6;
+            gen_res = rt.generate(req, [&](const GenerationEvent& ev) {
+                if (ev.type == GenerationEventType::TextDelta) {
+                    std::unique_lock<std::mutex> lk(bmu);
+                    if (!in_generation) {
+                        in_generation = true;
+                        bcv.notify_all();
+                        bcv.wait(lk, [&] { return release_generation; });
+                    }
+                }
+                return true;
+            });
+        });
+
+        // Wait until gen_thr is actively inside generation holding a lease on live-a
+        {
+            std::unique_lock<std::mutex> lk(bmu);
+            bcv.wait(lk, [&] { return in_generation; });
+        }
+
+        // Unloading live-a MUST fail while lease is active
+        auto u_busy = rt.unload_model_named("live-a");
+        REQUIRE_FALSE(u_busy.ok());
+        // Loading live-b (requires evicting live-a because max_resident_models = 1) MUST fail with OutOfMemory
+        auto b_busy = rt.load_model_named("live-b");
+        REQUIRE_FALSE(b_busy.ok());
+        REQUIRE(b_busy.error().code == ErrorCode::OutOfMemory);
+
+        // Request keep_alive: 0 while active -> model must unload automatically as soon as lease releases!
+        rt.set_model_keep_alive("live-a", 0);
+        {
+            std::lock_guard<std::mutex> lk(bmu);
+            release_generation = true;
+        }
+        bcv.notify_all();
+        gen_thr.join();
+
+        REQUIRE(gen_res.ok());
+        // live-a should now be automatically unloaded by keep_alive: 0 on lease release!
+        REQUIRE(rt.list_resident_models().empty());
+        REQUIRE(rt.model_manager().find_registered("live-a")->state == ModelResidencyState::Unloaded);
+    }
+}

@@ -132,10 +132,14 @@ private:
         double model_load_ms = 0.0;
         uint64_t reserved_memory_bytes = 0;
         bool pinned = false;
-        uint32_t idle_timeout_seconds = 0;
-        std::chrono::steady_clock::time_point last_access = std::chrono::steady_clock::now();
+        // All mutable fields accessed concurrently from leases / eviction / status are atomic.
+        std::atomic<uint32_t> idle_timeout_seconds{0};
+        std::atomic<bool> unload_after_use{false};
+        std::atomic<int64_t> last_access_ns{
+            std::chrono::steady_clock::now().time_since_epoch().count()};
         std::atomic<uint32_t> context_used{0};
         std::atomic<uint32_t> active_executions{0};
+        std::atomic<bool> unloading{false};
         std::atomic<bool> unhealthy{false};
         // Serializes access to the underlying InferenceSession when serial execution is required,
         // without blocking read-only status()/is_ready()/metrics queries.
@@ -194,6 +198,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<LoadedModelState>> resident_models_;
     std::mutex inflight_mu_;
     std::unordered_map<std::string, std::shared_ptr<InFlightLoad>> inflight_loads_;
+    std::atomic<uint64_t> inflight_reserved_bytes_{0};
 
     std::unique_ptr<RequestScheduler> scheduler_;
     std::atomic<uint64_t> total_prompt_tokens_{0};
