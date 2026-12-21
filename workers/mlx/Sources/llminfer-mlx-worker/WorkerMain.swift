@@ -76,7 +76,7 @@ private struct LocalTokenizerLoader: MLXLMCommon.TokenizerLoader {
 
 private let kProtocolVersion = 1
 private let kWorkerVersion = "0.3.0-mlx-swift-lm-3.33.0"
-private let kMaxFrameBytes = 16 * 1024 * 1024
+private let kMaxFrameBytes = 32 * 1024 * 1024 // 32 MiB hard cap aligned with C++ MediaLimits (20 MiB raw -> ~26.7 MiB base64)
 
 private func logStderr(_ msg: String) {
     let line = "[llminfer-mlx-worker] \(msg)\n"
@@ -626,6 +626,12 @@ struct LLminferMlxWorker {
 
                             // Multimodal VLM path via MLXVLM / UserInput when images are attached
                             if !imageB64s.isEmpty {
+                                // Explicitly reject unsupported guided JSON on VLM rather than silently ignoring it
+                                if !jsonSchema.isEmpty || responseFormatJson {
+                                    throw WorkerGenerationError.invalidSchema(
+                                        "Structured JSON Schema / response_format_json is not yet supported on MLX VLM multimodal requests"
+                                    )
+                                }
                                 var ciImages: [UserInput.Image] = []
                                 ciImages.reserveCapacity(imageB64s.count)
                                 for b64 in imageB64s {
@@ -637,18 +643,36 @@ struct LLminferMlxWorker {
                                     }
                                     ciImages.append(.ciImage(ci))
                                 }
+                                let tPreStart = DispatchTime.now().uptimeNanoseconds
                                 let cleanPrompt = prompt.replacingOccurrences(of: "<__media__>", with: "")
                                 let userInput = UserInput(prompt: .text(cleanPrompt), images: ciImages)
                                 let lmInput = try await context.processor.prepare(input: userInput)
+                                let promptTokenCount = lmInput.text.tokens.size
+                                if contextLimit > 0 && promptTokenCount >= contextLimit {
+                                    throw WorkerGenerationError.contextOverflow(
+                                        "Multimodal prompt (\(promptTokenCount) tokens including images) exceeds configured context limit (\(contextLimit))"
+                                    )
+                                }
+                                let effectiveMaxTokens = contextLimit > 0
+                                    ? min(maxTokens, max(1, contextLimit - promptTokenCount))
+                                    : maxTokens
                                 let vlmParams = GenerateParameters(
-                                    maxTokens: maxTokens,
+                                    maxTokens: effectiveMaxTokens,
                                     temperature: temperature,
-                                    topP: topP
+                                    topP: topP,
+                                    repetitionPenalty: (repPenalty ?? 1.0) > 1.0 ? repPenalty : nil,
+                                    repetitionContextSize: repeatLastN > 0 ? repeatLastN : 20
                                 )
                                 let tGenStart = DispatchTime.now().uptimeNanoseconds
+                                let promptEvalMs = Double(tGenStart - tPreStart) / 1_000_000.0
                                 var emittedText = ""
+                                var pendingEmit = ""
+                                let maxStopLen = stopSeqs.map { $0.count }.max() ?? 0
+                                var matchedStop = ""
                                 var compTokens = 0
                                 var wasCancelled = false
+                                var gotFirstToken = false
+                                var ttftMs = 0.0
                                 let stream = try MLXLMCommon.generate(
                                     input: lmInput,
                                     parameters: vlmParams,
@@ -662,21 +686,56 @@ struct LLminferMlxWorker {
                                     switch item {
                                     case .chunk(let chunkText):
                                         if !chunkText.isEmpty {
-                                            emittedText += chunkText
+                                            if !gotFirstToken {
+                                                ttftMs = Double(DispatchTime.now().uptimeNanoseconds - tPreStart) / 1_000_000.0
+                                                gotFirstToken = true
+                                            }
                                             compTokens += 1
-                                            channel.sendFrame([
-                                                "op": "token",
-                                                "request_id": reqId,
-                                                "text": chunkText
-                                            ])
+                                            pendingEmit += chunkText
+                                            var hitStop = false
+                                            for st in stopSeqs where !st.isEmpty {
+                                                if let r = pendingEmit.range(of: st) {
+                                                    let safe = String(pendingEmit[..<r.lowerBound])
+                                                    if !safe.isEmpty {
+                                                        emittedText += safe
+                                                        channel.sendFrame(["op": "token", "request_id": reqId, "text": safe])
+                                                    }
+                                                    pendingEmit = ""
+                                                    matchedStop = st
+                                                    hitStop = true
+                                                    break
+                                                }
+                                            }
+                                            if hitStop { break }
+                                            let holdback = maxStopLen > 1 ? (maxStopLen - 1) : 0
+                                            if pendingEmit.count > holdback {
+                                                let emitCount = pendingEmit.count - holdback
+                                                let idx = pendingEmit.index(pendingEmit.startIndex, offsetBy: emitCount)
+                                                let safe = String(pendingEmit[..<idx])
+                                                pendingEmit = String(pendingEmit[idx...])
+                                                emittedText += safe
+                                                channel.sendFrame(["op": "token", "request_id": reqId, "text": safe])
+                                            }
                                         }
                                     case .info(let info):
                                         compTokens = info.generationTokenCount
-                                    case .toolCall:
-                                        break
+                                    case .toolCall(let tc):
+                                        // Preserve native MLX VLM tool call as structured XML block for ToolCallParser
+                                        if let argsData = try? JSONSerialization.data(
+                                            withJSONObject: ["name": tc.function.name, "arguments": tc.function.arguments.mapValues { $0.anyValue }]
+                                        ), let argsStr = String(data: argsData, encoding: .utf8) {
+                                            let block = "<tool_call>\n\(argsStr)\n</tool_call>"
+                                            emittedText += block
+                                            channel.sendFrame(["op": "token", "request_id": reqId, "text": block])
+                                        }
                                     default:
                                         break
                                     }
+                                    if !matchedStop.isEmpty { break }
+                                }
+                                if !wasCancelled && !pendingEmit.isEmpty {
+                                    emittedText += pendingEmit
+                                    channel.sendFrame(["op": "token", "request_id": reqId, "text": pendingEmit])
                                 }
                                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - tGenStart) / 1_000_000.0
                                 if wasCancelled {
@@ -684,7 +743,7 @@ struct LLminferMlxWorker {
                                         "op": "cancelled",
                                         "request_id": reqId,
                                         "text": emittedText,
-                                        "prompt_tokens": lmInput.text.tokens.size,
+                                        "prompt_tokens": promptTokenCount,
                                         "completion_tokens": compTokens
                                     ]
                                 }
@@ -692,12 +751,15 @@ struct LLminferMlxWorker {
                                     "op": "done",
                                     "request_id": reqId,
                                     "text": emittedText,
-                                    "finish_reason": compTokens >= maxTokens ? "length" : "stop",
-                                    "prompt_tokens": lmInput.text.tokens.size,
+                                    "finish_reason": (!matchedStop.isEmpty || compTokens < effectiveMaxTokens) ? "stop" : "length",
+                                    "stop_sequence_matched": matchedStop,
+                                    "prompt_tokens": promptTokenCount,
                                     "completion_tokens": compTokens,
                                     "cached_tokens": 0,
                                     "prefix_cache_reused": false,
                                     "full_prefill_reason": "multimodal_input",
+                                    "ttft_ms": gotFirstToken ? ttftMs : (promptEvalMs + elapsedMs),
+                                    "prompt_eval_ms": promptEvalMs,
                                     "generation_ms": elapsedMs
                                 ]
                             }
