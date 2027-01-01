@@ -7,8 +7,10 @@ cmake-build-*/
 _deps/
 compile_commands.json
 dist/
-workers/mlx/.build/
+workers/mlx/.build*/
 workers/mlx/.swiftpm/
+workers/mlx/DerivedData/
+xcuserdata/
 
 # Compiled binaries & objects
 *.o
