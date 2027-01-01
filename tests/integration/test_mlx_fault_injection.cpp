@@ -2,14 +2,18 @@
 
 #if defined(__APPLE__) && defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #include "backends/mlx/mlx_backend.hpp"
 #include "llminfer/backend.hpp"
+#include "llminfer/config.hpp"
+#include "llminfer/runtime.hpp"
 
 namespace fs = std::filesystem;
 
@@ -331,6 +335,81 @@ TEST_CASE("MLX IPC fault injection: handshake, env isolation, partial frames, cr
         REQUIRE_FALSE(r_rec.value().metrics.prefix_cache_reused);
 
         backend->shutdown();
+    }
+}
+
+TEST_CASE("Runtime concurrency: ModelLease::release() vs set_model_keep_alive(0) race regression (#2)",
+          "[mlx][runtime][concurrency]") {
+    const std::string worker = fake_worker_path();
+    REQUIRE(!worker.empty());
+    REQUIRE(fs::exists(worker));
+
+    set_fault_mode("ok");
+    TempMlxModelDir model_dir;
+
+    llminfer::AppConfig cfg;
+    cfg.runtime.mlx_worker_path = worker;
+    cfg.runtime.max_resident_models = 1;
+    cfg.runtime.model_idle_timeout_seconds = 60;
+
+    llminfer::InferenceRuntime rt(cfg);
+    REQUIRE(rt.initialize(false).ok());
+
+    llminfer::RegisteredModelConfig rmc;
+    rmc.id = "race-mlx";
+    rmc.path = model_dir.dir.string();
+    rmc.backend = llminfer::BackendType::MLX;
+    rmc.context_size = 512;
+    REQUIRE(rt.register_model(rmc).ok());
+
+    // Repeatedly collide ModelLease::release() (right as GenerationEventType::Completed returns)
+    // with a concurrent set_model_keep_alive("race-mlx", 0) across varied spin offsets.
+    for (int iter = 0; iter < 24; ++iter) {
+        REQUIRE(rt.load_model_named("race-mlx").ok());
+        rt.set_model_keep_alive("race-mlx", 60);
+        REQUIRE(rt.list_resident_models().size() == 1);
+
+        std::atomic<int> arrived{0};
+        auto rendezvous = [&]() {
+            arrived.fetch_add(1, std::memory_order_acq_rel);
+            while (arrived.load(std::memory_order_acquire) < 2) {
+                std::this_thread::yield();
+            }
+        };
+
+        llminfer::Result<llminfer::GenerationResult> gen_res =
+            llminfer::Error::make(llminfer::ErrorCode::InternalError, "init");
+
+        std::thread gen_thr([&]() {
+            llminfer::GenerationRequest req;
+            req.model = "race-mlx";
+            req.is_raw_completion = true;
+            req.raw_prompt = "hello";
+            req.sampling.temperature = 0.0f;
+            req.sampling.max_tokens = 1;
+            gen_res = rt.generate(req, [&](const llminfer::GenerationEvent& ev) {
+                if (ev.type == llminfer::GenerationEventType::Completed) {
+                    rendezvous();
+                }
+                return true;
+            });
+        });
+
+        rendezvous();
+        // Sweep timing offset so set_model_keep_alive(0) lands before, during, and after fetch_sub(1)
+        const int spin_iters = (iter % 8) * 32;
+        std::atomic<int> spin_sink{0};
+        for (int s = 0; s < spin_iters; ++s) {
+            spin_sink.fetch_add(1, std::memory_order_relaxed);
+        }
+        rt.set_model_keep_alive("race-mlx", 0);
+
+        gen_thr.join();
+        REQUIRE(gen_res.ok());
+        REQUIRE(rt.list_resident_models().empty());
+        const auto reg = rt.model_manager().find_registered("race-mlx");
+        REQUIRE(reg.has_value());
+        REQUIRE(reg->state == llminfer::ModelResidencyState::Unloaded);
     }
 }
 

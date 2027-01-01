@@ -1043,6 +1043,50 @@ TEST_CASE("Phase V P0: budget enforcement, alias collisions, barrier lease-vs-ev
         // live-a should now be automatically unloaded by keep_alive: 0 on lease release!
         REQUIRE(rt.list_resident_models().empty());
         REQUIRE(rt.model_manager().find_registered("live-a")->state == ModelResidencyState::Unloaded);
+
+        // Regression (#2): tightly collide ModelLease::release() against set_model_keep_alive("live-a", 0)
+        // across repeated rounds so neither thread can miss the unload due to Store-Load reordering.
+        for (int iter = 0; iter < 12; ++iter) {
+            REQUIRE(rt.load_model_named("live-a").ok());
+            rt.set_model_keep_alive("live-a", 60);
+
+            std::atomic<int> arrived{0};
+            auto rendezvous = [&]() {
+                arrived.fetch_add(1, std::memory_order_acq_rel);
+                while (arrived.load(std::memory_order_acquire) < 2) {
+                    std::this_thread::yield();
+                }
+            };
+
+            Result<GenerationResult> race_res = Error::make(ErrorCode::InternalError, "init");
+            std::thread race_thr([&]() {
+                GenerationRequest req;
+                req.model = "live-a";
+                req.is_raw_completion = true;
+                req.raw_prompt = "Praha je";
+                req.sampling.temperature = 0.0f;
+                req.sampling.max_tokens = 1;
+                race_res = rt.generate(req, [&](const GenerationEvent& ev) {
+                    if (ev.type == GenerationEventType::Completed) {
+                        rendezvous();
+                    }
+                    return true;
+                });
+            });
+
+            rendezvous();
+            const int spin_iters = (iter % 6) * 32;
+            std::atomic<int> spin_sink{0};
+            for (int s = 0; s < spin_iters; ++s) {
+                spin_sink.fetch_add(1, std::memory_order_relaxed);
+            }
+            rt.set_model_keep_alive("live-a", 0);
+
+            race_thr.join();
+            REQUIRE(race_res.ok());
+            REQUIRE(rt.list_resident_models().empty());
+            REQUIRE(rt.model_manager().find_registered("live-a")->state == ModelResidencyState::Unloaded);
+        }
     }
 }
 

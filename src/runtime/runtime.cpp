@@ -49,11 +49,13 @@ void InferenceRuntime::ModelLease::release() {
     if (owner && state) {
         const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
         state->last_access_ns.store(now_ns, std::memory_order_relaxed);
-        const uint32_t prev = state->active_executions.fetch_sub(1, std::memory_order_acq_rel);
+        // Synchronize with set_model_keep_alive(..., 0) using seq_cst to prevent
+        // Store-Load reordering that could leave unload_after_use models resident.
+        const uint32_t prev = state->active_executions.fetch_sub(1, std::memory_order_seq_cst);
         const uint32_t now_active = (prev > 0) ? (prev - 1) : 0;
         const bool should_unload =
             (now_active == 0) &&
-            state->unload_after_use.load(std::memory_order_acquire) &&
+            state->unload_after_use.load(std::memory_order_seq_cst) &&
             !state->pinned &&
             !state->model_id.empty();
         const std::string mid = state->model_id;
@@ -630,8 +632,10 @@ void InferenceRuntime::set_model_keep_alive(const std::string& id_or_alias, uint
             if (auto it = resident_models_.find(canonical_id); it != resident_models_.end() && it->second) {
                 it->second->idle_timeout_seconds.store(0, std::memory_order_release);
                 if (!it->second->pinned) {
-                    it->second->unload_after_use.store(true, std::memory_order_release);
-                    should_unload_now = (it->second->active_executions.load(std::memory_order_acquire) == 0);
+                    // Pair with ModelLease::release() using seq_cst so at least one
+                    // thread observes both unload_after_use == true and active_executions == 0.
+                    it->second->unload_after_use.store(true, std::memory_order_seq_cst);
+                    should_unload_now = (it->second->active_executions.load(std::memory_order_seq_cst) == 0);
                 }
             }
         }
@@ -649,7 +653,7 @@ void InferenceRuntime::set_model_keep_alive(const std::string& id_or_alias, uint
     model_manager_.set_entry_idle_timeout(canonical_id, clamped);
     std::shared_lock<std::shared_mutex> mlk(meta_mu_);
     if (auto it = resident_models_.find(canonical_id); it != resident_models_.end() && it->second) {
-        it->second->unload_after_use.store(false, std::memory_order_release);
+        it->second->unload_after_use.store(false, std::memory_order_seq_cst);
         it->second->idle_timeout_seconds.store(clamped, std::memory_order_release);
     }
 }
