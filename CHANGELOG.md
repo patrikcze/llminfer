@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.2] - 2027-01-01
+
+### Fixed
+- **Runtime Keep-Alive & Lease Release Concurrency (`#2`, `#3`)**: Upgraded the `active_executions` / `unload_after_use` atomic handshake between `InferenceRuntime::ModelLease::release()` and `InferenceRuntime::set_model_keep_alive()` to `std::memory_order_seq_cst`, eliminating a Store-Load reordering window across x86-64, ARM64, and RISC-V that could leave `keep_alive: 0` (`idle_timeout_seconds == 0`) models resident after concurrent lease completion.
+
+### Added
+- **Concurrency Regression Coverage & Build Hygiene**: Added barrier-synchronized spin-rendezvous regression tests colliding `ModelLease::release()` against `set_model_keep_alive(..., 0)` across both fake-MLX worker and GGUF multi-model runtime suites (verified under Release and ThreadSanitizer), and expanded `.gitignore` to cover Xcode MLX worker build directories.
+
 ## [0.4.1] - 2026-12-21
 
 ### Fixed
