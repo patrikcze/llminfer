@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <locale>
+#include "core/sha256.hpp"
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -656,4 +658,16 @@ TEST_CASE("Private saves replace readable files and refuse symlinks", "[security
     CHECK(data == "second");
 #endif
     CHECK_FALSE(save_private_file(dir.string(), "unsafe").ok());
+}
+
+TEST_CASE("Embedded digest length is independent of global digit grouping", "[security]") {
+    struct Grouped : std::numpunct<char> {
+        std::string do_grouping() const override { return "\3"; }
+    };
+    struct RestoreLocale {
+        std::locale previous;
+        ~RestoreLocale() { std::locale::global(previous); }
+    } restore;
+    std::locale::global(std::locale(restore.previous, new Grouped));
+    CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }

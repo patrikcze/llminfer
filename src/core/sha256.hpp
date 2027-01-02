@@ -4,8 +4,6 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <iomanip>
-#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -60,12 +58,16 @@ public:
         }
         update(len_be, 8);
 
-        std::ostringstream oss;
-        oss << std::hex << std::setfill('0');
-        for (uint32_t w : h_) {
-            oss << std::setw(8) << w;
+        // Fixed-width hex must not depend on the embedding process's locale.
+        constexpr char hex[] = "0123456789abcdef";
+        std::string result;
+        result.reserve(64);
+        for (auto word : h_) {
+            for (int shift = 28; shift >= 0; shift -= 4) {
+                result.push_back(hex[(word >> shift) & 0x0f]);
+            }
         }
-        return oss.str();
+        return result;
     }
 
 private:
