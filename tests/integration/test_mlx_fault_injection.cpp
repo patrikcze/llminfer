@@ -3,6 +3,8 @@
 #if defined(__APPLE__) && defined(LLMINFER_ENABLE_MLX) && LLMINFER_ENABLE_MLX
 
 #include <atomic>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -34,10 +36,13 @@ void set_fault_mode(const std::string& mode) {
 
 struct TempMlxModelDir {
     fs::path dir;
+    std::optional<std::string> original_tmp;
     TempMlxModelDir() {
-        dir = fs::temp_directory_path() / "llminfer_fake_mlx_model_dir";
-        fs::remove_all(dir);
-        fs::create_directories(dir);
+        if (const char* old = std::getenv("TMPDIR")) original_tmp = old;
+        auto pattern = (fs::temp_directory_path() / "llminfer-mlx-XXXXXX").string();
+        REQUIRE(mkdtemp(pattern.data()) != nullptr);
+        dir = pattern;
+        REQUIRE(setenv("TMPDIR", pattern.c_str(), 1) == 0);
         std::ofstream(dir / "config.json") << R"({"model_type":"qwen2","hidden_size":64,"num_hidden_layers":2,"max_position_embeddings":1024})";
         std::ofstream(dir / "tokenizer.json") << R"({"version":"1.0","model":{"vocab":{"hello":0}}})";
         {
@@ -51,7 +56,8 @@ struct TempMlxModelDir {
     ~TempMlxModelDir() {
         std::error_code ec;
         fs::remove_all(dir, ec);
-        fs::remove(mode_file_path(), ec);
+        if (original_tmp) setenv("TMPDIR", original_tmp->c_str(), 1);
+        else unsetenv("TMPDIR");
     }
 };
 
@@ -71,6 +77,17 @@ TEST_CASE("MLX IPC fault injection: handshake, env isolation, partial frames, cr
     REQUIRE(fs::exists(worker));
 
     TempMlxModelDir model_dir;
+
+    SECTION("Worker cannot inherit an open socket") {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(fd >= 3);
+        set_fault_mode("socket_" + std::to_string(fd));
+        auto backend = llminfer::create_mlx_backend(worker);
+        auto result = backend->initialize();
+        close(fd);
+        REQUIRE(result.ok());
+        backend->shutdown();
+    }
 
     SECTION("Environment isolation prevents LLMINFER_API_KEY leakage") {
         setenv("LLMINFER_API_KEY", "super-secret-phase3-sentinel", 1);
@@ -344,8 +361,8 @@ TEST_CASE("Runtime concurrency: ModelLease::release() vs set_model_keep_alive(0)
     REQUIRE(!worker.empty());
     REQUIRE(fs::exists(worker));
 
-    set_fault_mode("ok");
     TempMlxModelDir model_dir;
+    set_fault_mode("ok");
 
     llminfer::AppConfig cfg;
     cfg.runtime.mlx_worker_path = worker;

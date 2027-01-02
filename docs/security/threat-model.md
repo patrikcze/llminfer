@@ -17,7 +17,7 @@
 | Malicious/corrupted GGUF or sharded model | Magic header check, bounded metadata read, full shard completeness & `split.count` validation | Native GGUF/safetensors parsers and GPU drivers remain in the TCB. |
 | Arbitrary local file probing via API `model` field | Rejects `/` `\` `..` paths unless matching loaded model ID | Local CLI explicitly permits local paths as intended. |
 | Terminal escape-sequence injection from untrusted model output | `sanitize_for_terminal()` strips ANSI CSI/OSC/DCS/C0/C1 sequences | Plain JSON output preserves raw UTF-8 strings for programmatic callers. |
-| MLX worker crash / hang / orphan process | Private inherited pipes (no TCP port), 16 MiB frame cap, startup & poll timeouts, `SIGTERM`->`SIGKILL` cleanup | Process isolation is fault containment, **not** an OS security sandbox. |
+| MLX worker crash / hang / orphan process | Private inherited pipes (no TCP port), 32 MiB frame cap, startup & poll timeouts, `SIGTERM`->`SIGKILL` cleanup | Process isolation is fault containment, **not** an OS security sandbox. |
 | Cross-client KV cache leakage | `CacheCompatibilityKey` includes authenticated client boundary; mismatched keys clear KV cache | None within single-slot session boundary. |
 
 ## HTTPS Deployment Checklist

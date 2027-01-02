@@ -11,7 +11,7 @@ The native MLX inference backend runs in Swift (`mlx-swift-lm`) while the core r
 
 1. Spawn `llminfer-mlx-worker` lazily only on first MLX request (or explicit `doctor --probe-mlx`).
 2. Communicate via two private inherited anonymous pipes (parent-to-child stdin / dedicated fd, child-to-parent stdout / dedicated fd), keeping worker diagnostic logs strictly on stderr so stdout/data pipe is never corrupted.
-3. Frame every message as `[uint32_be length][UTF-8 JSON payload]` with a strict hard maximum frame size (`16 MiB` default, `1 MiB` for control messages).
+3. Frame every message as `[uint32_be length][UTF-8 JSON payload]` with a strict hard maximum frame size (`32 MiB` default, `1 MiB` for control messages).
 4. Negotiate protocol version (`protocol_version = 1`) and capabilities via `hello` / `hello_ack` within a bounded startup timeout before accepting inference requests.
 5. Correlate all requests via monotonic `request_id`, support cooperative `cancel` frames, detect unexpected EOF/SIGPIPE/exit, send graceful `shutdown` on teardown, and issue `SIGTERM` -> `SIGKILL` after deadline so no orphan worker processes survive.
 

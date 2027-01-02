@@ -25,6 +25,8 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -78,30 +80,30 @@ std::string serialize_cache_key(const CacheCompatibilityKey& key) {
 
 std::string find_worker_binary(const std::string& explicit_path) {
     std::error_code ec;
-    if (!explicit_path.empty()) {
-        if (fs::exists(explicit_path, ec) && fs::is_regular_file(explicit_path, ec)) {
-            return fs::weakly_canonical(explicit_path, ec).string();
-        }
-        return {};
-    }
+    auto trusted_worker = [&](const fs::path& path) -> std::string {
+        const auto resolved = fs::canonical(path, ec);
+        struct stat st{};
+        if (ec || stat(resolved.c_str(), &st) || !S_ISREG(st.st_mode) ||
+            (st.st_uid != geteuid() && st.st_uid != 0) || (st.st_mode & 0022) ||
+            access(resolved.c_str(), X_OK)) return {};
+        return resolved.string();
+    };
+    if (!explicit_path.empty()) return trusted_worker(explicit_path);
 
     // Only accept binaries located relative to the installed executable (never arbitrary CWD).
     char exe_buf[4096];
     uint32_t sz = sizeof(exe_buf);
     if (_NSGetExecutablePath(exe_buf, &sz) == 0) {
         fs::path exe_dir = fs::weakly_canonical(fs::path(exe_buf), ec).parent_path();
+        if (ec || exe_dir.empty()) return {};
         std::vector<fs::path> candidates = {
             exe_dir / "llminfer-mlx-worker",
             exe_dir.parent_path() / "llminfer-mlx-worker",
             exe_dir.parent_path() / "libexec" / "llminfer-mlx-worker",
             exe_dir.parent_path() / "bin" / "llminfer-mlx-worker",
-            exe_dir / ".." / ".." / "workers" / "mlx" / ".build" / "release" / "llminfer-mlx-worker",
-            exe_dir / ".." / ".." / "workers" / "mlx" / ".build" / "debug" / "llminfer-mlx-worker",
         };
         for (const auto& cand : candidates) {
-            if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec) && access(cand.c_str(), X_OK) == 0) {
-                return fs::weakly_canonical(cand, ec).string();
-            }
+            if (auto path = trusted_worker(cand); !path.empty()) return path;
         }
     }
     return {};
@@ -154,7 +156,7 @@ public:
         if (bin.empty()) {
             return Error::make(
                 ErrorCode::BackendInitFailed,
-                "Native MLX worker binary 'llminfer-mlx-worker' not found",
+                "Native MLX worker binary 'llminfer-mlx-worker' missing or unsafe (check ownership and permissions)",
                 "Build the MLX worker (cd workers/mlx && swift build -c release) or pass --mlx-worker / LLMINFER_MLX_WORKER");
         }
         worker_path_ = bin;
@@ -181,23 +183,32 @@ public:
         }
         child_envp.push_back(nullptr);
 
-        pid_t pid = fork();
-        if (pid < 0) {
-            close(parent_to_child[0]); close(parent_to_child[1]);
-            close(child_to_parent[0]); close(child_to_parent[1]);
-            return Error::make(ErrorCode::BackendInitFailed, "fork() failed while launching MLX worker");
+        // Only the two IPC pipes and diagnostic stderr may cross exec, even
+        // when the embedding application has other non-CLOEXEC descriptors.
+        pid_t pid = -1;
+        posix_spawnattr_t attr{};
+        posix_spawn_file_actions_t actions{};
+        int rc = posix_spawnattr_init(&attr);
+        if (!rc) {
+            rc = posix_spawn_file_actions_init(&actions);
+            if (!rc) {
+                rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+                if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, parent_to_child[0], STDIN_FILENO);
+                if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, child_to_parent[1], STDOUT_FILENO);
+                if (!rc && parent_to_child[0] > STDERR_FILENO && fcntl(STDERR_FILENO, F_GETFD) >= 0) {
+                    rc = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO);
+                }
+                char ipc_arg[] = "--ipc-stdio";
+                char* argv[] = {bin.data(), ipc_arg, nullptr};
+                if (!rc) rc = posix_spawn(&pid, bin.c_str(), &actions, &attr, argv, child_envp.data());
+                posix_spawn_file_actions_destroy(&actions);
+            }
+            posix_spawnattr_destroy(&attr);
         }
-
-        if (pid == 0) {
-            // Child process: wire stdin/stdout to private pipes; keep stderr for diagnostics
-            dup2(parent_to_child[0], STDIN_FILENO);
-            dup2(child_to_parent[1], STDOUT_FILENO);
+        if (rc) {
             close(parent_to_child[0]); close(parent_to_child[1]);
             close(child_to_parent[0]); close(child_to_parent[1]);
-
-            const char* argv[] = {worker_path_.c_str(), "--ipc-stdio", nullptr};
-            execve(worker_path_.c_str(), const_cast<char* const*>(argv), child_envp.data());
-            _exit(127);
+            return Error::make(ErrorCode::BackendInitFailed, "Failed to spawn MLX worker", std::strerror(rc));
         }
 
         // Parent process
@@ -480,7 +491,7 @@ private:
     Result<void> send_frame_locked(const nlohmann::json& j, int timeout_ms = kControlTimeoutMs) {
         const std::string payload = j.dump();
         if (payload.size() > kMaxIpcFrameBytes) {
-            return Error::make(ErrorCode::PayloadTooLarge, "IPC message exceeds 16 MiB limit");
+            return Error::make(ErrorCode::PayloadTooLarge, "IPC message exceeds 32 MiB limit");
         }
         const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeout_ms, 1));
         uint32_t net_len = htonl(static_cast<uint32_t>(payload.size()));
