@@ -521,17 +521,17 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         for (const auto& sib : meta_j["siblings"]) {
             if (!sib.is_object() || !sib.contains("rfilename") || !sib["rfilename"].is_string()) continue;
             const std::string rfile = sib["rfilename"].get<std::string>();
+            if (!opts.file_filter.empty()) {
+                if (rfile != opts.file_filter && rfile.find(opts.file_filter) == std::string::npos) {
+                    continue;
+                }
+            }
             auto safe_r = validate_safe_relative_filename(rfile);
             if (!safe_r.ok()) return safe_r.error();
             if (rfile.find_first_of("%?#") != std::string::npos) {
                 return Error::make(ErrorCode::Forbidden, "Ambiguous URL path in model filename");
             }
 
-            if (!opts.file_filter.empty()) {
-                if (rfile != opts.file_filter && rfile.find(opts.file_filter) == std::string::npos) {
-                    continue;
-                }
-            }
             DownloadPlanItem item;
             item.filename = rfile;
             item.url = base + "/" + repo_id + "/resolve/" + resolved_rev + "/" + rfile;
@@ -662,6 +662,9 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             }
             return out;
         }
+        return Error::make(ErrorCode::ModelInvalid,
+                           "Existing installation does not match the requested model or checksums",
+                           "Verify the existing files or select a different --dir");
     }
 
     // Checked arithmetic for total expected download size & disk space pre-check
@@ -688,8 +691,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         return Error::make(ErrorCode::InternalError, "Failed to create repo directory: " + ec.message());
     }
     const fs::path staging_dir = repo_dir / (".llminfer-staging-" + random_hex_suffix());
-    fs::create_directories(staging_dir, ec);
-    if (ec) {
+    if (!fs::create_directory(staging_dir, ec)) {
         return Error::make(ErrorCode::InternalError, "Failed to create staging directory: " + ec.message());
     }
     struct StagingCleanup {
@@ -789,31 +791,14 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
     if (auto sym_r = verify_no_symlink_ancestors(dest_root, target_dir); !sym_r.ok()) {
         return sym_r.error();
     }
-    fs::path backup_dir;
-    if (fs::exists(target_dir, ec)) {
-        backup_dir = repo_dir / (".llminfer-backup-" + random_hex_suffix());
-        fs::rename(target_dir, backup_dir, ec);
-        if (ec) {
-            return Error::make(ErrorCode::InternalError,
-                               "Failed to move previous incomplete model directory out of way: " + ec.message());
-        }
-    }
-
+    // A concurrent pull may already have published this revision. Never
+    // remove or replace a populated directory owned by another operation.
     fs::rename(staging_dir, target_dir, ec);
     if (ec) {
-        // Roll back previous installation if one existed
-        if (!backup_dir.empty()) {
-            std::error_code rb_ec;
-            fs::rename(backup_dir, target_dir, rb_ec);
-        }
         return Error::make(ErrorCode::InternalError,
                            "Failed to atomically publish model directory: " + ec.message());
     }
     cleanup.active = false;
-    if (!backup_dir.empty()) {
-        std::error_code rm_ec;
-        fs::remove_all(backup_dir, rm_ec);
-    }
 
     for (auto& rec : staged_records) {
         rec.local_path = (target_dir / rec.filename).string();
@@ -911,7 +896,8 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         if (it->is_symlink(ec) || ec) return Error::make(ErrorCode::ModelInvalid, "Unsafe manifest tree");
         if (it->is_directory(ec)) continue;
         if (ec) break;
-        if (file.lexically_normal() == manifest_path.lexically_normal()) continue;
+        if (file.filename() == "llminfer-manifest.json" &&
+            file.lexically_normal() == manifest_path.lexically_normal()) continue;
         const auto ext = to_lower_hex(file.extension().string());
         if (ext == ".gguf" || ext == ".safetensors" || ext == ".json" || ext == ".jinja" || ext == ".model") {
             if (!listed.contains(file.lexically_relative(base_dir).generic_string())) {

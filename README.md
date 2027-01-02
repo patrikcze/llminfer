@@ -150,7 +150,7 @@ llminfer serve --model /path/to/model.gguf --host 127.0.0.1 --port 8443 \
 
 Use `models pull hf://org/repo@COMMIT --file NAME --strict --sha256 HEX` with an independently obtained digest for a single file. To explicitly accept the Hub as the source of checksums, use `--strict --trust-upstream-lfs`. Every selected file then needs an LFS SHA-256. The CLI sends `HF_TOKEN` only for Hub pulls. The default total download limit is 100 GiB. Set `--max-download-bytes` to adjust it.
 
-`models verify DIR` checks local consistency, including unlisted model weights and configuration files. Keep the original pins separately because anyone able to replace both the files and their manifest can change the recorded digests.
+`models verify DIR` checks local consistency, including unlisted model weights and configuration files. If a pull conflicts with an existing installation, use a different `--dir`. Keep the original pins separately because anyone able to replace both the files and their manifest can change the recorded digests.
 
 ## Explicit Limitations
 

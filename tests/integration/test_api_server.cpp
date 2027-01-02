@@ -909,6 +909,8 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         fs::create_directory(nested);
         std::ofstream(nested / "extra.SAFETENSORS") << "unlisted";
         CHECK_FALSE(verify_model_manifest(pr.value().manifest_path).ok());
+        CHECK_FALSE(pull_model(popts).ok());
+        REQUIRE(fs::exists(nested / "extra.SAFETENSORS"));
         fs::remove(nested / "extra.SAFETENSORS");
         CHECK(verify_model_manifest(pr.value().manifest_path).ok());
 
