@@ -528,7 +528,7 @@ TEST_CASE("Listener policy accepts only explicit local opt-out", "[audit][securi
     }
     security.authentication = "none";
     CHECK(validate_server_security_policy(server, security, tls, {}).ok());
-    for (auto host : {"127.lan.internal", "127.0.0.1.example.org", "127.1", "127.0.0.256"}) {
+    for (auto host : {"127.lan.internal", "127.0.0.1.example.org", "127.1", "127.0.0.256", "0127.0.0.1"}) {
         server.host = host;
         CHECK_FALSE(is_loopback_host(host));
         CHECK_FALSE(validate_server_security_policy(server, security, tls, {}).ok());
@@ -584,4 +584,13 @@ TEST_CASE("Stop holdback splits only between UTF-8 codepoints", "[utf8]") {
         CHECK(count <= limit);
         CHECK(limit - count < 4);
     }
+}
+
+TEST_CASE("Reject alternate representations of nonpublic destinations", "[audit][media]") {
+    for (auto host : {"localhost.", "metadata.google.internal.", "127.0.0.1.", "127.1", "2130706433",
+                      "0177.0.0.1", "0x7f000001", "[64:ff9b::7f00:1]", "[2002:7f00:1::]", "[::127.0.0.1]"}) {
+        CAPTURE(host);
+        CHECK_FALSE(validate_remote_image_url(std::string("https://") + host + "/").ok());
+    }
+    CHECK(validate_remote_image_url("https://example.org:443/").ok());
 }

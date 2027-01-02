@@ -827,12 +827,38 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
                         "application/json");
     });
 
+    hf_srv.Get("/stream.gguf", [](const httplib::Request&, httplib::Response& response) {
+        response.set_chunked_content_provider("application/octet-stream", [](size_t, httplib::DataSink& sink) {
+            sink.write("12345678", 8);
+            sink.done();
+            return true;
+        });
+    });
     const int hf_port = hf_srv.bind_to_any_port("127.0.0.1");
     REQUIRE(hf_port > 0);
     Listener hf_listener(hf_srv);
 
     const std::string hf_base = "http://127.0.0.1:" + std::to_string(hf_port);
     const fs::path dest_dir = tmp_root / "models";
+    {
+        PullOptions opts;
+        opts.source = hf_base + "/stream.gguf";
+        opts.destination_dir = dest_dir.string();
+        opts.allow_insecure_loopback = true;
+        opts.max_download_bytes = 7;
+        uint64_t written = 0;
+        auto oversized = pull_model(opts, [&](const PullProgress& progress) { written = progress.downloaded_bytes; });
+        REQUIRE_FALSE(oversized.ok());
+        CHECK(oversized.error().code == ErrorCode::PayloadTooLarge);
+        CHECK(written <= 7);
+        opts.max_download_bytes = 8;
+        REQUIRE(pull_model(opts).ok());
+        opts.source = "hf://org/tiny";
+        opts.hf_base_url = hf_base;
+        auto declared = pull_model(opts);
+        REQUIRE_FALSE(declared.ok());
+        CHECK(declared.error().code == ErrorCode::PayloadTooLarge);
+    }
     {
         PullOptions opts;
         opts.source = "hf://org/revision";

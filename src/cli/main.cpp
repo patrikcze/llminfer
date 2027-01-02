@@ -20,8 +20,8 @@
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/security.hpp"
-#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
 #include "llminfer/model_downloader.hpp"
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
 #include "llminfer/server.hpp"
 #endif
 #include "llminfer/utf8.hpp"
@@ -1322,6 +1322,7 @@ int main(int argc, char** argv) {
     std::string mp_revision = "main";
     std::string mp_file;
     std::string mp_sha256;
+    uint64_t mp_max_bytes = PullOptions{}.max_download_bytes;
     bool mp_strict = false;
     bool mp_trust_lfs = false;
     bool mp_json = false;
@@ -1331,6 +1332,8 @@ int main(int argc, char** argv) {
     sub_models_pull->add_option("--file", mp_file, "Filename or substring filter (e.g. Q4_K_M.gguf)");
     sub_models_pull->add_option("--sha256", mp_sha256, "Expected SHA-256 hex digest");
     sub_models_pull->add_flag("--trust-upstream-lfs", mp_trust_lfs, "Trust Hub LFS digests in strict mode");
+    sub_models_pull->add_option("--max-download-bytes", mp_max_bytes, "Total download limit (default 100 GiB)")
+        ->check(CLI::PositiveNumber);
     sub_models_pull->add_flag("--strict", mp_strict, "Require trusted expected SHA-256 for every file");
     sub_models_pull->add_flag("--json", mp_json, "Output as JSON");
 
@@ -1430,6 +1433,7 @@ int main(int argc, char** argv) {
         popts.revision = mp_revision;
         popts.file_filter = mp_file;
         popts.expected_sha256 = mp_sha256;
+        popts.max_download_bytes = mp_max_bytes;
         popts.strict = mp_strict;
         popts.trust_upstream_lfs = mp_trust_lfs;
         if (mp_dest.empty()) {

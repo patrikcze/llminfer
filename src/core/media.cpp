@@ -1,12 +1,14 @@
 #include "llminfer/media.hpp"
+#include "core/remote_host.hpp"
+#include "core/sha256.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include "core/sha256.hpp"
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -136,27 +138,21 @@ bool is_private_or_reserved_ipv4(uint32_t ip_host_order) {
     if (a == 169 && b == 254) return true;              // 169.254.0.0/16 link-local & cloud metadata
     if (a == 172 && (b >= 16 && b <= 31)) return true;  // 172.16.0.0/12
     if (a == 192 && b == 168) return true;              // 192.168.0.0/16
+    const auto subnet = ip_host_order >> 8;
+    if (subnet == 0xc00000 || subnet == 0xc00002 || subnet == 0xc05863 || subnet == 0xc63364) return true;
+    if (a == 198 && (b == 18 || b == 19)) return true;
+    if ((ip_host_order >> 8) == 0xcb0071) return true; // TEST-NET-3
     if (a >= 224) return true;                          // multicast & reserved
     return false;
 }
 
 bool is_private_or_reserved_ipv6(const uint8_t addr[16]) {
-    bool all_zero = true;
-    for (int i = 0; i < 15; ++i) {
-        if (addr[i] != 0) { all_zero = false; break; }
-    }
-    if (all_zero && (addr[15] == 0 || addr[15] == 1)) return true; // :: and ::1
-    if ((addr[0] & 0xFEU) == 0xFCU) return true;                   // fc00::/7 unique local
-    if (addr[0] == 0xFEU && (addr[1] & 0xC0U) == 0x80U) return true; // fe80::/10 link-local
-    if (addr[0] == 0xFFU) return true;                             // ff00::/8 multicast
-    // IPv4-mapped IPv6 ::ffff:a.b.c.d
-    bool v4_mapped = true;
-    for (int i = 0; i < 10; ++i) if (addr[i] != 0) v4_mapped = false;
-    if (v4_mapped && addr[10] == 0xFF && addr[11] == 0xFF) {
-        uint32_t v4 = read_be32(addr + 12);
-        return is_private_or_reserved_ipv4(v4);
-    }
-    return false;
+    // Only native global unicast. Exclude transition mechanisms (including
+    // mapped/compatible IPv4, NAT64, Teredo and 6to4) and documentation space.
+    if ((addr[0] & 0xe0) != 0x20) return true;
+    if (addr[0] == 0x20 && addr[1] == 0x02) return true;
+    return addr[0] == 0x20 && addr[1] == 0x01 &&
+           ((addr[2] == 0 && addr[3] == 0) || (addr[2] == 0x0d && addr[3] == 0xb8));
 }
 
 } // namespace
@@ -335,46 +331,67 @@ Result<std::shared_ptr<const ImagePayload>> load_local_image_file(
     return validate_image_bytes(std::move(buf), {}, "auto", limits);
 }
 
-Result<void> validate_remote_image_url(std::string_view url) {
-    if (url.rfind("https://", 0) != 0) {
-        return Error::make(ErrorCode::Forbidden, "Only HTTPS remote image URLs are permitted (file:// and http:// are blocked)");
-    }
-    const std::string_view rest = url.substr(8);
-    const size_t slash = rest.find_first_of("/?#");
-    std::string authority(slash == std::string_view::npos ? rest : rest.substr(0, slash));
-    if (authority.empty() || authority.find('@') != std::string::npos) {
-        return Error::make(ErrorCode::Forbidden, "Invalid or credential-bearing image URL authority");
-    }
-    std::string host = authority;
-    if (!host.empty() && host.front() == '[') {
-        const size_t rb = host.find(']');
-        if (rb == std::string::npos) return Error::make(ErrorCode::InvalidArgument, "Malformed IPv6 host in URL");
-        host = host.substr(1, rb - 1);
-    } else if (auto colon = host.find(':'); colon != std::string::npos) {
-        host = host.substr(0, colon);
-    }
-    const std::string lower_host = to_lower_ascii(host);
-    if (lower_host.empty() || lower_host == "localhost" || lower_host.ends_with(".local") ||
-        lower_host.ends_with(".internal") || lower_host == "metadata.google.internal") {
-        return Error::make(ErrorCode::Forbidden, "SSRF protection blocked loopback or internal hostname: " + host);
-    }
-
-    // Direct numeric IP literal check
-    struct in_addr v4{};
-    struct in6_addr v6{};
-    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
-        if (is_private_or_reserved_ipv4(ntohl(v4.s_addr))) {
-            return Error::make(ErrorCode::Forbidden, "SSRF protection blocked private/reserved IPv4 address: " + host);
+Result<detail::RemoteHost> detail::parse_remote_host(std::string_view authority, uint16_t default_port) {
+    const auto invalid = Error::make(ErrorCode::Forbidden, "Invalid remote URL authority");
+    std::string_view host = authority;
+    std::string_view suffix;
+    if (authority.starts_with('[')) {
+        auto end = authority.find(']');
+        if (end == authority.npos) return invalid;
+        host = authority.substr(1, end - 1);
+        suffix = authority.substr(end + 1);
+        in6_addr v6{};
+        if (host.find('\0') != host.npos || inet_pton(AF_INET6, std::string(host).c_str(), &v6) != 1) return invalid;
+    } else {
+        const auto colon = authority.find(':');
+        if (colon != authority.npos) {
+            host = authority.substr(0, colon);
+            suffix = authority.substr(colon);
         }
-        return Result<void>::success();
+        if (host.ends_with('.')) host.remove_suffix(1);
+        if (host.empty() || host.size() > 253 || host.starts_with('.') || host.ends_with('.') ||
+            host.find("..") != host.npos ||
+            host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") != host.npos) {
+            return invalid;
+        }
+    }
+    if (!suffix.empty()) {
+        if (suffix.front() != ':') return invalid;
+        auto end = suffix.data() + suffix.size();
+        auto [ptr, ec] = std::from_chars(suffix.data() + 1, end, default_port);
+        if (ec != std::errc{} || ptr != end || default_port == 0) return invalid;
+    }
+    return RemoteHost{to_lower_ascii(std::string(host)), default_port};
+}
+
+bool detail::is_public_host(const std::string& host) {
+    in_addr v4{};
+    in6_addr v6{};
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        // Some platforms parse leading zeroes as decimal here but octal in DNS.
+        char canonical[INET_ADDRSTRLEN]{};
+        return inet_ntop(AF_INET, &v4, canonical, sizeof(canonical)) && host == canonical &&
+               !is_private_or_reserved_ipv4(ntohl(v4.s_addr));
     }
     if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
-        if (is_private_or_reserved_ipv6(reinterpret_cast<const uint8_t*>(&v6))) {
-            return Error::make(ErrorCode::Forbidden, "SSRF protection blocked private/reserved IPv6 address: " + host);
-        }
-        return Result<void>::success();
+        return !is_private_or_reserved_ipv6(reinterpret_cast<const uint8_t*>(&v6));
     }
+    // A numeric final label can be interpreted as a legacy IP by getaddrinfo.
+    const auto last = std::string_view(host).substr(host.rfind('.') + 1);
+    return !last.empty() && last.find_first_not_of("0123456789") != last.npos &&
+           !last.starts_with("0x") && last != "localhost" && last != "local" && last != "internal";
+}
 
+Result<void> validate_remote_image_url(std::string_view url) {
+    if (!url.starts_with("https://")) {
+        return Error::make(ErrorCode::Forbidden, "Only HTTPS remote image URLs are permitted");
+    }
+    const auto rest = url.substr(8);
+    auto host = detail::parse_remote_host(rest.substr(0, rest.find_first_of("/?#")), 443);
+    if (!host.ok()) return host.error();
+    if (!detail::is_public_host(host.value().name)) {
+        return Error::make(ErrorCode::Forbidden, "Blocked nonpublic remote image host");
+    }
     return Result<void>::success();
 }
 

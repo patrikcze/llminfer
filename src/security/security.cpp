@@ -36,7 +36,11 @@ bool is_loopback_host(std::string_view host) noexcept {
     if (host.empty() || host.size() >= sizeof(literal) || host.find('\0') != host.npos) return false;
     host.copy(literal, host.size());
     in_addr v4{};
-    if (inet_pton(AF_INET, literal, &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
+    if (inet_pton(AF_INET, literal, &v4) == 1) {
+        char canonical[INET_ADDRSTRLEN]{};
+        return inet_ntop(AF_INET, &v4, canonical, sizeof(canonical)) && host == canonical &&
+               (ntohl(v4.s_addr) >> 24) == 127;
+    }
     in6_addr v6{};
     return inet_pton(AF_INET6, literal, &v6) == 1 &&
            (IN6_IS_ADDR_LOOPBACK(&v6) || (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127));

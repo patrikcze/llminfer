@@ -1,4 +1,5 @@
 #include "core/sha256.hpp"
+#include "core/remote_host.hpp"
 #include "llminfer/model_downloader.hpp"
 
 #include <httplib.h>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <random>
 #include <set>
 #include <map>
@@ -41,6 +43,7 @@ namespace {
 struct ParsedUrl {
     std::string scheme; // "https" or "http"
     std::string host;
+    std::string address;
     int port = 0;
     std::string host_port; // "scheme://host[:port]"
     std::string path;
@@ -54,42 +57,8 @@ bool is_valid_sha256_hex(const std::string& s) {
     return true;
 }
 
-bool is_private_or_reserved_ipv4(uint32_t ip_host_order) {
-    const uint8_t a = static_cast<uint8_t>((ip_host_order >> 24) & 0xFFu);
-    const uint8_t b = static_cast<uint8_t>((ip_host_order >> 16) & 0xFFu);
-    if (a == 0 || a == 10 || a == 127) return true;                    // 0.0.0.0/8, 10/8, 127/8
-    if (a == 100 && (b >= 64 && b <= 127)) return true;                // 100.64.0.0/10 CGNAT
-    if (a == 169 && b == 254) return true;                             // 169.254.0.0/16 link-local / IMDS
-    if (a == 172 && (b >= 16 && b <= 31)) return true;                 // 172.16.0.0/12
-    if (a == 192 && b == 168) return true;                             // 192.168.0.0/16
-    if (a >= 224) return true;                                         // multicast / reserved
-    return false;
-}
-
-bool is_private_or_reserved_ipv6(const uint8_t addr[16]) {
-    bool all_zero = true;
-    for (int i = 0; i < 15; ++i) {
-        if (addr[i] != 0) { all_zero = false; break; }
-    }
-    if (all_zero && (addr[15] == 0 || addr[15] == 1)) return true;     // :: and ::1
-    if ((addr[0] & 0xFEu) == 0xFCu) return true;                       // fc00::/7 ULA
-    if (addr[0] == 0xFEu && (addr[1] & 0xC0u) == 0x80u) return true;   // fe80::/10 link-local
-    if (addr[0] == 0xFFu) return true;                                 // ff00::/8 multicast
-    // IPv4-mapped IPv6 ::ffff:a.b.c.d
-    bool v4_mapped = true;
-    for (int i = 0; i < 10; ++i) if (addr[i] != 0) v4_mapped = false;
-    if (v4_mapped && addr[10] == 0xFFu && addr[11] == 0xFFu) {
-        const uint32_t v4 = (static_cast<uint32_t>(addr[12]) << 24) |
-                            (static_cast<uint32_t>(addr[13]) << 16) |
-                            (static_cast<uint32_t>(addr[14]) << 8) |
-                            static_cast<uint32_t>(addr[15]);
-        return is_private_or_reserved_ipv4(v4);
-    }
-    return false;
-}
-
-// Resolves host via DNS and rejects any private, loopback, link-local, metadata, or reserved IP.
-Result<void> validate_resolved_host_not_private(const std::string& host) {
+// Validate every answer and pin one numeric destination for this hop.
+Result<std::string> resolve_public_address(const std::string& host) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -100,28 +69,18 @@ Result<void> validate_resolved_host_not_private(const std::string& host) {
     }
     struct AddrFree { addrinfo* p; ~AddrFree() { if (p) freeaddrinfo(p); } } guard{res};
 
-    bool saw_any = false;
-    for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
-        if (cur->ai_family == AF_INET) {
-            saw_any = true;
-            const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
-            if (is_private_or_reserved_ipv4(ntohl(sin->sin_addr.s_addr))) {
-                return Error::make(ErrorCode::Forbidden,
-                                   "DNS resolution for '" + host + "' points to a private/loopback/reserved IPv4 address");
-            }
-        } else if (cur->ai_family == AF_INET6) {
-            saw_any = true;
-            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
-            if (is_private_or_reserved_ipv6(reinterpret_cast<const uint8_t*>(&sin6->sin6_addr))) {
-                return Error::make(ErrorCode::Forbidden,
-                                   "DNS resolution for '" + host + "' points to a private/loopback/reserved IPv6 address");
-            }
+    std::string address;
+    for (auto* cur = res; cur; cur = cur->ai_next) {
+        if (cur->ai_family != AF_INET && cur->ai_family != AF_INET6) continue;
+        char ip[NI_MAXHOST]{};
+        if (getnameinfo(cur->ai_addr, static_cast<int>(cur->ai_addrlen), ip, sizeof(ip),
+                        nullptr, 0, NI_NUMERICHOST) != 0 || !detail::is_public_host(ip)) {
+            return Error::make(ErrorCode::Forbidden, "DNS returned a nonpublic download address");
         }
+        if (address.empty() || cur->ai_family == AF_INET) address = ip;
     }
-    if (!saw_any) {
-        return Error::make(ErrorCode::InternalError, "DNS resolution returned no usable addresses for: " + host);
-    }
-    return Result<void>::success();
+    if (address.empty()) return Error::make(ErrorCode::InternalError, "No usable download address");
+    return address;
 }
 
 // Verifies no component along the relative path from root to target is a symbolic link.
@@ -159,57 +118,33 @@ Result<ParsedUrl> parse_http_url(const std::string& url, bool allow_insecure_loo
         return Error::make(ErrorCode::InvalidArgument, "Unsupported URL scheme (HTTPS required): " + url);
     }
 
-    const size_t slash = url.find('/', pos);
-    std::string authority = (slash == std::string::npos) ? url.substr(pos) : url.substr(pos, slash - pos);
-    out.path = (slash == std::string::npos) ? "/" : url.substr(slash);
-    if (authority.empty() || authority.find('@') != std::string::npos) {
-        return Error::make(ErrorCode::InvalidArgument, "Invalid URL authority: " + url);
-    }
-
-    std::string host = authority;
-    int port = (out.scheme == "https") ? 443 : 80;
-    if (!authority.empty() && authority.front() == '[') {
-        const size_t rb = authority.find(']');
-        if (rb == std::string::npos) {
-            return Error::make(ErrorCode::InvalidArgument, "Malformed IPv6 host in URL");
-        }
-        host = authority.substr(1, rb - 1);
-        if (rb + 1 < authority.size() && authority[rb + 1] == ':') {
-            port = std::atoi(authority.substr(rb + 2).c_str());
-        }
-    } else if (const size_t colon = authority.rfind(':'); colon != std::string::npos) {
-        host = authority.substr(0, colon);
-        port = std::atoi(authority.substr(colon + 1).c_str());
-    }
-    if (port < 1 || port > 65535) {
-        return Error::make(ErrorCode::InvalidArgument, "Invalid TCP port in URL: " + url);
-    }
-
-    std::string lower_host = host;
-    std::transform(lower_host.begin(), lower_host.end(), lower_host.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool is_loopback = (lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "::1");
-
-    if (out.scheme == "http") {
-        if (!allow_insecure_loopback || !is_loopback) {
-            return Error::make(ErrorCode::Forbidden,
-                               "Plaintext HTTP downloads are forbidden (HTTPS required): " + url);
-        }
+    if (std::any_of(url.begin(), url.end(), [](unsigned char ch) {
+            return ch < 0x20 || ch == 0x7f || ch == '\\';
+        })) return Error::make(ErrorCode::InvalidArgument, "Invalid URL characters");
+    auto end = url.find_first_of("/?#", pos);
+    auto authority = detail::parse_remote_host(url.substr(pos, end - pos), out.scheme == "https" ? 443 : 80);
+    if (!authority.ok()) return authority.error();
+    out.host = authority.value().name;
+    out.port = authority.value().port;
+    out.path = end == url.npos ? "/" : url.substr(end);
+    out.path = out.path.substr(0, out.path.find('#'));
+    if (!out.path.starts_with('/')) out.path.insert(0, "/");
+    const bool loopback = out.host == "127.0.0.1" || out.host == "localhost" || out.host == "::1";
+    if (loopback && allow_insecure_loopback) {
+        out.address = out.host == "localhost" ? "127.0.0.1" : out.host;
     } else {
-        if (!is_loopback) {
-            auto ssrf = validate_remote_image_url(url);
-            if (!ssrf.ok()) return ssrf.error();
-            auto dns_ok = validate_resolved_host_not_private(lower_host);
-            if (!dns_ok.ok()) return dns_ok.error();
-        } else if (!allow_insecure_loopback) {
-            return Error::make(ErrorCode::Forbidden,
-                               "Loopback download targets are blocked by SSRF policy: " + url);
+        if (out.scheme != "https" || !detail::is_public_host(out.host)) {
+            return Error::make(ErrorCode::Forbidden, "Model downloads require a public HTTPS destination");
         }
+        auto address = resolve_public_address(out.host);
+        if (!address.ok()) return address.error();
+        out.address = address.value();
     }
-
-    out.host = lower_host;
-    out.port = port;
-    out.host_port = out.scheme + "://" + authority;
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+    if (out.scheme == "https") return Error::make(ErrorCode::UnsupportedFeature, "HTTPS requires TLS support");
+#endif
+    const auto host = out.host.find(':') == out.host.npos ? out.host : "[" + out.host + "]";
+    out.host_port = out.scheme + "://" + host + ":" + std::to_string(out.port);
     return out;
 }
 
@@ -277,6 +212,8 @@ Result<std::string> http_get_json_body(
         }
 
         httplib::Client cli(u.host_port);
+        // Preserve the hostname for Host, TLS SNI and certificate validation.
+        cli.set_direct_hostname_addr_map({{u.host, u.address}});
         cli.set_connection_timeout(std::min<uint32_t>(timeout_seconds, 30), 0);
         cli.set_read_timeout(timeout_seconds, 0);
         cli.set_follow_location(false);
@@ -289,6 +226,7 @@ Result<std::string> http_get_json_body(
             hdrs.emplace("Authorization", "Bearer " + auth_token);
         }
 
+        cli.set_payload_max_length(4U * 1024U * 1024U);
         auto res = cli.Get(u.path, hdrs);
         if (!res) {
             return Error::make(ErrorCode::InternalError,
@@ -321,6 +259,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
     const std::string& auth_token,
     bool allow_insecure_loopback,
     uint32_t timeout_seconds,
+    uint64_t limit,
     const CancelToken& cancel,
     const std::function<void(uint64_t, uint64_t)>& progress_cb) {
     std::string current_url = initial_url;
@@ -342,6 +281,8 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
         }
 
         httplib::Client cli(u.host_port);
+        // Preserve the hostname for Host, TLS SNI and certificate validation.
+        cli.set_direct_hostname_addr_map({{u.host, u.address}});
         cli.set_connection_timeout(std::min<uint32_t>(timeout_seconds, 30), 0);
         cli.set_read_timeout(timeout_seconds, 0);
         cli.set_follow_location(false);
@@ -366,6 +307,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
         uint64_t content_length = 0;
         int status_code = 0;
         std::string redirect_location;
+        bool too_large = false;
         bool write_error = false;
         bool cancelled = false;
 
@@ -376,18 +318,23 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
                 status_code = response.status;
                 if (status_code >= 300 && status_code < 400 && response.has_header("Location")) {
                     redirect_location = response.get_header_value("Location");
-                    return true;
+                    return false; // do not consume redirect bodies
                 }
                 if (response.has_header("Content-Length")) {
                     content_length = static_cast<uint64_t>(std::strtoull(
                         response.get_header_value("Content-Length").c_str(), nullptr, 10));
                 }
-                return status_code >= 200 && status_code < 300;
+                too_large = content_length > limit;
+                return !too_large && status_code >= 200 && status_code < 300;
             },
             [&](const char* data, size_t data_length) -> bool {
                 if (status_code >= 300 && status_code < 400) return true;
                 if (cancel.is_cancelled()) {
                     cancelled = true;
+                    return false;
+                }
+                if (data_length > limit - total_written) {
+                    too_large = true;
                     return false;
                 }
                 ofs.write(data, static_cast<std::streamsize>(data_length));
@@ -404,6 +351,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
             });
 
         ofs.close();
+        if (too_large) return Error::make(ErrorCode::PayloadTooLarge, "Download exceeds its byte limit");
 
         if (status_code >= 300 && status_code < 400 && !redirect_location.empty()) {
             std::error_code ec;
@@ -420,7 +368,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
             fs::remove(dest_file, ec);
             return Error::make(ErrorCode::Cancelled, "Model download cancelled");
         }
-        if (write_error) {
+        if (write_error || !ofs) {
             std::error_code ec;
             fs::remove(dest_file, ec);
             return Error::make(ErrorCode::InternalError, "Disk write error while downloading model");
@@ -515,7 +463,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         std::string url;
         std::string expected_sha256;
         std::string verification_source;
-        uint64_t expected_size = 0;
+        std::optional<uint64_t> expected_size;
     };
 
     std::string repo_id;
@@ -696,7 +644,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                 auto it = planned.find(rec.filename);
                 if (it == planned.end()) return false;
                 const auto& item = *it->second;
-                return (!item.expected_size || rec.size_bytes == item.expected_size) &&
+                return (!item.expected_size || rec.size_bytes == *item.expected_size) &&
                        (item.expected_sha256.empty() || item.expected_sha256 == rec.sha256);
             })) {
             PullResult out;
@@ -719,10 +667,11 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
     // Checked arithmetic for total expected download size & disk space pre-check
     uint64_t total_expected_bytes = 0;
     for (const auto& item : plan) {
-        if (item.expected_size > UINT64_MAX - total_expected_bytes) {
-            return Error::make(ErrorCode::InvalidArgument, "Total expected model download size overflow");
+        if (!item.expected_size) continue;
+        if (*item.expected_size > opts.max_download_bytes - total_expected_bytes) {
+            return Error::make(ErrorCode::PayloadTooLarge, "Model exceeds the download byte limit");
         }
-        total_expected_bytes += item.expected_size;
+        total_expected_bytes += *item.expected_size;
     }
     const uint64_t headroom = 64ULL * 1024ULL * 1024ULL;
     const auto sp = fs::space(dest_root, ec);
@@ -756,6 +705,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
 
     std::vector<PulledFileRecord> staged_records;
     staged_records.reserve(plan.size());
+    uint64_t remaining = opts.max_download_bytes;
 
     for (size_t idx = 0; idx < plan.size(); ++idx) {
         const auto& item = plan[idx];
@@ -766,6 +716,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             opts.auth_token,
             opts.allow_insecure_loopback,
             opts.timeout_seconds,
+            std::min(remaining, item.expected_size.value_or(remaining)),
             opts.cancel,
             [&](uint64_t done, uint64_t total) {
                 if (on_progress) {
@@ -777,11 +728,12 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         const uint64_t actual_size = dl_res.value().first;
         const std::string actual_sha = dl_res.value().second;
 
-        if (item.expected_size > 0 && actual_size != item.expected_size) {
+        remaining -= actual_size;
+        if (item.expected_size && actual_size != *item.expected_size) {
             return Error::make(
                 ErrorCode::ModelInvalid,
                 "File size mismatch for '" + item.filename + "': expected " +
-                    std::to_string(item.expected_size) + " bytes, got " + std::to_string(actual_size));
+                    std::to_string(*item.expected_size) + " bytes, got " + std::to_string(actual_size));
         }
         if (!item.expected_sha256.empty() && actual_sha != item.expected_sha256) {
             return Error::make(
