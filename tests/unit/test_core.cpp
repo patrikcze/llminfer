@@ -550,3 +550,23 @@ TEST_CASE("Memory estimates saturate for extreme metadata", "[audit][hardware]")
     CHECK(estimate.kv_cache_bytes == UINT64_MAX);
     CHECK(estimate.compute_buffer_bytes == UINT64_MAX);
 }
+
+TEST_CASE("Cancellation racing with admission never stalls a full scheduler", "[scheduler]") {
+    RequestScheduler scheduler(1, 1);
+    CancelToken outer;
+    auto result = scheduler.execute("outer", outer, std::chrono::seconds(5), [&](double) {
+        for (int i = 0; i < 100; ++i) {
+            CancelToken token;
+            if (i == 0) token.cancel();
+            std::jthread cancel([token] { token.cancel(); });
+            auto queued = scheduler.execute("inner", token, std::chrono::seconds(1), [](double) {
+                return Result<void>::success();
+            });
+            REQUIRE_FALSE(queued.ok());
+            REQUIRE(queued.error().code == ErrorCode::Cancelled);
+        }
+        return Result<void>::success();
+    });
+    REQUIRE(result.ok());
+    CHECK(scheduler.stats().queued_requests == 0);
+}

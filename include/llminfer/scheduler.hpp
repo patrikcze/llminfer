@@ -71,7 +71,7 @@ private:
     uint32_t effective_max_parallel_ = 1;
     uint32_t max_queue_;
     mutable std::mutex mu_;
-    std::condition_variable cv_;
+    std::condition_variable_any cv_;
     std::condition_variable cv_idle_;
     uint32_t active_ = 0;
     uint32_t queued_ = 0;

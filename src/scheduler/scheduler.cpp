@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <random>
 #include <sstream>
+#include <stop_token>
 
 namespace llminfer {
 
@@ -130,28 +131,19 @@ Result<void> RequestScheduler::execute(
             }
             ++queued_;
 
-            // Register immediate wakeup on CancelToken so queued cancellation never stalls!
-            const uint64_t listener_id = cancel.add_listener([this]() {
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                }
-                cv_.notify_all();
-            });
+            // add_listener can call back inline. Signal only an independent stop
+            // state, so even a late callback cannot touch the scheduler or mu_.
+            std::stop_source stop;
+            const auto listener_id = cancel.add_listener([stop]() mutable { stop.request_stop(); });
             struct ListenerGuard {
                 const CancelToken& tok;
                 uint64_t id;
                 ~ListenerGuard() { tok.remove_listener(id); }
             } listener_guard{cancel, listener_id};
 
-            bool timed_out = false;
-            while (active_ >= effective_max_parallel_ && !shutting_down_ && !cancel.is_cancelled()) {
-                if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
-                    if (active_ >= effective_max_parallel_) {
-                        timed_out = true;
-                    }
-                    break;
-                }
-            }
+            const bool timed_out = !cv_.wait_until(lock, stop.get_token(), deadline, [&] {
+                return active_ < effective_max_parallel_ || shutting_down_ || cancel.is_cancelled();
+            });
             --queued_;
 
             if (queued_ == 0 && active_ == 0) {
