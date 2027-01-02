@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates a CycloneDX 1.5 JSON SBOM from dependencies/deps.lock.json."""
+"""Generates a CycloneDX 1.5 JSON SBOM from the C++ and Swift dependency locks."""
 
 import argparse
 import datetime
@@ -16,20 +16,38 @@ def default_version() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate CycloneDX SBOM for llminfer")
     parser.add_argument("--lockfile", default="dependencies/deps.lock.json")
+    parser.add_argument("--swift-lockfile", default="workers/mlx/Package.resolved")
     parser.add_argument("--version", default=default_version())
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
 
     out_path = args.output or f"dist/llminfer-{args.version}-sbom.cdx.json"
     lock = json.loads(Path(args.lockfile).read_text(encoding="utf-8"))
+    swift = json.loads(Path(args.swift_lockfile).read_text(encoding="utf-8"))
+    dependencies = {dep["name"]: dep for dep in lock["dependencies"]}
+    for pin in swift["pins"]:
+        name = pin["identity"]
+        state = pin["state"]
+        if name in dependencies:
+            dep = dependencies[name]
+            if dep["commit"] != state["revision"] or dep["version"] != state["version"]:
+                raise ValueError(f"Swift and project dependency locks disagree for {name}")
+            continue
+        dependencies[name] = {
+            "name": name,
+            "repository": pin["location"],
+            "version": state["version"],
+            "commit": state["revision"],
+            "purpose": "Transitive MLX worker dependency",
+        }
+
     components = []
-    for dep in lock.get("dependencies", []):
+    for dep in dependencies.values():
         comp = {
             "type": "library",
             "name": dep["name"],
             "version": dep["version"],
             "description": dep.get("purpose", ""),
-            "licenses": [{"license": {"id": dep["license"]}}],
             "externalReferences": [
                 {"type": "vcs", "url": dep["repository"]}
             ],
@@ -37,6 +55,8 @@ def main() -> int:
                 {"name": "llminfer:pinned_commit", "value": dep["commit"]}
             ],
         }
+        if "license" in dep:
+            comp["licenses"] = [{"license": {"id": dep["license"]}}]
         components.append(comp)
 
     sbom = {
