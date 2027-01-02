@@ -114,7 +114,7 @@ build-macos-gguf: check-tools ## Build single-file macOS ARM64 app (GGUF + Metal
 
 build-mlx-worker: ## Build & stage the native Apple Silicon Swift MLX worker + Metal shaders
 	@echo "==> [2/3] Building native Swift MLX worker + Metal shaders..."
-	cd workers/mlx && xcodebuild -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build
+	cd workers/mlx && xcodebuild -onlyUsePackageVersionsFromResolvedFile -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build
 	mkdir -p build/macos-arm64-mlx-release
 	cp -R workers/mlx/.build/xcode/Build/Products/Release/llminfer-mlx-worker \
 	      workers/mlx/.build/xcode/Build/Products/Release/*.bundle \

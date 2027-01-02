@@ -167,7 +167,7 @@ jobs:
 
       - name: Select latest installed Xcode and install build tools
         run: |
-          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          LATEST_XCODE=$(find /Applications -maxdepth 1 -name 'Xcode*.app' -type d | sort -V | tail -n 1 || true)
           if [ -n "$LATEST_XCODE" ]; then
             sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
           fi
@@ -183,7 +183,7 @@ jobs:
       - name: Verify Self-Contained Linking (Zero Non-System Dylibs)
         run: |
           otool -L build/macos-arm64-mlx-release/llminfer
-          if otool -L build/macos-arm64-mlx-release/llminfer | grep -qE '/opt/homebrew|/usr/local'; then
+          if grep -qE '/opt/homebrew|/usr/local' <<< "$(otool -L build/macos-arm64-mlx-release/llminfer)"; then
             echo "ERROR: non-system dylib dependency found!" >&2
             exit 1
           fi
@@ -191,7 +191,7 @@ jobs:
       - name: Build Native Swift MLX Worker
         run: |
           cd workers/mlx
-          xcodebuild -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build
+          xcodebuild -onlyUsePackageVersionsFromResolvedFile -scheme llminfer-mlx-worker -configuration Release -destination 'platform=macOS' -derivedDataPath .build/xcode build
           cp -R .build/xcode/Build/Products/Release/llminfer-mlx-worker .build/xcode/Build/Products/Release/*.bundle ../../build/macos-arm64-mlx-release/
 
       - name: Run Unit & Integration Tests
