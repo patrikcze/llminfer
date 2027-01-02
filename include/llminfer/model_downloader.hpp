@@ -32,6 +32,8 @@ struct PullOptions {
     bool allow_insecure_loopback = false; // ONLY for local loopback test servers
     uint32_t timeout_seconds = 300;
     CancelToken cancel;
+    uint64_t max_download_bytes = 100ULL << 30; // aggregate limit per pull, 100 GiB
+    bool trust_upstream_lfs = false; // allow HF LFS digests in strict mode
 };
 
 struct PullProgress {

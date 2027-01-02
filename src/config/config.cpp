@@ -434,10 +434,18 @@ Result<AppConfig> load_config_file(const std::string& path) {
         });
         if (!r.ok()) return r.error();
 
-        if (auto v = (*tbl)["authentication"].value<std::string>()) cfg.security.authentication = *v;
+        if (auto v = (*tbl)["authentication"].value<std::string>()) {
+            cfg.security.authentication = to_lower(*v);
+        } else if (tbl->contains("authentication")) {
+            return Error::make(ErrorCode::InvalidConfig, "security.authentication must be a string");
+        }
         if (auto v = (*tbl)["api_key_file"].value<std::string>()) cfg.security.api_key_file = *v;
         if (auto v = (*tbl)["api_key_env"].value<std::string>()) cfg.security.api_key_env = *v;
-        if (auto v = (*tbl)["allow_model_path_in_api"].value<bool>()) cfg.security.allow_model_path_in_api = *v;
+        // Older configs explicitly disabled paths. Accept that safe setting only.
+        if (tbl->contains("allow_model_path_in_api") &&
+            (*tbl)["allow_model_path_in_api"].value<bool>().value_or(true)) {
+            return Error::make(ErrorCode::InvalidConfig, "API model paths cannot be enabled");
+        }
     }
 
     if (auto* tbl = root["tls"].as_table()) {
@@ -563,6 +571,13 @@ Result<void> validate_sampling_params(const SamplingParams& sp) {
     return Result<void>::success();
 }
 
+Result<AuthMode> parse_auth_mode(const std::string& value) {
+    const auto mode = to_lower(value);
+    if (mode == "required") return AuthMode::Required;
+    if (mode == "none") return AuthMode::None;
+    return Error::make(ErrorCode::InvalidConfig, "security.authentication must be 'required' or 'none'");
+}
+
 Result<void> validate_config(const AppConfig& cfg) {
     auto sp = validate_sampling_params(cfg.sampling);
     if (!sp.ok()) return sp;
@@ -572,11 +587,8 @@ Result<void> validate_config(const AppConfig& cfg) {
                            "model.microbatch_size (" + std::to_string(cfg.model.microbatch_size) +
                            ") cannot exceed model.batch_size (" + std::to_string(cfg.model.batch_size) + ")");
     }
-    const auto auth = to_lower(cfg.security.authentication);
-    if (auth != "required" && auth != "none") {
-        return Error::make(ErrorCode::InvalidConfig,
-                           "security.authentication must be 'required' or 'none'");
-    }
+    auto auth = parse_auth_mode(cfg.security.authentication);
+    if (!auth.ok()) return auth.error();
     if (cfg.tls.min_version != "1.2" && cfg.tls.min_version != "1.3") {
         return Error::make(ErrorCode::InvalidConfig,
                            "tls.min_version must be '1.2' or '1.3'");

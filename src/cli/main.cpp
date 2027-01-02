@@ -20,8 +20,8 @@
 #include "llminfer/model_manager.hpp"
 #include "llminfer/runtime.hpp"
 #include "llminfer/security.hpp"
-#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
 #include "llminfer/model_downloader.hpp"
+#if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
 #include "llminfer/server.hpp"
 #endif
 #include "llminfer/utf8.hpp"
@@ -255,7 +255,7 @@ int cmd_devices(const AppConfig& cfg, bool json_out, bool probe_mlx) {
     InferenceRuntime rt(cfg);
     auto r = rt.initialize(probe_mlx);
     if (!r.ok()) {
-        std::cerr << "Error initializing runtime: " << r.error().format() << "\n";
+        std::cerr << "Error initializing runtime: " << sanitize_for_terminal(r.error().format()) << "\n";
         return 1;
     }
     const auto hw = rt.hardware_info();
@@ -316,7 +316,7 @@ int cmd_doctor(const AppConfig& cfg, bool json_out, bool probe_mlx) {
     InferenceRuntime rt(cfg);
     auto r = rt.initialize(probe_mlx);
     if (!r.ok()) {
-        std::cerr << "Error: " << r.error().format() << "\n";
+        std::cerr << "Error: " << sanitize_for_terminal(r.error().format()) << "\n";
         return 1;
     }
     const auto hw = rt.hardware_info();
@@ -404,13 +404,13 @@ int cmd_models_list(const AppConfig& cfg, bool json_out) {
                   << std::setw(10) << "SOURCE"
                   << "PATH\n";
         for (const auto& m : models) {
-            std::string label = m.id;
-            if (label.size() > 40) label = label.substr(0, 37) + "...";
+            std::string label = sanitize_for_terminal(m.id);
+            if (label.size() > 40) label = label.substr(0, streamable_utf8_prefix(label, label.size() - 37 + 1)) + "...";
             std::cout << std::left << std::setw(42) << label
                       << std::setw(8) << model_format_name(m.format)
                       << std::setw(12) << format_bytes(m.size_bytes)
-                      << std::setw(10) << m.source
-                      << m.path << "\n";
+                      << std::setw(10) << sanitize_for_terminal(m.source)
+                      << sanitize_for_terminal(m.path) << "\n";
         }
     }
     return 0;
@@ -422,7 +422,7 @@ int cmd_models_inspect(const AppConfig& cfg, const std::string& target, bool jso
     mm.set_aliases(cfg.runtime.model_aliases);
     auto res = mm.inspect(target, true);
     if (!res.ok()) {
-        std::cerr << "Error inspecting model: " << res.error().format() << "\n";
+        std::cerr << "Error inspecting model: " << sanitize_for_terminal(res.error().format()) << "\n";
         return 1;
     }
     const auto& m = res.value();
@@ -449,12 +449,12 @@ int cmd_models_inspect(const AppConfig& cfg, const std::string& target, bool jso
         std::cout << j.dump(2) << "\n";
     } else {
         std::cout << "Model Inspection:\n"
-                  << "  ID:              " << m.id << "\n"
+                  << "  ID:              " << sanitize_for_terminal(m.id) << "\n"
                   << "  Format:          " << model_format_name(m.format)
                   << (m.is_sharded ? (" (" + std::to_string(m.shard_count) + " shards verified)") : "") << "\n"
-                  << "  Path:            " << m.path << "\n"
-                  << "  Architecture:    " << (m.architecture.empty() ? "unknown" : m.architecture) << "\n"
-                  << "  Quantization:    " << m.quantization << "\n"
+                  << "  Path:            " << sanitize_for_terminal(m.path) << "\n"
+                  << "  Architecture:    " << (m.architecture.empty() ? "unknown" : sanitize_for_terminal(m.architecture)) << "\n"
+                  << "  Quantization:    " << sanitize_for_terminal(m.quantization) << "\n"
                   << "  Parameters:      " << m.parameter_count << "\n"
                   << "  Weight Size:     " << format_bytes(m.file_size_bytes) << "\n"
                   << "  Context Limit:   " << m.context_length << " tokens (declared by model)\n"
@@ -463,11 +463,11 @@ int cmd_models_inspect(const AppConfig& cfg, const std::string& target, bool jso
                   << "  Embedding Dim:   " << m.embedding_length << "\n"
                   << "  Vocab Size:      " << m.vocab_size << "\n"
                   << "  Chat Template:   " << (m.has_chat_template ? "embedded" : "none")
-                  << " (family: " << ChatTemplateEngine::detect_template_family(m) << ")\n"
+                  << " (family: " << sanitize_for_terminal(ChatTemplateEngine::detect_template_family(m)) << ")\n"
                   << "  Est. Memory:     " << format_bytes(est.total_bytes)
                   << " (weights " << format_bytes(est.weights_bytes)
                   << " + KV " << format_bytes(est.kv_cache_bytes)
-                  << " + scratch/overhead " << format_bytes(est.compute_buffer_bytes + est.runtime_overhead_bytes)
+                  << " + scratch/overhead " << format_bytes(est.compute_buffer_bytes) << " + " << format_bytes(est.runtime_overhead_bytes)
                   << ") [estimate]\n";
     }
     return 0;
@@ -499,7 +499,7 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
     InferenceRuntime rt(cfg);
     auto lr = rt.load_model(cfg.model.path, cfg.to_load_options(), true);
     if (!lr.ok()) {
-        std::cerr << "Error loading model: " << lr.error().format() << "\n";
+        std::cerr << "Error loading model: " << sanitize_for_terminal(lr.error().format()) << "\n";
         return 1;
     }
 
@@ -526,7 +526,7 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
             for (const auto& img_path : o.image_files) {
                 auto img_res = load_local_image_file(img_path);
                 if (!img_res.ok()) {
-                    std::cerr << "Error loading image '" << img_path << "': " << img_res.error().format() << "\n";
+                    std::cerr << "Error loading image '" << img_path << "': " << sanitize_for_terminal(img_res.error().format()) << "\n";
                     return 2;
                 }
                 ContentBlock ib;
@@ -604,7 +604,7 @@ int cmd_run(const AppConfig& cfg, const CommonCliOpts& o, const std::string& pro
             std::cerr << "\n[Interrupted]\n";
             return res.error().cli_exit_code();
         }
-        std::cerr << "Error: " << res.error().format() << "\n";
+        std::cerr << "Error: " << sanitize_for_terminal(res.error().format()) << "\n";
         return res.error().cli_exit_code();
     }
 
@@ -655,7 +655,7 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
     InferenceRuntime rt(cfg);
     auto lr = rt.load_model(cfg.model.path, cfg.to_load_options(), true);
     if (!lr.ok()) {
-        std::cerr << "Error loading model: " << lr.error().format() << "\n";
+        std::cerr << "Error loading model: " << sanitize_for_terminal(lr.error().format()) << "\n";
         return 1;
     }
 
@@ -666,8 +666,8 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
         device_label = hw.gpu_devices.front().backend + " (" + hw.gpu_devices.front().name + ")";
     }
 
-    std::cout << "\nModel:   " << st.active_model_alias << "\n"
-              << "Backend: " << st.active_backend << "\n"
+    std::cout << "\nModel:   " << sanitize_for_terminal(st.active_model_alias) << "\n"
+              << "Backend: " << sanitize_for_terminal(st.active_backend) << "\n"
               << "Device:  " << device_label << "\n"
               << "Context: " << st.context_capacity << " tokens\n"
               << "Status:  Ready (loaded in " << std::fixed << std::setprecision(1) << st.model_load_ms << " ms)\n"
@@ -771,14 +771,13 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
             for (const auto& m : history) {
                 arr.push_back({{"role", role_name(m.role)}, {"content", m.content}});
             }
-            std::ofstream ofs(path);
-            if (!ofs.is_open()) {
-                std::cerr << "Error: cannot open file for writing: " << path << "\n";
+            const auto payload = nlohmann::json{{"model", st.active_model_alias}, {"messages", arr}}.dump(2) + "\n";
+            auto saved = save_private_file(path, payload);
+            if (!saved.ok()) {
+                std::cerr << "Error: " << saved.error().format() << ": " << sanitize_for_terminal(path) << "\n";
             } else {
-                ofs << nlohmann::json({{"model", st.active_model_alias}, {"messages", arr}}).dump(2) << "\n";
-                ofs.close();
-                set_owner_only_permissions(path);
-                std::cout << "[Saved conversation (" << history.size() << " messages) to " << path << " with owner-only permissions]\n\n";
+                std::cout << "[Saved conversation (" << history.size() << " messages) to "
+                          << sanitize_for_terminal(path) << " with owner-only permissions]\n\n";
             }
             continue;
         }
@@ -850,7 +849,7 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
                 std::cout << "\n[Generation interrupted by Ctrl+C — session remains intact]\n\n";
                 history.pop_back(); // remove interrupted turn cleanly
             } else {
-                std::cerr << "\n[Error: " << res.error().format() << "]\n\n";
+                std::cerr << "\n[Error: " << sanitize_for_terminal(res.error().format()) << "]\n\n";
                 history.pop_back();
             }
             continue;
@@ -920,7 +919,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
     InferenceRuntime rt(cfg);
     auto lr = rt.load_model(cfg.model.path, cfg.to_load_options(), true);
     if (!lr.ok()) {
-        std::cerr << "Error loading model: " << lr.error().format() << "\n";
+        std::cerr << "Error loading model: " << sanitize_for_terminal(lr.error().format()) << "\n";
         return 1;
     }
     const auto st = rt.status();
@@ -952,7 +951,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         req.prefix_cache_policy = PrefixCachePolicy::Off;
         auto r = rt.generate(req);
         if (!r.ok()) {
-            std::cerr << "Warmup failed: " << r.error().format() << "\n";
+            std::cerr << "Warmup failed: " << sanitize_for_terminal(r.error().format()) << "\n";
             return 1;
         }
     }
@@ -971,7 +970,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         req.prefix_cache_policy = PrefixCachePolicy::Off;
         auto r = rt.generate(req);
         if (!r.ok()) {
-            std::cerr << "Benchmark run " << (i + 1) << " failed: " << r.error().format() << "\n";
+            std::cerr << "Benchmark run " << (i + 1) << " failed: " << sanitize_for_terminal(r.error().format()) << "\n";
             return 1;
         }
         pp_vals.push_back(r.value().metrics.prompt_tok_per_sec);
@@ -1017,7 +1016,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         cold_req.prefix_cache_policy = PrefixCachePolicy::Off;
         auto r_cold = rt.generate(cold_req);
         if (!r_cold.ok()) {
-            std::cerr << "Cached-prefix cold run failed: " << r_cold.error().format() << "\n";
+            std::cerr << "Cached-prefix cold run failed: " << sanitize_for_terminal(r_cold.error().format()) << "\n";
             return 1;
         }
 
@@ -1032,7 +1031,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
             seed_req.prefix_cache_policy = PrefixCachePolicy::SessionScoped;
             auto r_seed = rt.generate(seed_req);
             if (!r_seed.ok()) {
-                std::cerr << "Cached-prefix seed run failed: " << r_seed.error().format() << "\n";
+                std::cerr << "Cached-prefix seed run failed: " << sanitize_for_terminal(r_seed.error().format()) << "\n";
                 return false;
             }
 
@@ -1044,7 +1043,7 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
             follow_req.prefix_cache_policy = PrefixCachePolicy::SessionScoped;
             auto r_warm = rt.generate(follow_req);
             if (!r_warm.ok()) {
-                std::cerr << "Cached-prefix warm run failed: " << r_warm.error().format() << "\n";
+                std::cerr << "Cached-prefix warm run failed: " << sanitize_for_terminal(r_warm.error().format()) << "\n";
                 return false;
             }
             out_res = std::move(r_warm.value());
@@ -1184,9 +1183,9 @@ int cmd_benchmark(const AppConfig& cfg, const CommonCliOpts& o, uint32_t prompt_
         std::cout << std::fixed << std::setprecision(2)
                   << "Benchmark Results (schema v2)\n"
                   << "====================================\n"
-                  << "Model:           " << st.active_model_alias
+                  << "Model:           " << sanitize_for_terminal(st.active_model_alias)
                   << " (" << st.model_metadata.architecture << ", " << st.model_metadata.quantization << ")\n"
-                  << "Backend:         " << st.active_backend << " (" << st.backend_capabilities.backend_version << ")\n"
+                  << "Backend:         " << sanitize_for_terminal(st.active_backend) << " (" << st.backend_capabilities.backend_version << ")\n"
                   << "Hardware:        " << hw.cpu_brand << " (" << format_bytes(hw.total_ram_bytes) << ")\n"
                   << "Model Load:      " << st.model_load_ms << " ms\n"
                   << "Runs:            " << repeats << " (warmup: " << warmup << ")\n"
@@ -1230,18 +1229,22 @@ int cmd_serve(AppConfig cfg, const std::string& host_opt, uint16_t port_opt, boo
     }
     if (metrics_flag) cfg.server.metrics_enabled = true;
     cfg.server.enabled = true;
+    if (auto valid = validate_config(cfg); !valid.ok()) {
+        std::cerr << "Invalid server configuration: " << sanitize_for_terminal(valid.error().format()) << "\n";
+        return 2;
+    }
 
     InferenceRuntime rt(cfg);
     if (!cfg.model.path.empty()) {
         auto lr = rt.load_model(cfg.model.path, cfg.to_load_options(), true);
         if (!lr.ok()) {
-            std::cerr << "Error loading model: " << lr.error().format() << "\n";
+            std::cerr << "Error loading model: " << sanitize_for_terminal(lr.error().format()) << "\n";
             return 1;
         }
     } else {
         auto ir = rt.initialize(false);
         if (!ir.ok()) {
-            std::cerr << "Error initializing runtime: " << ir.error().format() << "\n";
+            std::cerr << "Error initializing runtime: " << sanitize_for_terminal(ir.error().format()) << "\n";
             return 1;
         }
     }
@@ -1251,7 +1254,7 @@ int cmd_serve(AppConfig cfg, const std::string& host_opt, uint16_t port_opt, boo
     auto sr = server.start();
     g_active_server.store(nullptr, std::memory_order_release);
     if (!sr.ok()) {
-        std::cerr << "Server error: " << sr.error().format() << "\n";
+        std::cerr << "Server error: " << sanitize_for_terminal(sr.error().format()) << "\n";
         return 1;
     }
     return 0;
@@ -1318,13 +1321,18 @@ int main(int argc, char** argv) {
     std::string mp_revision = "main";
     std::string mp_file;
     std::string mp_sha256;
+    uint64_t mp_max_bytes = PullOptions{}.max_download_bytes;
     bool mp_strict = false;
+    bool mp_trust_lfs = false;
     bool mp_json = false;
     sub_models_pull->add_option("source", mp_source, "Model source (hf://org/repo[@rev] or https://...)")->required();
     sub_models_pull->add_option("--dir", mp_dest, "Destination models directory (default: ~/.llminfer/models)");
     sub_models_pull->add_option("--revision", mp_revision, "Repository branch, tag, or commit SHA");
     sub_models_pull->add_option("--file", mp_file, "Filename or substring filter (e.g. Q4_K_M.gguf)");
     sub_models_pull->add_option("--sha256", mp_sha256, "Expected SHA-256 hex digest");
+    sub_models_pull->add_flag("--trust-upstream-lfs", mp_trust_lfs, "Trust Hub LFS digests in strict mode");
+    sub_models_pull->add_option("--max-download-bytes", mp_max_bytes, "Total download limit (default 100 GiB)")
+        ->check(CLI::PositiveNumber);
     sub_models_pull->add_flag("--strict", mp_strict, "Require trusted expected SHA-256 for every file");
     sub_models_pull->add_flag("--json", mp_json, "Output as JSON");
 
@@ -1387,7 +1395,7 @@ int main(int argc, char** argv) {
         AppConfig cfg;
         if (!doc_config.empty()) {
             auto r = load_config_file(doc_config);
-            if (!r.ok()) { std::cerr << "Error: " << r.error().format() << "\n"; return 1; }
+            if (!r.ok()) { std::cerr << "Error: " << sanitize_for_terminal(r.error().format()) << "\n"; return 1; }
             cfg = std::move(r.value());
         }
         init_logging(cfg.runtime.log_level);
@@ -1402,7 +1410,7 @@ int main(int argc, char** argv) {
         AppConfig cfg;
         if (!ml_config.empty()) {
             auto r = load_config_file(ml_config);
-            if (!r.ok()) { std::cerr << "Error: " << r.error().format() << "\n"; return 1; }
+            if (!r.ok()) { std::cerr << "Error: " << sanitize_for_terminal(r.error().format()) << "\n"; return 1; }
             cfg = std::move(r.value());
         }
         for (const auto& d : ml_dirs) cfg.runtime.model_search_dirs.push_back(d);
@@ -1412,7 +1420,7 @@ int main(int argc, char** argv) {
         AppConfig cfg;
         if (!mi_config.empty()) {
             auto r = load_config_file(mi_config);
-            if (!r.ok()) { std::cerr << "Error: " << r.error().format() << "\n"; return 1; }
+            if (!r.ok()) { std::cerr << "Error: " << sanitize_for_terminal(r.error().format()) << "\n"; return 1; }
             cfg = std::move(r.value());
         }
         return cmd_models_inspect(cfg, mi_target, mi_json);
@@ -1424,7 +1432,9 @@ int main(int argc, char** argv) {
         popts.revision = mp_revision;
         popts.file_filter = mp_file;
         popts.expected_sha256 = mp_sha256;
+        popts.max_download_bytes = mp_max_bytes;
         popts.strict = mp_strict;
+        popts.trust_upstream_lfs = mp_trust_lfs;
         if (mp_dest.empty()) {
             const char* home = std::getenv("HOME");
             if (!home) home = std::getenv("USERPROFILE");
@@ -1432,19 +1442,19 @@ int main(int argc, char** argv) {
         } else {
             popts.destination_dir = mp_dest;
         }
-        if (const char* tok = std::getenv("HF_TOKEN"); tok && *tok) {
+        if (const char* tok = std::getenv("HF_TOKEN"); mp_source.starts_with("hf://") && tok && *tok) {
             popts.auth_token = tok;
         }
         auto pr = pull_model(popts, [&](const PullProgress& p) {
             if (!mp_json && p.total_bytes > 0) {
                 const double pct = 100.0 * static_cast<double>(p.downloaded_bytes) / static_cast<double>(p.total_bytes);
                 std::cerr << "\r[" << (p.file_index + 1) << "/" << p.total_files << "] "
-                          << p.filename << " " << std::fixed << std::setprecision(1) << pct << "%   " << std::flush;
+                          << sanitize_for_terminal(p.filename) << " " << std::fixed << std::setprecision(1) << pct << "%   " << std::flush;
             }
         });
         if (!mp_json) std::cerr << "\n";
         if (!pr.ok()) {
-            std::cerr << "Error: " << pr.error().format() << "\n";
+            std::cerr << "Error: " << sanitize_for_terminal(pr.error().format()) << "\n";
             return 1;
         }
         const auto& r = pr.value();
@@ -1463,10 +1473,10 @@ int main(int argc, char** argv) {
             }
             std::cout << j.dump(2) << "\n";
         } else {
-            std::cout << "Pulled " << r.files.size() << " file(s) from " << r.source
-                      << " (revision " << r.resolved_revision << ")\n"
-                      << "Directory: " << r.model_dir << "\n"
-                      << "Manifest:  " << r.manifest_path << "\n";
+            std::cout << "Pulled " << r.files.size() << " file(s) from " << sanitize_for_terminal(r.source)
+                      << " (revision " << sanitize_for_terminal(r.resolved_revision) << ")\n"
+                      << "Directory: " << sanitize_for_terminal(r.model_dir) << "\n"
+                      << "Manifest:  " << sanitize_for_terminal(r.manifest_path) << "\n";
         }
         return 0;
 #else
@@ -1478,7 +1488,7 @@ int main(int argc, char** argv) {
 #if defined(LLMINFER_ENABLE_SERVER) && LLMINFER_ENABLE_SERVER
         auto vr = verify_model_manifest(mv_path);
         if (!vr.ok()) {
-            std::cerr << "Verification FAILED: " << vr.error().format() << "\n";
+            std::cerr << "Verification FAILED: " << sanitize_for_terminal(vr.error().format()) << "\n";
             return 1;
         }
         if (mv_json) {
@@ -1491,7 +1501,7 @@ int main(int argc, char** argv) {
             std::cout << j.dump(2) << "\n";
         } else {
             std::cout << "Verified " << vr.value().files_verified << "/" << vr.value().files_checked
-                      << " file(s) OK (" << vr.value().manifest_path << ")\n";
+                      << " file(s) OK (" << sanitize_for_terminal(vr.value().manifest_path) << ")\n";
         }
         return 0;
 #else
@@ -1508,7 +1518,7 @@ int main(int argc, char** argv) {
 
     auto cfg_res = build_effective_config(active_sub, opts);
     if (!cfg_res.ok()) {
-        std::cerr << "Configuration error: " << cfg_res.error().format() << "\n";
+        std::cerr << "Configuration error: " << sanitize_for_terminal(cfg_res.error().format()) << "\n";
         return 2;
     }
     auto cfg = std::move(cfg_res.value());

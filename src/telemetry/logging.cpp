@@ -6,12 +6,28 @@
 #include <regex>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+#include <spdlog/pattern_formatter.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
 namespace llminfer {
 
 namespace {
+
+// Escape at the sink so direct spdlog calls and wrapper calls share the same framing.
+class JsonMessage final : public spdlog::custom_flag_formatter {
+public:
+    void format(const spdlog::details::log_msg& message, const std::tm&, spdlog::memory_buf_t& dest) override {
+        const auto text = std::string(message.payload.data(), message.payload.size());
+        const auto encoded = nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        dest.append(encoded.data(), encoded.data() + encoded.size());
+    }
+
+    std::unique_ptr<spdlog::custom_flag_formatter> clone() const override {
+        return std::make_unique<JsonMessage>();
+    }
+};
 
 std::mutex g_secret_mu;
 std::vector<std::string> g_secrets;
@@ -50,7 +66,10 @@ void init_logging(const std::string& level_str, bool json_format) {
     auto sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
     g_logger = std::make_shared<spdlog::logger>("llminfer", sink);
     if (json_format) {
-        g_logger->set_pattern(R"({"ts":"%Y-%m-%dT%H:%M:%S.%eZ","level":"%l","msg":"%v"})");
+        auto formatter = std::make_unique<spdlog::pattern_formatter>(spdlog::pattern_time_type::utc);
+        formatter->add_flag<JsonMessage>('J').set_pattern(
+            R"({"ts":"%Y-%m-%dT%H:%M:%S.%eZ","level":"%l","msg":%J})");
+        g_logger->set_formatter(std::move(formatter));
     } else {
         g_logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v");
     }
@@ -87,7 +106,7 @@ std::string redact_sensitive(std::string_view input) {
     }
 
     // 2. Redact common header/token patterns
-    static const std::regex kBearerRe(R"((Bearer\s+)[A-Za-z0-9._\-+/=]+)", std::regex::icase);
+    static const std::regex kBearerRe(R"((Bearer\s+)[^\s,;"']+)", std::regex::icase);
     static const std::regex kApiKeyHdrRe(R"(((?:x-api-key|authorization)\s*[:=]\s*)[^\s,;"']+)", std::regex::icase);
     static const std::regex kSkTokenRe(R"(\b(sk-[A-Za-z0-9_\-]{8,})\b)");
 

@@ -13,7 +13,7 @@
       "name": "mlx-swift",
       "repository": "https://github.com/ml-explore/mlx-swift",
       "version": "0.33.1",
-      "commit": "tag-0.33.1",
+      "commit": "4838dd67987ffb10bfa75005cdf5f8766171d3e8",
       "license": "MIT",
       "purpose": "Apple Silicon MLX tensor runtime and Metal kernels for native Swift MLX worker"
     },

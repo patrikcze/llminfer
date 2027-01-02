@@ -36,7 +36,7 @@ Every endpoint and parameter is classified honestly as **Supported**, **Partiall
 
 | Endpoint / Feature | Status | Notes |
 |---|---|---|
-| `POST /api/chat` & `POST /api/generate` | **Supported** | Native `application/x-ndjson` streaming (`stream: true` default) and non-streaming, nanosecond durations, `options`, `format` (`json`/JSON Schema), `images`, `tools`, `think`, and `keep_alive` (`0` = immediate unload on lease release; positive durations clamped to admin idle ceiling; malformed durations return HTTP 400). |
+| `POST /api/chat` & `POST /api/generate` | **Supported** | Native `application/x-ndjson` streaming (`stream: true` default) and non-streaming, nanosecond durations, `options`, `format` (`json`/JSON Schema), `images`, `tools`, `think`, and `keep_alive` (ignored on authenticated servers to protect shared models. On unauthenticated loopback servers `0` = immediate unload on lease release; positive durations clamped to admin idle ceiling; malformed durations return HTTP 400). |
 | `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | **Supported** | Lists registered and resident models without exposing filesystem paths. |
 | `POST /api/embed`, `POST /api/embeddings` | **Supported (GGUF)** | Routes to registered or active embedding-capable GGUF model. |
 | `POST /api/pull`, `POST /api/create`, `DELETE /api/delete`, `POST /api/copy`, `POST /api/push` | **Unsupported (Rejected 403)** | Intentionally disabled over HTTP for security; use explicit `llminfer models pull` / `verify` CLI. |
@@ -51,5 +51,5 @@ Every endpoint and parameter is classified honestly as **Supported**, **Partiall
 | Endpoint | Status | Auth |
 |---|---|---|
 | `GET /health/live` | **Supported** | Unauthenticated (returns `{"status":"live"}`). |
-| `GET /health/ready` | **Supported** | Unauthenticated (200 ready with alias/backend, 503 if no model loaded; zero paths exposed). |
+| `GET /health/ready` | **Supported** | Unauthenticated and rate limited. Returns only status with HTTP 200 when ready or 503 when no model is loaded. |
 | `GET /metrics` | **Supported** | Disabled by default (`--metrics` / `server.metrics_enabled = true`); requires authentication when auth is enabled. |

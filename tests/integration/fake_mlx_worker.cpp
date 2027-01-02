@@ -10,13 +10,14 @@
 #include <thread>
 #include <chrono>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include <nlohmann/json.hpp>
 
 namespace {
 
 constexpr uint32_t kProtocolVersion = 1;
-constexpr uint32_t kMaxFrameBytes = 16U * 1024U * 1024U;
+constexpr uint32_t kMaxFrameBytes = 32U * 1024U * 1024U;
 
 std::string read_fault_mode() {
     const char* tmpdir = std::getenv("TMPDIR");
@@ -83,6 +84,10 @@ bool recv_frame(nlohmann::json& out) {
 
 int main() {
     const std::string mode = read_fault_mode();
+    if (mode.starts_with("socket_")) {
+        struct stat st{};
+        if (fstat(std::stoi(mode.substr(7)), &st) == 0 && S_ISSOCK(st.st_mode)) return 1;
+    }
     bool has_cached_prefix = false;
     std::string cached_key;
     std::vector<int> cached_tokens;

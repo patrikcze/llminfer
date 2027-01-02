@@ -70,5 +70,8 @@ if(LLMINFER_BUILD_C_API AND TARGET llminfer_c AND EXISTS "${CMAKE_CURRENT_SOURCE
     if(NOT MSVC)
         target_compile_options(llminfer_c_api_test PRIVATE -Wall -Wextra -Wpedantic -std=c11)
     endif()
+    add_executable(llminfer_c_api_lifetime c_api/test_lifetime.cpp)
+    target_link_libraries(llminfer_c_api_lifetime PRIVATE llminfer_c_static Catch2::Catch2WithMain)
+    catch_discover_tests(llminfer_c_api_lifetime)
     add_test(NAME llminfer_c_api_smoke COMMAND llminfer_c_api_test)
 endif()

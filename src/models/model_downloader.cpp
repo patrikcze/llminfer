@@ -1,3 +1,5 @@
+#include "core/sha256.hpp"
+#include "core/remote_host.hpp"
 #include "llminfer/model_downloader.hpp"
 
 #include <httplib.h>
@@ -13,7 +15,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <random>
+#include <set>
+#include <map>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -35,114 +40,10 @@ namespace llminfer {
 
 namespace {
 
-// ============================================================================
-// Pure C++20 Streaming SHA-256 (FIPS 180-4) — portable across all builds
-// ============================================================================
-class Sha256Hasher {
-public:
-    Sha256Hasher() { reset(); }
-
-    void reset() {
-        h_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-              0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-        buf_len_ = 0;
-        total_bits_ = 0;
-    }
-
-    void update(const uint8_t* data, size_t len) {
-        total_bits_ += static_cast<uint64_t>(len) * 8ULL;
-        size_t i = 0;
-        if (buf_len_ > 0) {
-            const size_t take = std::min(len, 64 - buf_len_);
-            std::memcpy(buf_.data() + buf_len_, data, take);
-            buf_len_ += take;
-            i += take;
-            if (buf_len_ == 64) {
-                compress(buf_.data());
-                buf_len_ = 0;
-            }
-        }
-        while (i + 64 <= len) {
-            compress(data + i);
-            i += 64;
-        }
-        if (i < len) {
-            buf_len_ = len - i;
-            std::memcpy(buf_.data(), data + i, buf_len_);
-        }
-    }
-
-    std::string final_hex() {
-        uint8_t pad[128]{};
-        pad[0] = 0x80;
-        const size_t pad_len = (buf_len_ < 56) ? (56 - buf_len_) : (120 - buf_len_);
-        const uint64_t bits = total_bits_;
-        update(pad, pad_len);
-        uint8_t len_be[8];
-        for (int i = 0; i < 8; ++i) {
-            len_be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
-        }
-        update(len_be, 8);
-
-        std::ostringstream oss;
-        oss << std::hex << std::setfill('0');
-        for (uint32_t w : h_) {
-            oss << std::setw(8) << w;
-        }
-        return oss.str();
-    }
-
-private:
-    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
-
-    void compress(const uint8_t* block) {
-        static constexpr std::array<uint32_t, 64> K = {
-            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
-        };
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
-                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
-                   static_cast<uint32_t>(block[i * 4 + 3]);
-        }
-        for (int i = 16; i < 64; ++i) {
-            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-        uint32_t e = h_[4], f = h_[5], g = h_[6], h = h_[7];
-        for (int i = 0; i < 64; ++i) {
-            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            const uint32_t ch = (e & f) ^ ((~e) & g);
-            const uint32_t temp1 = h + S1 + ch + K[i] + w[i];
-            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t temp2 = S0 + maj;
-            h = g; g = f; f = e; e = d + temp1;
-            d = c; c = b; b = a; a = temp1 + temp2;
-        }
-        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
-        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
-    }
-
-    std::array<uint32_t, 8> h_{};
-    std::array<uint8_t, 64> buf_{};
-    size_t buf_len_ = 0;
-    uint64_t total_bits_ = 0;
-};
-
 struct ParsedUrl {
     std::string scheme; // "https" or "http"
     std::string host;
+    std::string address;
     int port = 0;
     std::string host_port; // "scheme://host[:port]"
     std::string path;
@@ -156,42 +57,8 @@ bool is_valid_sha256_hex(const std::string& s) {
     return true;
 }
 
-bool is_private_or_reserved_ipv4(uint32_t ip_host_order) {
-    const uint8_t a = static_cast<uint8_t>((ip_host_order >> 24) & 0xFFu);
-    const uint8_t b = static_cast<uint8_t>((ip_host_order >> 16) & 0xFFu);
-    if (a == 0 || a == 10 || a == 127) return true;                    // 0.0.0.0/8, 10/8, 127/8
-    if (a == 100 && (b >= 64 && b <= 127)) return true;                // 100.64.0.0/10 CGNAT
-    if (a == 169 && b == 254) return true;                             // 169.254.0.0/16 link-local / IMDS
-    if (a == 172 && (b >= 16 && b <= 31)) return true;                 // 172.16.0.0/12
-    if (a == 192 && b == 168) return true;                             // 192.168.0.0/16
-    if (a >= 224) return true;                                         // multicast / reserved
-    return false;
-}
-
-bool is_private_or_reserved_ipv6(const uint8_t addr[16]) {
-    bool all_zero = true;
-    for (int i = 0; i < 15; ++i) {
-        if (addr[i] != 0) { all_zero = false; break; }
-    }
-    if (all_zero && (addr[15] == 0 || addr[15] == 1)) return true;     // :: and ::1
-    if ((addr[0] & 0xFEu) == 0xFCu) return true;                       // fc00::/7 ULA
-    if (addr[0] == 0xFEu && (addr[1] & 0xC0u) == 0x80u) return true;   // fe80::/10 link-local
-    if (addr[0] == 0xFFu) return true;                                 // ff00::/8 multicast
-    // IPv4-mapped IPv6 ::ffff:a.b.c.d
-    bool v4_mapped = true;
-    for (int i = 0; i < 10; ++i) if (addr[i] != 0) v4_mapped = false;
-    if (v4_mapped && addr[10] == 0xFFu && addr[11] == 0xFFu) {
-        const uint32_t v4 = (static_cast<uint32_t>(addr[12]) << 24) |
-                            (static_cast<uint32_t>(addr[13]) << 16) |
-                            (static_cast<uint32_t>(addr[14]) << 8) |
-                            static_cast<uint32_t>(addr[15]);
-        return is_private_or_reserved_ipv4(v4);
-    }
-    return false;
-}
-
-// Resolves host via DNS and rejects any private, loopback, link-local, metadata, or reserved IP.
-Result<void> validate_resolved_host_not_private(const std::string& host) {
+// Validate every answer and pin one numeric destination for this hop.
+Result<std::string> resolve_public_address(const std::string& host) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -202,28 +69,18 @@ Result<void> validate_resolved_host_not_private(const std::string& host) {
     }
     struct AddrFree { addrinfo* p; ~AddrFree() { if (p) freeaddrinfo(p); } } guard{res};
 
-    bool saw_any = false;
-    for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
-        if (cur->ai_family == AF_INET) {
-            saw_any = true;
-            const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
-            if (is_private_or_reserved_ipv4(ntohl(sin->sin_addr.s_addr))) {
-                return Error::make(ErrorCode::Forbidden,
-                                   "DNS resolution for '" + host + "' points to a private/loopback/reserved IPv4 address");
-            }
-        } else if (cur->ai_family == AF_INET6) {
-            saw_any = true;
-            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
-            if (is_private_or_reserved_ipv6(reinterpret_cast<const uint8_t*>(&sin6->sin6_addr))) {
-                return Error::make(ErrorCode::Forbidden,
-                                   "DNS resolution for '" + host + "' points to a private/loopback/reserved IPv6 address");
-            }
+    std::string address;
+    for (auto* cur = res; cur; cur = cur->ai_next) {
+        if (cur->ai_family != AF_INET && cur->ai_family != AF_INET6) continue;
+        char ip[NI_MAXHOST]{};
+        if (getnameinfo(cur->ai_addr, static_cast<int>(cur->ai_addrlen), ip, sizeof(ip),
+                        nullptr, 0, NI_NUMERICHOST) != 0 || !detail::is_public_host(ip)) {
+            return Error::make(ErrorCode::Forbidden, "DNS returned a nonpublic download address");
         }
+        if (address.empty() || cur->ai_family == AF_INET) address = ip;
     }
-    if (!saw_any) {
-        return Error::make(ErrorCode::InternalError, "DNS resolution returned no usable addresses for: " + host);
-    }
-    return Result<void>::success();
+    if (address.empty()) return Error::make(ErrorCode::InternalError, "No usable download address");
+    return address;
 }
 
 // Verifies no component along the relative path from root to target is a symbolic link.
@@ -261,57 +118,33 @@ Result<ParsedUrl> parse_http_url(const std::string& url, bool allow_insecure_loo
         return Error::make(ErrorCode::InvalidArgument, "Unsupported URL scheme (HTTPS required): " + url);
     }
 
-    const size_t slash = url.find('/', pos);
-    std::string authority = (slash == std::string::npos) ? url.substr(pos) : url.substr(pos, slash - pos);
-    out.path = (slash == std::string::npos) ? "/" : url.substr(slash);
-    if (authority.empty() || authority.find('@') != std::string::npos) {
-        return Error::make(ErrorCode::InvalidArgument, "Invalid URL authority: " + url);
-    }
-
-    std::string host = authority;
-    int port = (out.scheme == "https") ? 443 : 80;
-    if (!authority.empty() && authority.front() == '[') {
-        const size_t rb = authority.find(']');
-        if (rb == std::string::npos) {
-            return Error::make(ErrorCode::InvalidArgument, "Malformed IPv6 host in URL");
-        }
-        host = authority.substr(1, rb - 1);
-        if (rb + 1 < authority.size() && authority[rb + 1] == ':') {
-            port = std::atoi(authority.substr(rb + 2).c_str());
-        }
-    } else if (const size_t colon = authority.rfind(':'); colon != std::string::npos) {
-        host = authority.substr(0, colon);
-        port = std::atoi(authority.substr(colon + 1).c_str());
-    }
-    if (port < 1 || port > 65535) {
-        return Error::make(ErrorCode::InvalidArgument, "Invalid TCP port in URL: " + url);
-    }
-
-    std::string lower_host = host;
-    std::transform(lower_host.begin(), lower_host.end(), lower_host.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool is_loopback = (lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "::1");
-
-    if (out.scheme == "http") {
-        if (!allow_insecure_loopback || !is_loopback) {
-            return Error::make(ErrorCode::Forbidden,
-                               "Plaintext HTTP downloads are forbidden (HTTPS required): " + url);
-        }
+    if (std::any_of(url.begin(), url.end(), [](unsigned char ch) {
+            return ch < 0x20 || ch == 0x7f || ch == '\\';
+        })) return Error::make(ErrorCode::InvalidArgument, "Invalid URL characters");
+    auto end = url.find_first_of("/?#", pos);
+    auto authority = detail::parse_remote_host(url.substr(pos, end - pos), out.scheme == "https" ? 443 : 80);
+    if (!authority.ok()) return authority.error();
+    out.host = authority.value().name;
+    out.port = authority.value().port;
+    out.path = end == url.npos ? "/" : url.substr(end);
+    out.path = out.path.substr(0, out.path.find('#'));
+    if (!out.path.starts_with('/')) out.path.insert(0, "/");
+    const bool loopback = out.host == "127.0.0.1" || out.host == "localhost" || out.host == "::1";
+    if (loopback && allow_insecure_loopback) {
+        out.address = out.host == "localhost" ? "127.0.0.1" : out.host;
     } else {
-        if (!is_loopback) {
-            auto ssrf = validate_remote_image_url(url);
-            if (!ssrf.ok()) return ssrf.error();
-            auto dns_ok = validate_resolved_host_not_private(lower_host);
-            if (!dns_ok.ok()) return dns_ok.error();
-        } else if (!allow_insecure_loopback) {
-            return Error::make(ErrorCode::Forbidden,
-                               "Loopback download targets are blocked by SSRF policy: " + url);
+        if (out.scheme != "https" || !detail::is_public_host(out.host)) {
+            return Error::make(ErrorCode::Forbidden, "Model downloads require a public HTTPS destination");
         }
+        auto address = resolve_public_address(out.host);
+        if (!address.ok()) return address.error();
+        out.address = address.value();
     }
-
-    out.host = lower_host;
-    out.port = port;
-    out.host_port = out.scheme + "://" + authority;
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+    if (out.scheme == "https") return Error::make(ErrorCode::UnsupportedFeature, "HTTPS requires TLS support");
+#endif
+    const auto host = out.host.find(':') == out.host.npos ? out.host : "[" + out.host + "]";
+    out.host_port = out.scheme + "://" + host + ":" + std::to_string(out.port);
     return out;
 }
 
@@ -331,7 +164,7 @@ std::string sanitize_slug(const std::string& repo_id) {
             out.push_back('_');
         }
     }
-    return out.empty() ? "model" : out;
+    return out == "." || out == ".." ? std::string{} : out;
 }
 
 std::string random_hex_suffix() {
@@ -379,6 +212,8 @@ Result<std::string> http_get_json_body(
         }
 
         httplib::Client cli(u.host_port);
+        // Preserve the hostname for Host, TLS SNI and certificate validation.
+        cli.set_direct_hostname_addr_map({{u.host, u.address}});
         cli.set_connection_timeout(std::min<uint32_t>(timeout_seconds, 30), 0);
         cli.set_read_timeout(timeout_seconds, 0);
         cli.set_follow_location(false);
@@ -391,6 +226,7 @@ Result<std::string> http_get_json_body(
             hdrs.emplace("Authorization", "Bearer " + auth_token);
         }
 
+        cli.set_payload_max_length(4U * 1024U * 1024U);
         auto res = cli.Get(u.path, hdrs);
         if (!res) {
             return Error::make(ErrorCode::InternalError,
@@ -423,6 +259,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
     const std::string& auth_token,
     bool allow_insecure_loopback,
     uint32_t timeout_seconds,
+    uint64_t limit,
     const CancelToken& cancel,
     const std::function<void(uint64_t, uint64_t)>& progress_cb) {
     std::string current_url = initial_url;
@@ -444,6 +281,8 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
         }
 
         httplib::Client cli(u.host_port);
+        // Preserve the hostname for Host, TLS SNI and certificate validation.
+        cli.set_direct_hostname_addr_map({{u.host, u.address}});
         cli.set_connection_timeout(std::min<uint32_t>(timeout_seconds, 30), 0);
         cli.set_read_timeout(timeout_seconds, 0);
         cli.set_follow_location(false);
@@ -468,6 +307,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
         uint64_t content_length = 0;
         int status_code = 0;
         std::string redirect_location;
+        bool too_large = false;
         bool write_error = false;
         bool cancelled = false;
 
@@ -478,18 +318,23 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
                 status_code = response.status;
                 if (status_code >= 300 && status_code < 400 && response.has_header("Location")) {
                     redirect_location = response.get_header_value("Location");
-                    return true;
+                    return false; // do not consume redirect bodies
                 }
                 if (response.has_header("Content-Length")) {
                     content_length = static_cast<uint64_t>(std::strtoull(
                         response.get_header_value("Content-Length").c_str(), nullptr, 10));
                 }
-                return status_code >= 200 && status_code < 300;
+                too_large = content_length > limit;
+                return !too_large && status_code >= 200 && status_code < 300;
             },
             [&](const char* data, size_t data_length) -> bool {
                 if (status_code >= 300 && status_code < 400) return true;
                 if (cancel.is_cancelled()) {
                     cancelled = true;
+                    return false;
+                }
+                if (data_length > limit - total_written) {
+                    too_large = true;
                     return false;
                 }
                 ofs.write(data, static_cast<std::streamsize>(data_length));
@@ -506,6 +351,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
             });
 
         ofs.close();
+        if (too_large) return Error::make(ErrorCode::PayloadTooLarge, "Download exceeds its byte limit");
 
         if (status_code >= 300 && status_code < 400 && !redirect_location.empty()) {
             std::error_code ec;
@@ -522,7 +368,7 @@ Result<std::pair<uint64_t, std::string>> http_download_file_sha256(
             fs::remove(dest_file, ec);
             return Error::make(ErrorCode::Cancelled, "Model download cancelled");
         }
-        if (write_error) {
+        if (write_error || !ofs) {
             std::error_code ec;
             fs::remove(dest_file, ec);
             return Error::make(ErrorCode::InternalError, "Disk write error while downloading model");
@@ -596,6 +442,7 @@ Result<std::string> compute_file_sha256_hex(const std::string& path) {
             hasher.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
         }
     }
+    if (ifs.bad()) return Error::make(ErrorCode::InternalError, "Cannot read file for verification");
     return hasher.final_hex();
 }
 
@@ -607,12 +454,16 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         return Error::make(ErrorCode::InvalidArgument, "Destination directory must not be empty");
     }
 
+    if (opts.strict && opts.expected_sha256.empty() && !opts.trust_upstream_lfs) {
+        return Error::make(ErrorCode::Forbidden,
+                           "Strict verification requires --sha256 or explicit --trust-upstream-lfs");
+    }
     struct DownloadPlanItem {
         std::string filename;
         std::string url;
         std::string expected_sha256;
         std::string verification_source;
-        uint64_t expected_size = 0;
+        std::optional<uint64_t> expected_size;
     };
 
     std::string repo_id;
@@ -625,14 +476,19 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             resolved_rev = spec.substr(at + 1);
             spec = spec.substr(0, at);
         }
-        if (spec.empty() || spec.find("..") != std::string::npos) {
+        auto safe_component_path = [](const std::string& value) {
+            return validate_safe_relative_filename(value).ok() &&
+                   value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/") ==
+                       std::string::npos;
+        };
+        if (!safe_component_path(spec) || !safe_component_path(resolved_rev)) {
             return Error::make(ErrorCode::InvalidArgument, "Invalid hf:// repository identifier: " + opts.source);
         }
         repo_id = spec;
 
         std::string base = opts.hf_base_url;
         while (!base.empty() && base.back() == '/') base.pop_back();
-        const std::string meta_url = base + "/api/models/" + repo_id + "/revision/" + resolved_rev;
+        const std::string meta_url = base + "/api/models/" + repo_id + "/revision/" + resolved_rev + "?blobs=true";
 
         auto meta_body_res = http_get_json_body(
             meta_url, opts.auth_token, opts.allow_insecure_loopback, opts.timeout_seconds);
@@ -646,9 +502,18 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                                std::string("Failed to parse Hugging Face metadata JSON: ") + e.what());
         }
 
-        if (meta_j.contains("sha") && meta_j["sha"].is_string() && !meta_j["sha"].get<std::string>().empty()) {
-            resolved_rev = meta_j["sha"].get<std::string>();
+        auto is_commit = [](const std::string& id) {
+            return id.size() == 40 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+        };
+        if (!meta_j.contains("sha") || !meta_j["sha"].is_string()) {
+            return Error::make(ErrorCode::ModelInvalid, "Missing Hugging Face commit SHA");
         }
+        const auto commit = to_lower_hex(meta_j["sha"].get<std::string>());
+        if (!is_commit(commit) || (is_commit(resolved_rev) && to_lower_hex(resolved_rev) != commit) ||
+            (is_commit(opts.revision) && to_lower_hex(opts.revision) != commit)) {
+            return Error::make(ErrorCode::ModelInvalid, "Invalid or mismatched Hugging Face commit SHA");
+        }
+        resolved_rev = commit;
         if (!meta_j.contains("siblings") || !meta_j["siblings"].is_array()) {
             return Error::make(ErrorCode::ModelInvalid, "Hugging Face metadata missing 'siblings' file list");
         }
@@ -656,14 +521,17 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         for (const auto& sib : meta_j["siblings"]) {
             if (!sib.is_object() || !sib.contains("rfilename") || !sib["rfilename"].is_string()) continue;
             const std::string rfile = sib["rfilename"].get<std::string>();
-            auto safe_r = validate_safe_relative_filename(rfile);
-            if (!safe_r.ok()) return safe_r.error();
-
             if (!opts.file_filter.empty()) {
                 if (rfile != opts.file_filter && rfile.find(opts.file_filter) == std::string::npos) {
                     continue;
                 }
             }
+            auto safe_r = validate_safe_relative_filename(rfile);
+            if (!safe_r.ok()) return safe_r.error();
+            if (rfile.find_first_of("%?#") != std::string::npos) {
+                return Error::make(ErrorCode::Forbidden, "Ambiguous URL path in model filename");
+            }
+
             DownloadPlanItem item;
             item.filename = rfile;
             item.url = base + "/" + repo_id + "/resolve/" + resolved_rev + "/" + rfile;
@@ -674,10 +542,13 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                 item.expected_sha256 = to_lower_hex(opts.expected_sha256);
                 item.verification_source = "user_sha256";
             } else if (sib.contains("lfs") && sib["lfs"].is_object() &&
-                       sib["lfs"].contains("oid") && sib["lfs"]["oid"].is_string()) {
-                item.expected_sha256 = to_lower_hex(sib["lfs"]["oid"].get<std::string>());
+                       (sib["lfs"].contains("oid") || sib["lfs"].contains("sha256"))) {
+                const auto& lfs = sib["lfs"];
+                const auto& digest = lfs.contains("sha256") ? lfs["sha256"] : lfs["oid"];
+                if (!digest.is_string()) return Error::make(ErrorCode::ModelInvalid, "Invalid LFS SHA-256");
+                item.expected_sha256 = to_lower_hex(digest.get<std::string>());
                 item.verification_source = "upstream_lfs_sha256";
-            } else if (sib.contains("sha256") && sib["sha256"].is_string()) {
+            } else if (!opts.strict && sib.contains("sha256") && sib["sha256"].is_string()) {
                 item.expected_sha256 = to_lower_hex(sib["sha256"].get<std::string>());
                 item.verification_source = "upstream_lfs_sha256";
             } else {
@@ -694,7 +565,8 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         auto parsed_res = parse_http_url(opts.source, opts.allow_insecure_loopback);
         if (!parsed_res.ok()) return parsed_res.error();
         const std::string& p = parsed_res.value().path;
-        std::string fname = p.substr(p.find_last_of('/') + 1);
+        const auto path = p.substr(0, p.find_first_of("?#"));
+        std::string fname = path.substr(path.find_last_of('/') + 1);
         if (fname.empty()) fname = "model.gguf";
         auto safe_r = validate_safe_relative_filename(fname);
         if (!safe_r.ok()) return safe_r.error();
@@ -721,8 +593,16 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                            "Expected SHA-256 must be a valid 64-character hexadecimal string");
     }
 
-    // Validate strict expected SHA-256 format on every planned item
+    if (!opts.expected_sha256.empty() && plan.size() != 1) {
+        return Error::make(ErrorCode::InvalidArgument, "--sha256 requires exactly one file. Narrow --file");
+    }
+    std::map<std::string, const DownloadPlanItem*> planned;
+    std::set<std::string> names{"llminfer-manifest.json"};
     for (const auto& item : plan) {
+        if (!names.insert(to_lower_hex(item.filename)).second) {
+            return Error::make(ErrorCode::ModelInvalid, "Duplicate or reserved model filename");
+        }
+        planned.emplace(item.filename, &item);
         if (!item.expected_sha256.empty() && !is_valid_sha256_hex(item.expected_sha256)) {
             return Error::make(ErrorCode::ModelInvalid,
                                "Invalid expected SHA-256 format for '" + item.filename + "'");
@@ -757,7 +637,16 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
     // Idempotent fast-path: if immutable target_dir already exists and passes manifest verification, return it
     if (fs::exists(target_dir, ec) && fs::is_directory(target_dir, ec)) {
         auto existing_v = verify_model_manifest(target_dir.string());
-        if (existing_v.ok() && existing_v.value().files_verified > 0) {
+        // A self-consistent cached manifest does not prove a new caller's pin.
+        if (existing_v.ok() && existing_v.value().resolved_revision == resolved_rev &&
+            existing_v.value().files.size() == planned.size() &&
+            std::all_of(existing_v.value().files.begin(), existing_v.value().files.end(), [&](const auto& rec) {
+                auto it = planned.find(rec.filename);
+                if (it == planned.end()) return false;
+                const auto& item = *it->second;
+                return (!item.expected_size || rec.size_bytes == *item.expected_size) &&
+                       (item.expected_sha256.empty() || item.expected_sha256 == rec.sha256);
+            })) {
             PullResult out;
             out.source = opts.source;
             out.repo_id = repo_id;
@@ -765,17 +654,27 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             out.model_dir = target_dir.string();
             out.manifest_path = existing_v.value().manifest_path;
             out.files = std::move(existing_v.value().files);
+            for (auto& rec : out.files) {
+                const auto& item = *planned.at(rec.filename);
+                rec.expected_sha256 = item.expected_sha256;
+                rec.verification_source = item.verification_source;
+                rec.verified = !item.expected_sha256.empty();
+            }
             return out;
         }
+        return Error::make(ErrorCode::ModelInvalid,
+                           "Existing installation does not match the requested model or checksums",
+                           "Verify the existing files or select a different --dir");
     }
 
     // Checked arithmetic for total expected download size & disk space pre-check
     uint64_t total_expected_bytes = 0;
     for (const auto& item : plan) {
-        if (item.expected_size > UINT64_MAX - total_expected_bytes) {
-            return Error::make(ErrorCode::InvalidArgument, "Total expected model download size overflow");
+        if (!item.expected_size) continue;
+        if (*item.expected_size > opts.max_download_bytes - total_expected_bytes) {
+            return Error::make(ErrorCode::PayloadTooLarge, "Model exceeds the download byte limit");
         }
-        total_expected_bytes += item.expected_size;
+        total_expected_bytes += *item.expected_size;
     }
     const uint64_t headroom = 64ULL * 1024ULL * 1024ULL;
     const auto sp = fs::space(dest_root, ec);
@@ -792,8 +691,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         return Error::make(ErrorCode::InternalError, "Failed to create repo directory: " + ec.message());
     }
     const fs::path staging_dir = repo_dir / (".llminfer-staging-" + random_hex_suffix());
-    fs::create_directories(staging_dir, ec);
-    if (ec) {
+    if (!fs::create_directory(staging_dir, ec)) {
         return Error::make(ErrorCode::InternalError, "Failed to create staging directory: " + ec.message());
     }
     struct StagingCleanup {
@@ -809,6 +707,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
 
     std::vector<PulledFileRecord> staged_records;
     staged_records.reserve(plan.size());
+    uint64_t remaining = opts.max_download_bytes;
 
     for (size_t idx = 0; idx < plan.size(); ++idx) {
         const auto& item = plan[idx];
@@ -819,6 +718,7 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             opts.auth_token,
             opts.allow_insecure_loopback,
             opts.timeout_seconds,
+            std::min(remaining, item.expected_size.value_or(remaining)),
             opts.cancel,
             [&](uint64_t done, uint64_t total) {
                 if (on_progress) {
@@ -830,11 +730,12 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         const uint64_t actual_size = dl_res.value().first;
         const std::string actual_sha = dl_res.value().second;
 
-        if (item.expected_size > 0 && actual_size != item.expected_size) {
+        remaining -= actual_size;
+        if (item.expected_size && actual_size != *item.expected_size) {
             return Error::make(
                 ErrorCode::ModelInvalid,
                 "File size mismatch for '" + item.filename + "': expected " +
-                    std::to_string(item.expected_size) + " bytes, got " + std::to_string(actual_size));
+                    std::to_string(*item.expected_size) + " bytes, got " + std::to_string(actual_size));
         }
         if (!item.expected_sha256.empty() && actual_sha != item.expected_sha256) {
             return Error::make(
@@ -890,31 +791,14 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
     if (auto sym_r = verify_no_symlink_ancestors(dest_root, target_dir); !sym_r.ok()) {
         return sym_r.error();
     }
-    fs::path backup_dir;
-    if (fs::exists(target_dir, ec)) {
-        backup_dir = repo_dir / (".llminfer-backup-" + random_hex_suffix());
-        fs::rename(target_dir, backup_dir, ec);
-        if (ec) {
-            return Error::make(ErrorCode::InternalError,
-                               "Failed to move previous incomplete model directory out of way: " + ec.message());
-        }
-    }
-
+    // A concurrent pull may already have published this revision. Never
+    // remove or replace a populated directory owned by another operation.
     fs::rename(staging_dir, target_dir, ec);
     if (ec) {
-        // Roll back previous installation if one existed
-        if (!backup_dir.empty()) {
-            std::error_code rb_ec;
-            fs::rename(backup_dir, target_dir, rb_ec);
-        }
         return Error::make(ErrorCode::InternalError,
                            "Failed to atomically publish model directory: " + ec.message());
     }
     cleanup.active = false;
-    if (!backup_dir.empty()) {
-        std::error_code rm_ec;
-        fs::remove_all(backup_dir, rm_ec);
-    }
 
     for (auto& rec : staged_records) {
         rec.local_path = (target_dir / rec.filename).string();
@@ -937,7 +821,7 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
     std::error_code ec;
     fs::path p(path_or_dir);
     fs::path manifest_path = fs::is_directory(p, ec) ? (p / "llminfer-manifest.json") : p;
-    if (!fs::exists(manifest_path, ec) || fs::is_symlink(manifest_path, ec)) {
+    if (fs::is_symlink(p, ec) || !fs::is_regular_file(manifest_path, ec) || fs::is_symlink(manifest_path, ec)) {
         return Error::make(ErrorCode::ModelNotFound,
                            "Manifest file not found or unsafe symlink: " + manifest_path.string());
     }
@@ -947,7 +831,7 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
     }
     nlohmann::json j;
     try {
-        ifs >> j;
+        j = nlohmann::json::parse(ifs);
     } catch (const std::exception& e) {
         return Error::make(ErrorCode::ModelInvalid, std::string("Invalid manifest JSON: ") + e.what());
     }
@@ -955,14 +839,22 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         return Error::make(ErrorCode::ModelInvalid, "Manifest missing 'files' array");
     }
 
-    const fs::path base_dir = manifest_path.parent_path();
+    if (j["files"].empty() || (j.contains("resolved_revision") && !j["resolved_revision"].is_string())) {
+        return Error::make(ErrorCode::ModelInvalid, "Empty file list or invalid manifest revision");
+    }
+    const fs::path base_dir = manifest_path.has_parent_path() ? manifest_path.parent_path() : fs::path(".");
+    std::set<std::string> listed;
     VerifyResult vr;
     vr.manifest_path = manifest_path.string();
     vr.model_dir = base_dir.string();
     vr.resolved_revision = j.value("resolved_revision", "");
 
     for (const auto& f : j["files"]) {
-        if (!f.is_object() || !f.contains("filename") || !f.contains("sha256")) {
+        if (!f.is_object() || !f.contains("filename") || !f["filename"].is_string() ||
+            !f.contains("sha256") || !f["sha256"].is_string() ||
+            (f.contains("verification_source") && !f["verification_source"].is_string()) ||
+            (f.contains("expected_sha256") && !f["expected_sha256"].is_string()) ||
+            (f.contains("size_bytes") && !f["size_bytes"].is_number_unsigned())) {
             return Error::make(ErrorCode::ModelInvalid, "Malformed file entry in manifest");
         }
         const std::string fname = f["filename"].get<std::string>();
@@ -971,9 +863,11 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         if (!safe_r.ok()) return safe_r.error();
 
         const fs::path fpath = base_dir / fname;
-        if (!fs::exists(fpath, ec) || fs::is_symlink(fpath, ec)) {
+        if (!is_valid_sha256_hex(expected_sha) || !listed.insert(fname).second ||
+            !verify_no_symlink_ancestors(base_dir, fpath).ok() || !fs::is_regular_file(fpath, ec) ||
+            (f.contains("size_bytes") && f["size_bytes"].get<uint64_t>() != fs::file_size(fpath, ec))) {
             return Error::make(ErrorCode::ModelInvalid,
-                               "Manifest file missing or symlink: " + fpath.string());
+                               "Invalid, duplicate, unsafe or missing manifest entry: " + fpath.string());
         }
         auto sha_res = compute_file_sha256_hex(fpath.string());
         if (!sha_res.ok()) return sha_res.error();
@@ -996,6 +890,22 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         ++vr.files_verified;
         vr.files.push_back(std::move(rec));
     }
+    // Check the whole tree, including nested weights and tokenizer files.
+    for (fs::recursive_directory_iterator it(base_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& file = it->path();
+        if (it->is_symlink(ec) || ec) return Error::make(ErrorCode::ModelInvalid, "Unsafe manifest tree");
+        if (it->is_directory(ec)) continue;
+        if (ec) break;
+        if (file.filename() == "llminfer-manifest.json" &&
+            file.lexically_normal() == manifest_path.lexically_normal()) continue;
+        const auto ext = to_lower_hex(file.extension().string());
+        if (ext == ".gguf" || ext == ".safetensors" || ext == ".json" || ext == ".jinja" || ext == ".model") {
+            if (!listed.contains(file.lexically_relative(base_dir).generic_string())) {
+                return Error::make(ErrorCode::ModelInvalid, "Unlisted model file: " + file.string());
+            }
+        }
+    }
+    if (ec) return Error::make(ErrorCode::ModelInvalid, "Cannot enumerate model directory: " + ec.message());
     return vr;
 }
 

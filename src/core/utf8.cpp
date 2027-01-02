@@ -109,6 +109,14 @@ std::string StreamingUtf8Decoder::flush() {
     return out;
 }
 
+size_t streamable_utf8_prefix(std::string_view text, size_t max_stop_len) noexcept {
+    if (max_stop_len <= 1) return text.size();
+    if (text.size() < max_stop_len) return 0;
+    size_t length = text.size() - (max_stop_len - 1);
+    while (length && (static_cast<unsigned char>(text[length]) & 0xC0U) == 0x80U) --length;
+    return length;
+}
+
 bool is_valid_utf8(std::string_view text) noexcept {
     size_t i = 0;
     const size_t n = text.size();
@@ -174,9 +182,9 @@ std::string sanitize_for_terminal(std::string_view text) {
             }
             continue;
         }
-        // Strip C1 control sequences (0x9B CSI etc.) if passed raw, and C0 controls except \n \r \t
+        // Strip C1 control sequences (0x9B CSI etc.) if passed raw, and C0 controls except newlines, CRLF and tabs
         if (c < 0x20) {
-            if (c == '\n' || c == '\r' || c == '\t') {
+            if (c == '\n' || c == '\t' || (c == '\r' && i + 1 < n && text[i + 1] == '\n')) {
                 out.push_back(static_cast<char>(c));
             }
             ++i;
@@ -194,8 +202,14 @@ std::string sanitize_for_terminal(std::string_view text) {
                 continue;
             }
         }
-        out.push_back(static_cast<char>(c));
-        ++i;
+        const auto length = utf8_seq_len(c);
+        if (!length || length > n - i ||
+            !is_valid_sequence(reinterpret_cast<const unsigned char*>(text.data() + i), length)) {
+            ++i;
+            continue;
+        }
+        out.append(text.substr(i, length));
+        i += length;
     }
     return out;
 }

@@ -12,6 +12,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "api/ollama/ollama_adapter.hpp"
 #include "llminfer/config.hpp"
 #include "llminfer/model_downloader.hpp"
 #include "llminfer/model_manager.hpp"
@@ -104,7 +105,7 @@ TEST_CASE("REST API server: Auth, OpenAI Chat/Responses/Models, Anthropic Messag
         REQUIRE(r2);
         REQUIRE(r2->status == 200);
         REQUIRE(r2->body.find("/Users/") == std::string::npos);
-        REQUIRE(r2->body.find("test-gpt2") != std::string::npos);
+        REQUIRE(r2->body == R"({"status":"ready"})");
     }
 
     // 2. Authentication enforcement (missing / wrong key -> 401)
@@ -732,10 +733,21 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
     REQUIRE_FALSE(validate_safe_relative_filename("C:evil.gguf").ok());
 
     const std::string fixture_payload = "GGUF_TEST_PAYLOAD_PHASE4_VERIFIED_BYTES";
-    const fs::path tmp_root = fs::temp_directory_path() / "llminfer_dl_test_root";
+    const fs::path tmp_root = fs::temp_directory_path() / RequestScheduler::generate_request_id();
     std::error_code ec;
-    fs::remove_all(tmp_root, ec);
-    fs::create_directories(tmp_root, ec);
+    REQUIRE(fs::create_directory(tmp_root));
+    struct TempCleanup {
+        fs::path dir;
+        ~TempCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{tmp_root};
+    struct Listener {
+        httplib::Server& server;
+        std::thread thread;
+        explicit Listener(httplib::Server& s) : server(s), thread([&s] { s.listen_after_bind(); }) {
+            server.wait_until_ready();
+        }
+        ~Listener() { server.stop(); thread.join(); }
+    };
     const fs::path seed_file = tmp_root / "seed.bin";
     {
         std::ofstream ofs(seed_file, std::ios::binary);
@@ -755,7 +767,7 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
     });
     const int cdn_port = cdn_srv.bind_to_any_port("127.0.0.1");
     REQUIRE(cdn_port > 0);
-    std::thread cdn_thr([&]() { cdn_srv.listen_after_bind(); });
+    Listener cdn_listener(cdn_srv);
 
     std::atomic<bool> origin_saw_auth_header{false};
     httplib::Server hf_srv;
@@ -808,12 +820,68 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         res.set_content(meta.dump(), "application/json");
     });
 
+    hf_srv.Get(R"(/api/models/org/revision/revision/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        const auto revision = req.matches[1].str();
+        const auto sha = revision == "main" ? "../../invalid" : std::string(40, 'b');
+        res.set_content(nlohmann::json{{"sha", sha}, {"siblings", {{{"rfilename", "tiny.gguf"}}}}}.dump(),
+                        "application/json");
+    });
+
+    hf_srv.Get("/stream.gguf", [](const httplib::Request&, httplib::Response& response) {
+        response.set_chunked_content_provider("application/octet-stream", [](size_t, httplib::DataSink& sink) {
+            sink.write("12345678", 8);
+            sink.done();
+            return true;
+        });
+    });
     const int hf_port = hf_srv.bind_to_any_port("127.0.0.1");
     REQUIRE(hf_port > 0);
-    std::thread hf_thr([&]() { hf_srv.listen_after_bind(); });
+    Listener hf_listener(hf_srv);
 
     const std::string hf_base = "http://127.0.0.1:" + std::to_string(hf_port);
     const fs::path dest_dir = tmp_root / "models";
+    {
+        PullOptions opts;
+        opts.source = hf_base + "/stream.gguf";
+        opts.destination_dir = dest_dir.string();
+        opts.allow_insecure_loopback = true;
+        opts.max_download_bytes = 7;
+        uint64_t written = 0;
+        auto oversized = pull_model(opts, [&](const PullProgress& progress) { written = progress.downloaded_bytes; });
+        REQUIRE_FALSE(oversized.ok());
+        CHECK(oversized.error().code == ErrorCode::PayloadTooLarge);
+        CHECK(written <= 7);
+        opts.max_download_bytes = 8;
+        REQUIRE(pull_model(opts).ok());
+        opts.source = "hf://org/tiny";
+        opts.hf_base_url = hf_base;
+        auto declared = pull_model(opts);
+        REQUIRE_FALSE(declared.ok());
+        CHECK(declared.error().code == ErrorCode::PayloadTooLarge);
+    }
+    {
+        PullOptions opts;
+        opts.source = "hf://org/revision";
+        opts.destination_dir = dest_dir.string();
+        opts.hf_base_url = hf_base;
+        opts.allow_insecure_loopback = true;
+        for (auto rev : {std::string{"main"}, std::string(40, 'a')}) {
+            opts.revision = rev;
+            auto result = pull_model(opts);
+            REQUIRE_FALSE(result.ok());
+            REQUIRE(result.error().code == ErrorCode::ModelInvalid);
+        }
+        opts.revision = "main";
+        opts.source = "hf://org/tiny";
+        opts.strict = true;
+        auto unpinned = pull_model(opts);
+        REQUIRE_FALSE(unpinned.ok());
+        CHECK(unpinned.error().code == ErrorCode::Forbidden);
+        opts.expected_sha256 = expected_sha;
+        REQUIRE(pull_model(opts).ok());
+        opts.expected_sha256 = std::string(64, '0');
+        REQUIRE_FALSE(pull_model(opts).ok());
+    }
 
     {
         PullOptions popts;
@@ -822,6 +890,7 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         popts.auth_token = "secret-hf-token";
         popts.hf_base_url = hf_base;
         popts.strict = true;
+        popts.trust_upstream_lfs = true;
         popts.allow_insecure_loopback = true;
 
         auto pr = pull_model(popts);
@@ -836,6 +905,14 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         auto vr = verify_model_manifest(pr.value().model_dir);
         REQUIRE(vr.ok());
         REQUIRE(vr.value().files_verified == 1);
+        auto nested = fs::path(pr.value().model_dir) / "nested";
+        fs::create_directory(nested);
+        std::ofstream(nested / "extra.SAFETENSORS") << "unlisted";
+        CHECK_FALSE(verify_model_manifest(pr.value().manifest_path).ok());
+        CHECK_FALSE(pull_model(popts).ok());
+        REQUIRE(fs::exists(nested / "extra.SAFETENSORS"));
+        fs::remove(nested / "extra.SAFETENSORS");
+        CHECK(verify_model_manifest(pr.value().manifest_path).ok());
 
         {
             std::ofstream ofs(pr.value().files[0].local_path, std::ios::binary | std::ios::app);
@@ -863,6 +940,7 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         popts.destination_dir = dest_dir.string();
         popts.hf_base_url = hf_base;
         popts.strict = true;
+        popts.trust_upstream_lfs = true;
         popts.allow_insecure_loopback = true;
         auto pr = pull_model(popts);
         REQUIRE_FALSE(pr.ok());
@@ -919,19 +997,21 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         popts.destination_dir = idem_dest.string();
         popts.hf_base_url = hf_base;
         popts.strict = true;
+        popts.trust_upstream_lfs = true;
         popts.allow_insecure_loopback = true;
         auto pr1 = pull_model(popts);
         REQUIRE(pr1.ok());
         auto pr2 = pull_model(popts);
         REQUIRE(pr2.ok());
         REQUIRE(pr2.value().model_dir == pr1.value().model_dir);
+        for (auto invalid : {R"({"files":[]})", R"({"files":[{"filename":5,"sha256":"abc"}]})",
+                             R"({"files":[{"filename":"tiny.gguf","sha256":null}]})",
+                             R"({"resolved_revision":[],"files":[{}]})"}) {
+            std::ofstream(pr1.value().manifest_path) << invalid;
+            CHECK_FALSE(verify_model_manifest(pr1.value().model_dir).ok());
+        }
     }
 
-    hf_srv.stop();
-    cdn_srv.stop();
-    hf_thr.join();
-    cdn_thr.join();
-    fs::remove_all(tmp_root, ec);
 }
 
 TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tags/ps/show, auth, and mutation rejection",
@@ -1088,6 +1168,18 @@ TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tag
         REQUIRE(rpath);
         REQUIRE(rpath->status == 403);
 
+        // A shared server must not let one caller evict another caller's model.
+        const auto before = rt.list_resident_models();
+        REQUIRE(before.size() == 1);
+        auto zero = cli.Post("/api/generate", hdrs,
+            R"({"model":"ollama-tiny","stream":false,"prompt":"Hello","options":{"num_predict":1},"keep_alive":0})",
+            "application/json");
+        REQUIRE(zero);
+        REQUIRE(zero->status == 200);
+        const auto after = rt.list_resident_models();
+        REQUIRE(after.size() == 1);
+        CHECK(after.front().idle_timeout_seconds == before.front().idle_timeout_seconds);
+
         // Malformed keep_alive duration MUST return 400 InvalidArgument
         auto rbad_ka = cli.Post("/api/chat", hdrs,
             R"({"model":"ollama-tiny","stream":false,"keep_alive":"bogus_duration","messages":[{"role":"user","content":"hi"}]})",
@@ -1099,4 +1191,89 @@ TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tag
     srv.stop();
     std::error_code ec;
     fs::remove(key_file, ec);
+}
+
+TEST_CASE("Ollama emits only declared calls with object arguments", "[audit][ollama]") {
+    GenerationResult result;
+    for (auto status : {ToolCallStatus::Incomplete, ToolCallStatus::UnsupportedSyntax,
+                        ToolCallStatus::UnknownTool, ToolCallStatus::InvalidJson}) {
+        result.tool_calls.push_back({"", "bad", "{}", status, ""});
+    }
+    for (auto args : {"[1]", "{", "null"}) {
+        result.tool_calls.push_back({"", "bad", args, ToolCallStatus::Valid, ""});
+    }
+    result.tool_calls.push_back({"", "ok", "{}", ToolCallStatus::Valid, ""});
+    auto chunk = api::ollama::format_chat_chunk("test", "", true, &result);
+    auto calls = chunk.at("message").at("tool_calls");
+    REQUIRE(calls.size() == 1);
+    CHECK(calls.at(0).at("function").at("name") == "ok");
+}
+
+TEST_CASE("Listener enforces credentials, proxy peer and probe limits without weights", "[audit][listener]") {
+    AppConfig cfg;
+    cfg.server.port = 0;
+    cfg.security.authentication = "REQUIRED";
+    cfg.security.api_key_env.clear();
+    const auto file = fs::temp_directory_path() / RequestScheduler::generate_request_id();
+    const std::string key = "listener-test-key-123456";
+    std::ofstream(file) << key << "\n";
+    struct Cleanup { fs::path file; ~Cleanup() { std::error_code ec; fs::remove(file, ec); } } cleanup{file};
+    cfg.security.api_key_file = file.string();
+    InferenceRuntime runtime(cfg);
+    SECTION("header handling") {
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        auto check = [&](const httplib::Headers& headers, int status) {
+            auto r = client.Get("/v1/models", headers);
+            REQUIRE(r);
+            CHECK(r->status == status);
+        };
+        check({}, 401);
+        check({{"Authorization", "BEARER " + key}}, 200);
+        check({{"x-api-key", key}}, 200);
+        check({{"Authorization", "Bearer " + key}, {"x-api-key", key}}, 401);
+        check({{"Authorization", "Basic ignored"}, {"x-api-key", key}}, 401);
+        check({{"Authorization", "Bearer " + key}, {"authorization", "Bearer other"}}, 401);
+        check({{"x-api-key", key}, {"X-Api-Key", key}}, 401);
+    }
+    SECTION("Ollama rejects malformed fields before inference") {
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        const httplib::Headers headers{{"x-api-key", key}};
+        for (auto path : {"/api/chat", "/api/generate"}) {
+            for (auto body : {R"({"stream":"false","model":"test"})", R"({"prompt":123,"model":"test"})",
+                              R"({"raw":[],"model":"test"})", R"({"options":{"top_p":2},"model":"test"})",
+                              R"({"options":{"top_k":4294967296},"model":"test"})"}) {
+                auto r = client.Post(path, headers, body, "application/json");
+                REQUIRE(r);
+                CHECK(r->status == 400);
+                CHECK(nlohmann::json::parse(r->body).contains("error"));
+            }
+        }
+    }
+    SECTION("trusted proxies only") {
+        cfg.server.host = "0.0.0.0";
+        cfg.server.allow_cleartext_behind_trusted_proxy = true;
+        cfg.server.trusted_proxies = {"192.0.2.1"};
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        auto r = client.Get("/health/live", httplib::Headers{{"X-Forwarded-For", "192.0.2.1"}});
+        REQUIRE(r);
+        CHECK(r->status == 403);
+    }
+    SECTION("readiness shares rate limits") {
+        cfg.server.rate_limit_burst = cfg.server.rate_limit_rpm = 1;
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        auto first = client.Get("/health/ready");
+        REQUIRE(first);
+        CHECK(first->status == 503);
+        auto second = client.Get("/health/ready");
+        REQUIRE(second);
+        CHECK(second->status == 429);
+    }
 }

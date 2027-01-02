@@ -20,12 +20,15 @@ private:
     std::string pending_;
 };
 
+// Prefix of decoded text safe to emit while retaining possible partial stop strings.
+size_t streamable_utf8_prefix(std::string_view text, size_t max_stop_len) noexcept;
+
 // Validates whether a string is strictly valid UTF-8.
 bool is_valid_utf8(std::string_view text) noexcept;
 
 // Sanitizes model-generated output for terminal display by stripping ANSI CSI/OSC/DCS
 // escape sequences and dangerous control characters while preserving printable UTF-8,
-// newlines (\n), carriage returns (\r), and tabs (\t).
+// newlines (LF or CRLF) and tabs.
 std::string sanitize_for_terminal(std::string_view text);
 
 } // namespace llminfer

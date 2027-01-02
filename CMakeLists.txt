@@ -11,6 +11,7 @@ project(llminfer
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(BUILD_SHARED_LIBS "Build dependencies as shared libraries" OFF)
 option(LLMINFER_ENABLE_MLX "Enable native Apple Silicon MLX backend worker integration" OFF)
 option(LLMINFER_ENABLE_TLS "Enable OpenSSL TLS 1.2/1.3 support for HTTPS server" ON)
 option(LLMINFER_BUILD_SERVER "Build embedded HTTP/HTTPS REST server and OpenAI/Anthropic protocol adapters" ON)
@@ -116,7 +117,7 @@ if(WIN32)
         NOMINMAX
         _CRT_SECURE_NO_WARNINGS
     )
-    target_link_libraries(llminfer_core PUBLIC psapi ws2_32)
+    target_link_libraries(llminfer_core PUBLIC psapi ws2_32 advapi32)
 endif()
 
 llminfer_apply_warnings(llminfer_core)

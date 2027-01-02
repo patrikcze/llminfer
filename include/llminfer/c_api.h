@@ -15,6 +15,8 @@
  *   - Explicit ownership: every returned handle or string has a matching _free / _destroy call.
  *
  * THREAD-SAFETY & CALLBACK RULES:
+ *   - Runtime destruction closes admission and waits for active calls to finish.
+ *     Stop submitting new calls before destroy and never reuse a destroyed handle.
  *   - llminfer_cancel_token_cancel() is thread-safe and idempotent from any thread.
  *   - llminfer_runtime_is_ready() and llminfer_runtime_status_json() are safe to call
  *     concurrently while llminfer_generate() is running (non-blocking).

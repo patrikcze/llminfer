@@ -1,10 +1,16 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <locale>
+#include "core/sha256.hpp"
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "llminfer/chat_template.hpp"
 #include "llminfer/config.hpp"
@@ -66,11 +72,12 @@ TEST_CASE("Configuration parser rejects unknown keys and out-of-range values", "
             << "[model]\ncontext_size = 4096\nbatch_size = 512\nmicrobatch_size = 256\nprefix_cache_policy = \"off\"\n"
             << "[sampling]\ntemperature = 0.6\ntop_p = 0.9\nmax_tokens = 256\n"
             << "[server]\nhost = \"127.0.0.1\"\nport = 8080\nenable_prefix_cache = true\n"
-            << "[security]\nauthentication = \"required\"\n";
+            << "[security]\nauthentication = \"Required\"\n";
     }
     auto gres = load_config_file(good.string());
     fs::remove(good);
     REQUIRE(gres.ok());
+    REQUIRE(gres.value().security.authentication == "required");
     REQUIRE(gres.value().runtime.backend == BackendType::GGUF);
     REQUIRE(gres.value().model.context_size == 4096);
     REQUIRE(gres.value().model.prefix_cache_policy == PrefixCachePolicy::Off);
@@ -469,7 +476,7 @@ TEST_CASE("Media validation guards base64, headers, decompression bombs, and SSR
     REQUIRE(valid_uri.value()->media_type == "image/png");
     REQUIRE(valid_uri.value()->width == 1);
     REQUIRE(valid_uri.value()->height == 1);
-    REQUIRE_FALSE(valid_uri.value()->sha256_hex.empty());
+    CHECK(valid_uri.value()->sha256_hex == "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640");
 
     // Declared MIME mismatch rejected
     auto mime_mismatch = parse_image_base64(png_1x1_b64, "image/jpeg");
@@ -514,4 +521,153 @@ TEST_CASE("Media validation guards base64, headers, decompression bombs, and SSR
     auto too_many = collect_and_validate_request_images({msg}, strict_limits);
     REQUIRE_FALSE(too_many.ok());
     REQUIRE(too_many.error().code == ErrorCode::PayloadTooLarge);
+}
+
+TEST_CASE("Listener policy accepts only explicit local opt-out", "[audit][security]") {
+    ServerConfig server;
+    SecurityConfig security;
+    TlsConfig tls;
+    for (auto mode : {"Required", "REQUIRED", "invalid", ""}) {
+        security.authentication = mode;
+        CHECK_FALSE(validate_server_security_policy(server, security, tls, {}).ok());
+    }
+    security.authentication = "none";
+    CHECK(validate_server_security_policy(server, security, tls, {}).ok());
+    for (auto host : {"127.lan.internal", "127.0.0.1.example.org", "127.1", "127.0.0.256", "0127.0.0.1"}) {
+        server.host = host;
+        CHECK_FALSE(is_loopback_host(host));
+        CHECK_FALSE(validate_server_security_policy(server, security, tls, {}).ok());
+    }
+    CHECK(is_loopback_host("127.255.255.254"));
+    CHECK(is_loopback_host("0:0:0:0:0:0:0:1"));
+    CHECK(is_loopback_host("[::ffff:127.0.0.1]"));
+}
+
+TEST_CASE("Memory estimates saturate for extreme metadata", "[audit][hardware]") {
+    ModelMetadata m;
+    ModelLoadOptions opts;
+    m.head_count = 64;
+    m.embedding_length = 1;
+    CHECK(estimate_model_memory(m, opts, 1).kv_cache_bytes > 0);
+    m.layer_count = m.head_count_kv = m.embedding_length = UINT32_MAX;
+    opts.context_size = opts.batch_size = UINT32_MAX;
+    auto estimate = estimate_model_memory(m, opts, UINT32_MAX);
+    CHECK(estimate.total_bytes == UINT64_MAX);
+    CHECK(estimate.kv_cache_bytes == UINT64_MAX);
+    CHECK(estimate.compute_buffer_bytes == UINT64_MAX);
+}
+
+TEST_CASE("Cancellation racing with admission never stalls a full scheduler", "[scheduler]") {
+    RequestScheduler scheduler(1, 1);
+    CancelToken outer;
+    auto result = scheduler.execute("outer", outer, std::chrono::seconds(5), [&](double) {
+        for (int i = 0; i < 100; ++i) {
+            CancelToken token;
+            if (i == 0) token.cancel();
+            std::jthread cancel([token] { token.cancel(); });
+            auto queued = scheduler.execute("inner", token, std::chrono::seconds(1), [](double) {
+                return Result<void>::success();
+            });
+            REQUIRE_FALSE(queued.ok());
+            REQUIRE(queued.error().code == ErrorCode::Cancelled);
+        }
+        return Result<void>::success();
+    });
+    REQUIRE(result.ok());
+    CHECK(scheduler.stats().queued_requests == 0);
+}
+
+TEST_CASE("Stop holdback splits only between UTF-8 codepoints", "[utf8]") {
+    const std::string text = "Příliš žluťoučký 世界 🚀";
+    for (size_t stop = 0; stop <= text.size() + 2; ++stop) {
+        const auto count = streamable_utf8_prefix(text, stop);
+        const auto prefix = text.substr(0, count);
+        CHECK(is_valid_utf8(prefix));
+        CHECK(is_valid_utf8(text.substr(count)));
+        CHECK_NOTHROW(nlohmann::json(prefix).dump());
+        const auto limit = text.size() - std::min(text.size(), stop > 0 ? stop - 1 : 0);
+        CHECK(count <= limit);
+        CHECK(limit - count < 4);
+    }
+}
+
+TEST_CASE("Reject alternate representations of nonpublic destinations", "[audit][media]") {
+    for (auto host : {"localhost.", "metadata.google.internal.", "127.0.0.1.", "127.1", "2130706433",
+                      "0177.0.0.1", "0x7f000001", "[64:ff9b::7f00:1]", "[2002:7f00:1::]", "[::127.0.0.1]"}) {
+        CAPTURE(host);
+        CHECK_FALSE(validate_remote_image_url(std::string("https://") + host + "/").ok());
+    }
+    CHECK(validate_remote_image_url("https://example.org:443/").ok());
+}
+
+TEST_CASE("Untrusted strings cannot overwrite lines or leak token suffixes", "[audit][security]") {
+    CHECK(sanitize_for_terminal("č\r\n🚀\x9b") == "č\r\n🚀");
+    CHECK(sanitize_for_terminal("one\rtwo") == "onetwo");
+    CHECK(redact_sensitive("Bearer abc~:!$%tail").find("tail") == std::string::npos);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("JSON logging preserves one physical record per message", "[security][logging]") {
+    std::unique_ptr<FILE, decltype(&fclose)> capture(tmpfile(), fclose);
+    REQUIRE(capture);
+    int saved = dup(STDERR_FILENO);
+    REQUIRE(saved >= 0);
+    REQUIRE(dup2(fileno(capture.get()), STDERR_FILENO) >= 0);
+    init_logging("info", true);
+    log_error("quoted \"message\"\n{\"extra\":true}\nBearer hidden~:%tail");
+    spdlog::default_logger()->flush();
+    init_logging("warn");
+    const auto restored = dup2(saved, STDERR_FILENO);
+    close(saved);
+    REQUIRE(restored >= 0);
+    rewind(capture.get());
+    char line[1024]{};
+    REQUIRE(fgets(line, sizeof(line), capture.get()));
+    const auto record = nlohmann::json::parse(line);
+    CHECK(record.size() == 3);
+    CHECK(record.at("msg") == "quoted \"message\"\n{\"extra\":true}\nBearer [REDACTED]");
+    CHECK(fgetc(capture.get()) == EOF);
+}
+#endif
+
+TEST_CASE("Private saves replace readable files and refuse symlinks", "[security][save]") {
+    const auto dir = fs::temp_directory_path() / RequestScheduler::generate_request_id();
+    REQUIRE(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{dir};
+    const auto target = dir / "chat.json";
+    REQUIRE(save_private_file(target.string(), "first").ok());
+#if !defined(_WIN32)
+    CHECK(fs::status(target).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    fs::permissions(target, fs::perms::others_read, fs::perm_options::add);
+    fs::create_hard_link(target, dir / "original");
+#endif
+    REQUIRE(save_private_file(target.string(), "second").ok());
+    std::string data;
+    std::ifstream(target) >> data;
+    CHECK(data == "second");
+#if !defined(_WIN32)
+    CHECK(fs::status(target).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    std::ifstream(dir / "original") >> data;
+    CHECK(data == "first");
+    fs::create_symlink(target, dir / "link");
+    CHECK_FALSE(save_private_file((dir / "link").string(), "unsafe").ok());
+    std::ifstream(target) >> data;
+    CHECK(data == "second");
+#endif
+    CHECK_FALSE(save_private_file(dir.string(), "unsafe").ok());
+}
+
+TEST_CASE("Embedded digest length is independent of global digit grouping", "[security]") {
+    struct Grouped : std::numpunct<char> {
+        std::string do_grouping() const override { return "\3"; }
+    };
+    struct RestoreLocale {
+        std::locale previous;
+        ~RestoreLocale() { std::locale::global(previous); }
+    } restore;
+    std::locale::global(std::locale(restore.previous, new Grouped));
+    CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }

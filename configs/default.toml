@@ -54,7 +54,6 @@ enable_prefix_cache = false
 authentication = "required"
 api_key_file = ""
 api_key_env = "LLMINFER_API_KEY"
-allow_model_path_in_api = false
 
 [tls]
 enabled = false

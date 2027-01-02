@@ -130,19 +130,33 @@ Result<void> parse_ollama_options(const nlohmann::json& body, SamplingParams& sp
         return Error::make(ErrorCode::InvalidArgument, "'options' must be an object", {}, "options");
     }
     const auto& opt = body["options"];
-    if (opt.contains("temperature") && opt["temperature"].is_number()) sp.temperature = opt["temperature"].get<float>();
-    if (opt.contains("top_p") && opt["top_p"].is_number()) sp.top_p = opt["top_p"].get<float>();
-    if (opt.contains("top_k") && opt["top_k"].is_number_integer()) sp.top_k = opt["top_k"].get<int32_t>();
-    if (opt.contains("min_p") && opt["min_p"].is_number()) sp.min_p = opt["min_p"].get<float>();
-    if (opt.contains("repeat_penalty") && opt["repeat_penalty"].is_number()) sp.repeat_penalty = opt["repeat_penalty"].get<float>();
-    if (opt.contains("repeat_last_n") && opt["repeat_last_n"].is_number_integer()) sp.repeat_last_n = opt["repeat_last_n"].get<int32_t>();
-    if (opt.contains("presence_penalty") && opt["presence_penalty"].is_number()) sp.presence_penalty = opt["presence_penalty"].get<float>();
-    if (opt.contains("frequency_penalty") && opt["frequency_penalty"].is_number()) sp.frequency_penalty = opt["frequency_penalty"].get<float>();
-    if (opt.contains("num_predict") && opt["num_predict"].is_number_integer()) {
+    for (auto key : {"temperature", "top_p", "min_p", "repeat_penalty", "presence_penalty", "frequency_penalty"}) {
+        if (opt.contains(key) && !opt[key].is_number()) {
+            return Error::make(ErrorCode::InvalidArgument, std::string(key) + " must be numeric");
+        }
+    }
+    for (auto key : {"top_k", "repeat_last_n", "num_predict", "seed"}) {
+        if (!opt.contains(key)) continue;
+        const auto& value = opt[key];
+        const int64_t max = std::string_view(key) == "seed" ? int64_t{UINT32_MAX} : INT32_MAX;
+        if (!value.is_number_integer() || value < INT32_MIN || value > max ||
+            (value.is_number_unsigned() && value.get<uint64_t>() > static_cast<uint64_t>(max))) {
+            return Error::make(ErrorCode::InvalidArgument, std::string(key) + " must be an in-range integer");
+        }
+    }
+    if (opt.contains("temperature")) sp.temperature = opt["temperature"].get<float>();
+    if (opt.contains("top_p")) sp.top_p = opt["top_p"].get<float>();
+    if (opt.contains("top_k")) sp.top_k = opt["top_k"].get<int32_t>();
+    if (opt.contains("min_p")) sp.min_p = opt["min_p"].get<float>();
+    if (opt.contains("repeat_penalty")) sp.repeat_penalty = opt["repeat_penalty"].get<float>();
+    if (opt.contains("repeat_last_n")) sp.repeat_last_n = opt["repeat_last_n"].get<int32_t>();
+    if (opt.contains("presence_penalty")) sp.presence_penalty = opt["presence_penalty"].get<float>();
+    if (opt.contains("frequency_penalty")) sp.frequency_penalty = opt["frequency_penalty"].get<float>();
+    if (opt.contains("num_predict")) {
         const int32_t np = opt["num_predict"].get<int32_t>();
         if (np > 0) sp.max_tokens = np;
     }
-    if (opt.contains("seed") && opt["seed"].is_number_integer()) {
+    if (opt.contains("seed")) {
         sp.seed = static_cast<uint32_t>(opt["seed"].get<int64_t>());
     }
     if (opt.contains("stop")) {
@@ -150,11 +164,14 @@ Result<void> parse_ollama_options(const nlohmann::json& body, SamplingParams& sp
             sp.stop_sequences.push_back(opt["stop"].get<std::string>());
         } else if (opt["stop"].is_array()) {
             for (const auto& s : opt["stop"]) {
-                if (s.is_string()) sp.stop_sequences.push_back(s.get<std::string>());
+                if (!s.is_string()) return Error::make(ErrorCode::InvalidArgument, "stop entries must be strings");
+                sp.stop_sequences.push_back(s.get<std::string>());
             }
+        } else {
+            return Error::make(ErrorCode::InvalidArgument, "stop must be a string or string array");
         }
     }
-    return Result<void>::success();
+    return validate_sampling_params(sp);
 }
 
 Result<void> parse_ollama_format(const nlohmann::json& body, SamplingParams& sp) {
@@ -269,7 +286,7 @@ nlohmann::json build_ps(const InferenceRuntime& runtime) {
     return nlohmann::json{{"models", arr}};
 }
 
-Result<nlohmann::json> build_show(const InferenceRuntime& runtime, const nlohmann::json& body) {
+Result<nlohmann::json> build_show(const InferenceRuntime& runtime, const nlohmann::json& body) try {
     std::string model_name;
     if (body.contains("model") && body["model"].is_string()) {
         model_name = body["model"].get<std::string>();
@@ -319,16 +336,25 @@ Result<nlohmann::json> build_show(const InferenceRuntime& runtime, const nlohman
         };
     }
     return Error::make(ErrorCode::ModelNotFound, "Model '" + model_name + "' not found", {}, "model");
+} catch (const nlohmann::json::exception&) {
+    return Error::make(ErrorCode::InvalidArgument, "Invalid JSON field type or structure");
 }
 
 Result<ParsedOllamaRequest> parse_chat_request(
     const nlohmann::json& body,
     const InferenceRuntime& runtime,
-    const std::string& client_boundary) {
+    const std::string& client_boundary) try {
     if (!body.is_object()) {
         return Error::make(ErrorCode::InvalidArgument, "Request body must be a JSON object");
     }
+    if ((body.contains("stream") && !body["stream"].is_boolean()) ||
+        (body.contains("raw") && !body["raw"].is_boolean()) ||
+        (body.contains("prompt") && !body["prompt"].is_string()) ||
+        (body.contains("system") && !body["system"].is_string())) {
+        return Error::make(ErrorCode::InvalidArgument, "Invalid stream, raw, prompt or system field type");
+    }
     ParsedOllamaRequest out;
+    if (auto r = parse_ollama_options(body, out.gen_req.sampling); !r.ok()) return r.error();
     auto mres = validate_model_field(body, runtime, out.gen_req.model);
     if (!mres.ok()) return mres.error();
 
@@ -375,29 +401,40 @@ Result<ParsedOllamaRequest> parse_chat_request(
             if (!fn.contains("name") || !fn["name"].is_string()) continue;
             ToolDefinition td;
             td.name = fn["name"].get<std::string>();
+            if (fn.contains("description") && !fn["description"].is_string()) {
+                return Error::make(ErrorCode::InvalidArgument, "Tool description must be a string");
+            }
             td.description = fn.value("description", "");
             if (fn.contains("parameters")) td.parameters_json = fn["parameters"].dump();
             out.gen_req.tools.push_back(std::move(td));
         }
     }
 
-    if (auto r = parse_ollama_options(body, out.gen_req.sampling); !r.ok()) return r.error();
     if (auto r = parse_ollama_format(body, out.gen_req.sampling); !r.ok()) return r.error();
     out.gen_req.session_boundary_id = client_boundary;
     auto ka_res = parse_keep_alive(body);
     if (!ka_res.ok()) return ka_res.error();
     out.keep_alive_seconds = ka_res.value();
     return out;
+} catch (const nlohmann::json::exception&) {
+    return Error::make(ErrorCode::InvalidArgument, "Invalid JSON field type or structure");
 }
 
 Result<ParsedOllamaRequest> parse_generate_request(
     const nlohmann::json& body,
     const InferenceRuntime& runtime,
-    const std::string& client_boundary) {
+    const std::string& client_boundary) try {
     if (!body.is_object()) {
         return Error::make(ErrorCode::InvalidArgument, "Request body must be a JSON object");
     }
+    if ((body.contains("stream") && !body["stream"].is_boolean()) ||
+        (body.contains("raw") && !body["raw"].is_boolean()) ||
+        (body.contains("prompt") && !body["prompt"].is_string()) ||
+        (body.contains("system") && !body["system"].is_string())) {
+        return Error::make(ErrorCode::InvalidArgument, "Invalid stream, raw, prompt or system field type");
+    }
     ParsedOllamaRequest out;
+    if (auto r = parse_ollama_options(body, out.gen_req.sampling); !r.ok()) return r.error();
     auto mres = validate_model_field(body, runtime, out.gen_req.model);
     if (!mres.ok()) return mres.error();
 
@@ -433,19 +470,20 @@ Result<ParsedOllamaRequest> parse_generate_request(
     if (body.contains("think") && body["think"].is_boolean()) {
         out.gen_req.expose_reasoning = body["think"].get<bool>();
     }
-    if (auto r = parse_ollama_options(body, out.gen_req.sampling); !r.ok()) return r.error();
     if (auto r = parse_ollama_format(body, out.gen_req.sampling); !r.ok()) return r.error();
     out.gen_req.session_boundary_id = client_boundary;
     auto ka_res = parse_keep_alive(body);
     if (!ka_res.ok()) return ka_res.error();
     out.keep_alive_seconds = ka_res.value();
     return out;
+} catch (const nlohmann::json::exception&) {
+    return Error::make(ErrorCode::InvalidArgument, "Invalid JSON field type or structure");
 }
 
 Result<std::vector<std::string>> parse_embed_request(
     const nlohmann::json& body,
     const InferenceRuntime& runtime,
-    std::string& out_model) {
+    std::string& out_model) try {
     if (!body.is_object()) {
         return Error::make(ErrorCode::InvalidArgument, "Request body must be a JSON object");
     }
@@ -469,6 +507,8 @@ Result<std::vector<std::string>> parse_embed_request(
         return Error::make(ErrorCode::InvalidArgument, "Missing required 'input' field", {}, "input");
     }
     return inputs;
+} catch (const nlohmann::json::exception&) {
+    return Error::make(ErrorCode::InvalidArgument, "Invalid JSON field type or structure");
 }
 
 nlohmann::json format_chat_chunk(
@@ -483,8 +523,9 @@ nlohmann::json format_chat_chunk(
     if (final_res && !final_res->tool_calls.empty()) {
         nlohmann::json tcs = nlohmann::json::array();
         for (const auto& tc : final_res->tool_calls) {
-            nlohmann::json args = nlohmann::json::object();
-            try { args = nlohmann::json::parse(tc.arguments_json); } catch (...) {}
+            if (tc.status != ToolCallStatus::Valid || tc.name.empty()) continue;
+            auto args = nlohmann::json::parse(tc.arguments_json, nullptr, false);
+            if (!args.is_object()) continue;
             tcs.push_back({
                 {"function", {
                     {"name", tc.name},
@@ -492,7 +533,7 @@ nlohmann::json format_chat_chunk(
                 }}
             });
         }
-        msg["tool_calls"] = std::move(tcs);
+        if (!tcs.empty()) msg["tool_calls"] = std::move(tcs);
     }
 
     nlohmann::json j = {
