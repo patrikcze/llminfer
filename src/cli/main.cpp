@@ -771,14 +771,13 @@ int cmd_chat(const AppConfig& cfg, const CommonCliOpts& o) {
             for (const auto& m : history) {
                 arr.push_back({{"role", role_name(m.role)}, {"content", m.content}});
             }
-            std::ofstream ofs(path);
-            if (!ofs.is_open()) {
-                std::cerr << "Error: cannot open file for writing: " << path << "\n";
+            const auto payload = nlohmann::json{{"model", st.active_model_alias}, {"messages", arr}}.dump(2) + "\n";
+            auto saved = save_private_file(path, payload);
+            if (!saved.ok()) {
+                std::cerr << "Error: " << saved.error().format() << ": " << sanitize_for_terminal(path) << "\n";
             } else {
-                ofs << nlohmann::json({{"model", st.active_model_alias}, {"messages", arr}}).dump(2) << "\n";
-                ofs.close();
-                set_owner_only_permissions(path);
-                std::cout << "[Saved conversation (" << history.size() << " messages) to " << path << " with owner-only permissions]\n\n";
+                std::cout << "[Saved conversation (" << history.size() << " messages) to "
+                          << sanitize_for_terminal(path) << " with owner-only permissions]\n\n";
             }
             continue;
         }

@@ -58,6 +58,9 @@ private:
     std::unordered_map<std::string, Bucket> buckets_;
 };
 
+// Publish a private regular file without following destination symlinks.
+Result<void> save_private_file(const std::string& path, std::string_view contents);
+
 // Restricts file permissions to owner-only (0600 on POSIX) for saved conversations or secret files.
 Result<void> set_owner_only_permissions(const std::string& path);
 

@@ -627,3 +627,33 @@ TEST_CASE("JSON logging preserves one physical record per message", "[security][
     CHECK(fgetc(capture.get()) == EOF);
 }
 #endif
+
+TEST_CASE("Private saves replace readable files and refuse symlinks", "[security][save]") {
+    const auto dir = fs::temp_directory_path() / RequestScheduler::generate_request_id();
+    REQUIRE(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{dir};
+    const auto target = dir / "chat.json";
+    REQUIRE(save_private_file(target.string(), "first").ok());
+#if !defined(_WIN32)
+    CHECK(fs::status(target).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    fs::permissions(target, fs::perms::others_read, fs::perm_options::add);
+    fs::create_hard_link(target, dir / "original");
+#endif
+    REQUIRE(save_private_file(target.string(), "second").ok());
+    std::string data;
+    std::ifstream(target) >> data;
+    CHECK(data == "second");
+#if !defined(_WIN32)
+    CHECK(fs::status(target).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    std::ifstream(dir / "original") >> data;
+    CHECK(data == "first");
+    fs::create_symlink(target, dir / "link");
+    CHECK_FALSE(save_private_file((dir / "link").string(), "unsafe").ok());
+    std::ifstream(target) >> data;
+    CHECK(data == "second");
+#endif
+    CHECK_FALSE(save_private_file(dir.string(), "unsafe").ok());
+}

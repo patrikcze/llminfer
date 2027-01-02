@@ -10,9 +10,14 @@
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <sddl.h>
 #else
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -227,6 +232,57 @@ bool RateLimiter::allow(const std::string& client_key) {
         return true;
     }
     return false;
+}
+
+Result<void> save_private_file(const std::string& path, std::string_view contents) {
+    if (path.empty() || path.find('\0') != path.npos) {
+        return Error::make(ErrorCode::InvalidArgument, "Invalid save path");
+    }
+    const fs::path target(path);
+    std::error_code ec;
+    const auto status = fs::symlink_status(target, ec);
+    if ((ec && ec != std::errc::no_such_file_or_directory) ||
+        (fs::exists(status) && !fs::is_regular_file(status))) {
+        return Error::make(ErrorCode::Forbidden, "Save target must be a regular file");
+    }
+    // Never truncate the destination in place. A pre-existing file can be
+    // world-readable, already open elsewhere, or hard-linked to another file.
+    const auto failure = Error::make(ErrorCode::InternalError, "Cannot securely save conversation");
+#if defined(_WIN32)
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr)) return failure;
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+    const auto tmp = target.parent_path() / (L".llminfer-" + std::to_wstring(GetCurrentProcessId()) +
+                                              L"-" + std::to_wstring(GetTickCount64()) + L".tmp");
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LocalFree(descriptor);
+    if (file == INVALID_HANDLE_VALUE) return failure;
+    DWORD written = 0;
+    const bool ok = contents.size() <= MAXDWORD &&
+                    WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr) &&
+                    written == contents.size();
+    if (!CloseHandle(file) || !ok || !MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return failure;
+    }
+#else
+    auto tmp = (target.parent_path() / ".llminfer-XXXXXX").string();
+    const int fd = mkstemp(tmp.data()); // exclusive creation with mode 0600
+    if (fd < 0) return failure;
+    bool ok = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fchmod(fd, 0600) == 0;
+    while (ok && !contents.empty()) {
+        const auto written = ::write(fd, contents.data(), contents.size());
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) ok = false;
+        else contents.remove_prefix(static_cast<size_t>(written));
+    }
+    if (::close(fd) != 0 || !ok || ::rename(tmp.c_str(), target.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return failure;
+    }
+#endif
+    return Result<void>::success();
 }
 
 Result<void> set_owner_only_permissions(const std::string& path) {
