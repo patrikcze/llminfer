@@ -60,6 +60,18 @@ int main(void) {
         CHECK(rt != NULL && err == NULL);
         CHECK(!llminfer_runtime_is_ready(rt));
 
+        /* A successful call must clear stale errors, including with no models loaded. */
+        char* list = NULL;
+        err = (llminfer_error_t*)rt;
+        CHECK(llminfer_models_list_json(rt, &list, &err) == LLMINFER_STATUS_OK);
+        CHECK(list != NULL && err == NULL);
+        llminfer_string_free(list);
+        llminfer_generation_result_t* invalid = (llminfer_generation_result_t*)rt;
+        CHECK(llminfer_generate_v3(rt, NULL, NULL, NULL, NULL, &invalid, &err) == LLMINFER_STATUS_INVALID_ARGUMENT);
+        CHECK(invalid == NULL && err != NULL);
+        llminfer_error_free(err);
+        err = NULL;
+
         char* caps = NULL;
         CHECK(llminfer_runtime_capabilities_json(rt, false, &caps, &err) == LLMINFER_STATUS_OK);
         CHECK(caps != NULL && strstr(caps, "gguf") != NULL);

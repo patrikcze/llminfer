@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 
 #include <nlohmann/json.hpp>
 
@@ -21,35 +22,36 @@
 
 struct llminfer_runtime {
     std::unique_ptr<llminfer::InferenceRuntime> impl;
-    mutable std::mutex lifecycle_mu;
     mutable std::condition_variable lifecycle_cv;
     mutable uint64_t active_calls = 0;
-    bool destroying = false;
-
-    bool enter_call() const noexcept {
-        std::lock_guard<std::mutex> lock(lifecycle_mu);
-        if (destroying || !impl) return false;
-        ++active_calls;
-        return true;
-    }
-
-    void leave_call() const noexcept {
-        std::lock_guard<std::mutex> lock(lifecycle_mu);
-        if (active_calls > 0) --active_calls;
-        if (active_calls == 0 && destroying) {
-            lifecycle_cv.notify_all();
-        }
-    }
 };
+
+namespace {
+// Admission must not touch the handle until it is known to be live. A lock
+// inside the handle could itself be destroyed while another thread enters.
+std::mutex handles_mu;
+std::unordered_set<const llminfer_runtime_t*> live_handles;
 
 struct RuntimeCallGuard {
-    const llminfer_runtime_t* rt = nullptr;
+    const llminfer_runtime_t* rt;
     bool entered = false;
-    explicit RuntimeCallGuard(const llminfer_runtime_t* r) : rt(r), entered(r ? r->enter_call() : false) {}
+
+    explicit RuntimeCallGuard(const llminfer_runtime_t* r) : rt(r) {
+        std::lock_guard lock(handles_mu);
+        if (live_handles.contains(rt)) {
+            ++rt->active_calls;
+            entered = true;
+        }
+    }
+    RuntimeCallGuard(const RuntimeCallGuard&) = delete;
+    RuntimeCallGuard& operator=(const RuntimeCallGuard&) = delete;
     ~RuntimeCallGuard() {
-        if (entered && rt) rt->leave_call();
+        if (!entered) return;
+        std::lock_guard lock(handles_mu);
+        if (--rt->active_calls == 0) rt->lifecycle_cv.notify_all();
     }
 };
+} // namespace
 
 struct llminfer_cancel_token {
     llminfer::CancelToken token;
@@ -615,9 +617,13 @@ llminfer_status_t llminfer_runtime_create(
         auto init_r = rt->initialize(false);
         if (!init_r.ok()) return set_err_from(out_err, init_r.error());
 
-        auto* handle = new llminfer_runtime();
+        auto handle = std::make_unique<llminfer_runtime>();
         handle->impl = std::move(rt);
-        *out_rt = handle;
+        {
+            std::lock_guard lock(handles_mu);
+            live_handles.insert(handle.get());
+        }
+        *out_rt = handle.release();
         return LLMINFER_STATUS_OK;
     } catch (const std::exception& e) {
         return set_err(out_err, LLMINFER_STATUS_INTERNAL_ERROR, e.what());
@@ -629,20 +635,12 @@ llminfer_status_t llminfer_runtime_create(
 void llminfer_runtime_destroy(llminfer_runtime_t* rt) {
     try {
         if (!rt) return;
-        llminfer::InferenceRuntime* impl_ptr = nullptr;
         {
-            std::lock_guard<std::mutex> lock(rt->lifecycle_mu);
-            rt->destroying = true;
-            impl_ptr = rt->impl.get();
-        }
-        // Trigger cooperative cancellation/shutdown outside the lock before draining active calls.
-        if (impl_ptr) {
-            impl_ptr->shutdown();
-        }
-        {
-            std::unique_lock<std::mutex> lock(rt->lifecycle_mu);
+            std::unique_lock lock(handles_mu);
+            if (!live_handles.erase(rt)) return;
             rt->lifecycle_cv.wait(lock, [rt] { return rt->active_calls == 0; });
         }
+        // InferenceRuntime's destructor shuts down backends after calls drain.
         delete rt;
     } catch (...) {
     }
@@ -1143,10 +1141,13 @@ llminfer_status_t llminfer_models_list_json(
     llminfer_runtime_t* rt,
     char** out_json,
     llminfer_error_t** out_err) {
-    if (!rt || !rt->impl || !out_json) {
-        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and out_json must not be null");
-    }
     try {
+        if (out_err) *out_err = nullptr;
+        if (out_json) *out_json = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !out_json) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and out_json must not be null");
+        }
         nlohmann::json j = nlohmann::json::object();
         nlohmann::json resident = nlohmann::json::array();
         for (const auto& m : rt->impl->list_resident_models()) {
@@ -1193,10 +1194,12 @@ llminfer_status_t llminfer_model_load_named(
     llminfer_runtime_t* rt,
     const char* id_or_alias,
     llminfer_error_t** out_err) {
-    if (!rt || !rt->impl || !id_or_alias || !*id_or_alias) {
-        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and id_or_alias must not be null/empty");
-    }
     try {
+        if (out_err) *out_err = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !id_or_alias || !*id_or_alias) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and id_or_alias must not be null/empty");
+        }
         auto r = rt->impl->load_model_named(id_or_alias);
         if (!r.ok()) return set_err_from(out_err, r.error());
         return LLMINFER_STATUS_OK;
@@ -1211,10 +1214,12 @@ llminfer_status_t llminfer_model_unload_named(
     llminfer_runtime_t* rt,
     const char* id_or_alias,
     llminfer_error_t** out_err) {
-    if (!rt || !rt->impl || !id_or_alias || !*id_or_alias) {
-        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and id_or_alias must not be null/empty");
-    }
     try {
+        if (out_err) *out_err = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !id_or_alias || !*id_or_alias) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and id_or_alias must not be null/empty");
+        }
         auto r = rt->impl->unload_model_named(id_or_alias);
         if (!r.ok()) return set_err_from(out_err, r.error());
         return LLMINFER_STATUS_OK;
@@ -1240,10 +1245,12 @@ llminfer_status_t llminfer_model_register_json(
     llminfer_runtime_t* rt,
     const char* config_json_utf8,
     llminfer_error_t** out_err) {
-    if (!rt || !rt->impl || !config_json_utf8 || !*config_json_utf8) {
-        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and config_json_utf8 must not be null/empty");
-    }
     try {
+        if (out_err) *out_err = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !config_json_utf8 || !*config_json_utf8) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt and config_json_utf8 must not be null/empty");
+        }
         nlohmann::json j = nlohmann::json::parse(config_json_utf8);
         if (!j.is_object()) {
             return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "Model registration config must be a JSON object");
@@ -1290,13 +1297,16 @@ llminfer_status_t llminfer_generate_v3(
     void* user_data,
     llminfer_generation_result_t** out_result,
     llminfer_error_t** out_err) {
-    if (!rt || !rt->impl || !opts || !out_result) {
-        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt, opts, and out_result must not be null");
-    }
-    if (opts->struct_size != sizeof(llminfer_generate_v3_options_t)) {
-        return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH, "llminfer_generate_v3_options_t.struct_size mismatch");
-    }
     try {
+        if (out_err) *out_err = nullptr;
+        if (out_result) *out_result = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !opts || !out_result) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt, opts, and out_result must not be null");
+        }
+        if (opts->struct_size != sizeof(llminfer_generate_v3_options_t)) {
+            return set_err(out_err, LLMINFER_STATUS_ABI_MISMATCH, "llminfer_generate_v3_options_t.struct_size mismatch");
+        }
         int32_t raw_policy = 0;
         std::memcpy(&raw_policy, &opts->prefix_cache_policy, sizeof(raw_policy));
         if (raw_policy != static_cast<int32_t>(LLMINFER_PREFIX_CACHE_OFF) &&
@@ -1406,10 +1416,13 @@ llminfer_status_t llminfer_embed_json(
     llminfer_cancel_token_t* cancel,
     char** out_json,
     llminfer_error_t** out_err) {
-    if (!rt || !rt->impl || !inputs_json_utf8 || !out_json) {
-        return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt, inputs_json_utf8, and out_json must not be null");
-    }
     try {
+        if (out_err) *out_err = nullptr;
+        if (out_json) *out_json = nullptr;
+        RuntimeCallGuard guard(rt);
+        if (!guard.entered || !inputs_json_utf8 || !out_json) {
+            return set_err(out_err, LLMINFER_STATUS_INVALID_ARGUMENT, "rt, inputs_json_utf8, and out_json must not be null");
+        }
         nlohmann::json j = nlohmann::json::parse(inputs_json_utf8);
         std::vector<std::string> inputs;
         if (j.is_string()) {
