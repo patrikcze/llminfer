@@ -6,8 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
+#include "core/sha256.hpp"
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -35,19 +34,6 @@ uint32_t read_be32(const uint8_t* p) {
 
 uint16_t read_le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8U));
-}
-
-// Dual 64-bit deterministic content fingerprint (transport-independent, zero OpenSSL dependency in core).
-std::string compute_content_fingerprint(const uint8_t* data, size_t len) {
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 1099511628211ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h1 = (h1 ^ data[i]) * 1099511628211ULL;
-        h2 = (h2 ^ static_cast<uint8_t>(data[i] ^ 0x5AU)) * 14695981039346656037ULL;
-    }
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16) << h2;
-    return oss.str();
 }
 
 std::string to_lower_ascii(std::string_view s) {
@@ -283,7 +269,9 @@ Result<std::shared_ptr<const ImagePayload>> validate_image_bytes(
     }
 
     auto payload = std::make_shared<ImagePayload>();
-    payload->sha256_hex = compute_content_fingerprint(bytes.data(), bytes.size());
+    Sha256Hasher hasher;
+    hasher.update(bytes.data(), bytes.size());
+    payload->sha256_hex = hasher.final_hex();
     payload->bytes = std::move(bytes);
     payload->media_type = detected_type;
     payload->width = w;

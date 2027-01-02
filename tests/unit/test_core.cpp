@@ -469,7 +469,7 @@ TEST_CASE("Media validation guards base64, headers, decompression bombs, and SSR
     REQUIRE(valid_uri.value()->media_type == "image/png");
     REQUIRE(valid_uri.value()->width == 1);
     REQUIRE(valid_uri.value()->height == 1);
-    REQUIRE_FALSE(valid_uri.value()->sha256_hex.empty());
+    CHECK(valid_uri.value()->sha256_hex == "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640");
 
     // Declared MIME mismatch rejected
     auto mime_mismatch = parse_image_base64(png_1x1_b64, "image/jpeg");
