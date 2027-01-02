@@ -483,8 +483,9 @@ nlohmann::json format_chat_chunk(
     if (final_res && !final_res->tool_calls.empty()) {
         nlohmann::json tcs = nlohmann::json::array();
         for (const auto& tc : final_res->tool_calls) {
-            nlohmann::json args = nlohmann::json::object();
-            try { args = nlohmann::json::parse(tc.arguments_json); } catch (...) {}
+            if (tc.status != ToolCallStatus::Valid || tc.name.empty()) continue;
+            auto args = nlohmann::json::parse(tc.arguments_json, nullptr, false);
+            if (!args.is_object()) continue;
             tcs.push_back({
                 {"function", {
                     {"name", tc.name},
@@ -492,7 +493,7 @@ nlohmann::json format_chat_chunk(
                 }}
             });
         }
-        msg["tool_calls"] = std::move(tcs);
+        if (!tcs.empty()) msg["tool_calls"] = std::move(tcs);
     }
 
     nlohmann::json j = {

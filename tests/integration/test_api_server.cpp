@@ -12,6 +12,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "api/ollama/ollama_adapter.hpp"
 #include "llminfer/config.hpp"
 #include "llminfer/model_downloader.hpp"
 #include "llminfer/model_manager.hpp"
@@ -1099,4 +1100,20 @@ TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tag
     srv.stop();
     std::error_code ec;
     fs::remove(key_file, ec);
+}
+
+TEST_CASE("Ollama emits only declared calls with object arguments", "[audit][ollama]") {
+    GenerationResult result;
+    for (auto status : {ToolCallStatus::Incomplete, ToolCallStatus::UnsupportedSyntax,
+                        ToolCallStatus::UnknownTool, ToolCallStatus::InvalidJson}) {
+        result.tool_calls.push_back({"", "bad", "{}", status, ""});
+    }
+    for (auto args : {"[1]", "{", "null"}) {
+        result.tool_calls.push_back({"", "bad", args, ToolCallStatus::Valid, ""});
+    }
+    result.tool_calls.push_back({"", "ok", "{}", ToolCallStatus::Valid, ""});
+    auto chunk = api::ollama::format_chat_chunk("test", "", true, &result);
+    auto calls = chunk.at("message").at("tool_calls");
+    REQUIRE(calls.size() == 1);
+    CHECK(calls.at(0).at("function").at("name") == "ok");
 }
