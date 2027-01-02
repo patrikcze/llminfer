@@ -715,26 +715,19 @@ public:
                 return false;
             }
 
-            const size_t holdback = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
-            if (pending_emit.size() > holdback) {
-                size_t emit_len = pending_emit.size() - holdback;
-                while (emit_len > 0 &&
-                       (static_cast<unsigned char>(pending_emit[emit_len]) & 0xC0U) == 0x80U) {
-                    --emit_len;
-                }
-                if (emit_len > 0) {
-                    std::string safe_chunk = pending_emit.substr(0, emit_len);
-                    pending_emit.erase(0, emit_len);
-                    full_output += safe_chunk;
-                    if (on_event) {
-                        GenerationEvent ev;
-                        ev.type = GenerationEventType::TextDelta;
-                        ev.text = safe_chunk;
-                        if (!on_event(ev)) {
-                            finish_reason = FinishReason::Cancelled;
-                            pending_emit.clear();
-                            return false;
-                        }
+            const size_t emit_len = streamable_utf8_prefix(pending_emit, max_stop_len);
+            if (emit_len > 0) {
+                std::string safe_chunk = pending_emit.substr(0, emit_len);
+                pending_emit.erase(0, emit_len);
+                full_output += safe_chunk;
+                if (on_event) {
+                    GenerationEvent ev;
+                    ev.type = GenerationEventType::TextDelta;
+                    ev.text = safe_chunk;
+                    if (!on_event(ev)) {
+                        finish_reason = FinishReason::Cancelled;
+                        pending_emit.clear();
+                        return false;
                     }
                 }
             }
@@ -1890,8 +1883,8 @@ private:
                 }
 
                 // Stream safe prefix outside stop-sequence holdback
-                if (slot.pending_emit.size() > slot.max_stop_len) {
-                    const size_t emit_len = slot.pending_emit.size() - slot.max_stop_len;
+                const size_t emit_len = streamable_utf8_prefix(slot.pending_emit, slot.max_stop_len);
+                if (emit_len > 0) {
                     std::string chunk = slot.pending_emit.substr(0, emit_len);
                     slot.pending_emit.erase(0, emit_len);
                     slot.full_output += chunk;

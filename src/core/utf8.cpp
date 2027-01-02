@@ -109,6 +109,14 @@ std::string StreamingUtf8Decoder::flush() {
     return out;
 }
 
+size_t streamable_utf8_prefix(std::string_view text, size_t max_stop_len) noexcept {
+    if (max_stop_len <= 1) return text.size();
+    if (text.size() < max_stop_len) return 0;
+    size_t length = text.size() - (max_stop_len - 1);
+    while (length && (static_cast<unsigned char>(text[length]) & 0xC0U) == 0x80U) --length;
+    return length;
+}
+
 bool is_valid_utf8(std::string_view text) noexcept {
     size_t i = 0;
     const size_t n = text.size();

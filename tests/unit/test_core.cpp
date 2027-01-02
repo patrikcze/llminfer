@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <nlohmann/json.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -569,4 +570,18 @@ TEST_CASE("Cancellation racing with admission never stalls a full scheduler", "[
     });
     REQUIRE(result.ok());
     CHECK(scheduler.stats().queued_requests == 0);
+}
+
+TEST_CASE("Stop holdback splits only between UTF-8 codepoints", "[utf8]") {
+    const std::string text = "Příliš žluťoučký 世界 🚀";
+    for (size_t stop = 0; stop <= text.size() + 2; ++stop) {
+        const auto count = streamable_utf8_prefix(text, stop);
+        const auto prefix = text.substr(0, count);
+        CHECK(is_valid_utf8(prefix));
+        CHECK(is_valid_utf8(text.substr(count)));
+        CHECK_NOTHROW(nlohmann::json(prefix).dump());
+        const auto limit = text.size() - std::min(text.size(), stop > 0 ? stop - 1 : 0);
+        CHECK(count <= limit);
+        CHECK(limit - count < 4);
+    }
 }
