@@ -11,6 +11,7 @@ project(llminfer
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(BUILD_SHARED_LIBS "Build dependencies as shared libraries" OFF)
 option(LLMINFER_ENABLE_MLX "Enable native Apple Silicon MLX backend worker integration" OFF)
 option(LLMINFER_ENABLE_TLS "Enable OpenSSL TLS 1.2/1.3 support for HTTPS server" ON)
 option(LLMINFER_BUILD_SERVER "Build embedded HTTP/HTTPS REST server and OpenAI/Anthropic protocol adapters" ON)

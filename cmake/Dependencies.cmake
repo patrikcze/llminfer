@@ -20,6 +20,7 @@ if(LLMINFER_BUILD_CLI)
     FetchContent_Declare(
         cli11
         URL "https://github.com/CLIUtils/CLI11/archive/${LLMINFER_CLI11_COMMIT}.tar.gz"
+        URL_HASH SHA256=3095f7b84c0d3944675f5efc2915bfea373cfb3774b08819b79ef04092e18aae
     )
     set(CLI11_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(CLI11_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -30,6 +31,7 @@ endif()
 FetchContent_Declare(
     nlohmann_json
     URL "https://github.com/nlohmann/json/archive/${LLMINFER_JSON_COMMIT}.tar.gz"
+    URL_HASH SHA256=13ef31d691947940a08909f8e0772f1d7d68e5da1678ee812a49c4bb0c996b2f
 )
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
@@ -38,6 +40,7 @@ set(JSON_Install OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     spdlog
     URL "https://github.com/gabime/spdlog/archive/${LLMINFER_SPDLOG_COMMIT}.tar.gz"
+    URL_HASH SHA256=c6dee844e35a54cc80e3ab76aae2310763e0b49c7397549dfa4d4657d9737138
 )
 set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
 set(SPDLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -47,6 +50,7 @@ set(SPDLOG_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     tomlplusplus
     URL "https://github.com/marzer/tomlplusplus/archive/${LLMINFER_TOMLPP_COMMIT}.tar.gz"
+    URL_HASH SHA256=036275301932ec0991885c59d38e8850a119a219b9dc543101432bbcc1f21207
 )
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -56,6 +60,7 @@ if(LLMINFER_BUILD_SERVER)
     FetchContent_Declare(
         httplib
         URL "https://github.com/yhirose/cpp-httplib/archive/${LLMINFER_HTTPLIB_COMMIT}.tar.gz"
+        URL_HASH SHA256=499f8e0bc1d1fd5c384d80ffc7872371e6c2ccb34ad7a80dbcae14796c9fedb8
     )
     set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
     set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
@@ -100,6 +105,7 @@ else()
     FetchContent_Declare(
         llama_cpp
         URL "https://github.com/ggml-org/llama.cpp/archive/${LLMINFER_LLAMA_COMMIT}.tar.gz"
+        URL_HASH SHA256=eb64f6f54e369c9b2faf067690c50a9b831a7f6ea108a608531ba7d3569406d2
     )
     FetchContent_MakeAvailable(llama_cpp)
 endif()
@@ -125,6 +131,7 @@ if(LLMINFER_BUILD_TESTS)
     FetchContent_Declare(
         Catch2
         URL "https://github.com/catchorg/Catch2/archive/${LLMINFER_CATCH2_COMMIT}.tar.gz"
+        URL_HASH SHA256=66e15ad3f8896fb1a4ef9a868b1de573be766f45c9495eb3c4ba4cc944ea4e22
     )
     set(CATCH_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
     set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
