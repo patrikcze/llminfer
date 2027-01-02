@@ -733,10 +733,21 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
     REQUIRE_FALSE(validate_safe_relative_filename("C:evil.gguf").ok());
 
     const std::string fixture_payload = "GGUF_TEST_PAYLOAD_PHASE4_VERIFIED_BYTES";
-    const fs::path tmp_root = fs::temp_directory_path() / "llminfer_dl_test_root";
+    const fs::path tmp_root = fs::temp_directory_path() / RequestScheduler::generate_request_id();
     std::error_code ec;
-    fs::remove_all(tmp_root, ec);
-    fs::create_directories(tmp_root, ec);
+    REQUIRE(fs::create_directory(tmp_root));
+    struct TempCleanup {
+        fs::path dir;
+        ~TempCleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{tmp_root};
+    struct Listener {
+        httplib::Server& server;
+        std::thread thread;
+        explicit Listener(httplib::Server& s) : server(s), thread([&s] { s.listen_after_bind(); }) {
+            server.wait_until_ready();
+        }
+        ~Listener() { server.stop(); thread.join(); }
+    };
     const fs::path seed_file = tmp_root / "seed.bin";
     {
         std::ofstream ofs(seed_file, std::ios::binary);
@@ -756,7 +767,7 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
     });
     const int cdn_port = cdn_srv.bind_to_any_port("127.0.0.1");
     REQUIRE(cdn_port > 0);
-    std::thread cdn_thr([&]() { cdn_srv.listen_after_bind(); });
+    Listener cdn_listener(cdn_srv);
 
     std::atomic<bool> origin_saw_auth_header{false};
     httplib::Server hf_srv;
@@ -809,12 +820,42 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         res.set_content(meta.dump(), "application/json");
     });
 
+    hf_srv.Get(R"(/api/models/org/revision/revision/(.+))", [](const httplib::Request& req, httplib::Response& res) {
+        const auto revision = req.matches[1].str();
+        const auto sha = revision == "main" ? "../../invalid" : std::string(40, 'b');
+        res.set_content(nlohmann::json{{"sha", sha}, {"siblings", {{{"rfilename", "tiny.gguf"}}}}}.dump(),
+                        "application/json");
+    });
+
     const int hf_port = hf_srv.bind_to_any_port("127.0.0.1");
     REQUIRE(hf_port > 0);
-    std::thread hf_thr([&]() { hf_srv.listen_after_bind(); });
+    Listener hf_listener(hf_srv);
 
     const std::string hf_base = "http://127.0.0.1:" + std::to_string(hf_port);
     const fs::path dest_dir = tmp_root / "models";
+    {
+        PullOptions opts;
+        opts.source = "hf://org/revision";
+        opts.destination_dir = dest_dir.string();
+        opts.hf_base_url = hf_base;
+        opts.allow_insecure_loopback = true;
+        for (auto rev : {std::string{"main"}, std::string(40, 'a')}) {
+            opts.revision = rev;
+            auto result = pull_model(opts);
+            REQUIRE_FALSE(result.ok());
+            REQUIRE(result.error().code == ErrorCode::ModelInvalid);
+        }
+        opts.revision = "main";
+        opts.source = "hf://org/tiny";
+        opts.strict = true;
+        auto unpinned = pull_model(opts);
+        REQUIRE_FALSE(unpinned.ok());
+        CHECK(unpinned.error().code == ErrorCode::Forbidden);
+        opts.expected_sha256 = expected_sha;
+        REQUIRE(pull_model(opts).ok());
+        opts.expected_sha256 = std::string(64, '0');
+        REQUIRE_FALSE(pull_model(opts).ok());
+    }
 
     {
         PullOptions popts;
@@ -823,6 +864,7 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         popts.auth_token = "secret-hf-token";
         popts.hf_base_url = hf_base;
         popts.strict = true;
+        popts.trust_upstream_lfs = true;
         popts.allow_insecure_loopback = true;
 
         auto pr = pull_model(popts);
@@ -837,6 +879,12 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         auto vr = verify_model_manifest(pr.value().model_dir);
         REQUIRE(vr.ok());
         REQUIRE(vr.value().files_verified == 1);
+        auto nested = fs::path(pr.value().model_dir) / "nested";
+        fs::create_directory(nested);
+        std::ofstream(nested / "extra.SAFETENSORS") << "unlisted";
+        CHECK_FALSE(verify_model_manifest(pr.value().manifest_path).ok());
+        fs::remove(nested / "extra.SAFETENSORS");
+        CHECK(verify_model_manifest(pr.value().manifest_path).ok());
 
         {
             std::ofstream ofs(pr.value().files[0].local_path, std::ios::binary | std::ios::app);
@@ -864,6 +912,7 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         popts.destination_dir = dest_dir.string();
         popts.hf_base_url = hf_base;
         popts.strict = true;
+        popts.trust_upstream_lfs = true;
         popts.allow_insecure_loopback = true;
         auto pr = pull_model(popts);
         REQUIRE_FALSE(pr.ok());
@@ -920,19 +969,21 @@ TEST_CASE("Model downloader: verified pull, redirect credential stripping, trave
         popts.destination_dir = idem_dest.string();
         popts.hf_base_url = hf_base;
         popts.strict = true;
+        popts.trust_upstream_lfs = true;
         popts.allow_insecure_loopback = true;
         auto pr1 = pull_model(popts);
         REQUIRE(pr1.ok());
         auto pr2 = pull_model(popts);
         REQUIRE(pr2.ok());
         REQUIRE(pr2.value().model_dir == pr1.value().model_dir);
+        for (auto invalid : {R"({"files":[]})", R"({"files":[{"filename":5,"sha256":"abc"}]})",
+                             R"({"files":[{"filename":"tiny.gguf","sha256":null}]})",
+                             R"({"resolved_revision":[],"files":[{}]})"}) {
+            std::ofstream(pr1.value().manifest_path) << invalid;
+            CHECK_FALSE(verify_model_manifest(pr1.value().model_dir).ok());
+        }
     }
 
-    hf_srv.stop();
-    cdn_srv.stop();
-    hf_thr.join();
-    cdn_thr.join();
-    fs::remove_all(tmp_root, ec);
 }
 
 TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tags/ps/show, auth, and mutation rejection",

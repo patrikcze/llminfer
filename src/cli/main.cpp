@@ -1323,12 +1323,14 @@ int main(int argc, char** argv) {
     std::string mp_file;
     std::string mp_sha256;
     bool mp_strict = false;
+    bool mp_trust_lfs = false;
     bool mp_json = false;
     sub_models_pull->add_option("source", mp_source, "Model source (hf://org/repo[@rev] or https://...)")->required();
     sub_models_pull->add_option("--dir", mp_dest, "Destination models directory (default: ~/.llminfer/models)");
     sub_models_pull->add_option("--revision", mp_revision, "Repository branch, tag, or commit SHA");
     sub_models_pull->add_option("--file", mp_file, "Filename or substring filter (e.g. Q4_K_M.gguf)");
     sub_models_pull->add_option("--sha256", mp_sha256, "Expected SHA-256 hex digest");
+    sub_models_pull->add_flag("--trust-upstream-lfs", mp_trust_lfs, "Trust Hub LFS digests in strict mode");
     sub_models_pull->add_flag("--strict", mp_strict, "Require trusted expected SHA-256 for every file");
     sub_models_pull->add_flag("--json", mp_json, "Output as JSON");
 
@@ -1429,6 +1431,7 @@ int main(int argc, char** argv) {
         popts.file_filter = mp_file;
         popts.expected_sha256 = mp_sha256;
         popts.strict = mp_strict;
+        popts.trust_upstream_lfs = mp_trust_lfs;
         if (mp_dest.empty()) {
             const char* home = std::getenv("HOME");
             if (!home) home = std::getenv("USERPROFILE");
@@ -1436,7 +1439,7 @@ int main(int argc, char** argv) {
         } else {
             popts.destination_dir = mp_dest;
         }
-        if (const char* tok = std::getenv("HF_TOKEN"); tok && *tok) {
+        if (const char* tok = std::getenv("HF_TOKEN"); mp_source.starts_with("hf://") && tok && *tok) {
             popts.auth_token = tok;
         }
         auto pr = pull_model(popts, [&](const PullProgress& p) {

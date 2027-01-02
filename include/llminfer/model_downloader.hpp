@@ -32,6 +32,7 @@ struct PullOptions {
     bool allow_insecure_loopback = false; // ONLY for local loopback test servers
     uint32_t timeout_seconds = 300;
     CancelToken cancel;
+    bool trust_upstream_lfs = false; // allow HF LFS digests in strict mode
 };
 
 struct PullProgress {

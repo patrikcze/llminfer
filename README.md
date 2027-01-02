@@ -146,6 +146,12 @@ llminfer serve --model /path/to/model.gguf --host 127.0.0.1 --port 8443 \
   --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem
 ```
 
+## Verifying model downloads
+
+Use `models pull hf://org/repo@COMMIT --file NAME --strict --sha256 HEX` with an independently obtained digest for a single file. To explicitly accept the Hub as the source of checksums, use `--strict --trust-upstream-lfs`. Every selected file then needs an LFS SHA-256. The CLI sends `HF_TOKEN` only for Hub pulls.
+
+`models verify DIR` checks local consistency, including unlisted model weights and configuration files. Keep the original pins separately because anyone able to replace both the files and their manifest can change the recorded digests.
+
 ## Explicit Limitations
 
 - **Single active inference slot by default (`max_parallel_requests = 1`)**: Parallel continuous batching is intentionally deferred until per-backend multi-sequence isolation is proven race-free.

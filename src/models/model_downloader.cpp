@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iomanip>
 #include <random>
+#include <set>
+#include <map>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -227,7 +229,7 @@ std::string sanitize_slug(const std::string& repo_id) {
             out.push_back('_');
         }
     }
-    return out.empty() ? "model" : out;
+    return out == "." || out == ".." ? std::string{} : out;
 }
 
 std::string random_hex_suffix() {
@@ -492,6 +494,7 @@ Result<std::string> compute_file_sha256_hex(const std::string& path) {
             hasher.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
         }
     }
+    if (ifs.bad()) return Error::make(ErrorCode::InternalError, "Cannot read file for verification");
     return hasher.final_hex();
 }
 
@@ -503,6 +506,10 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         return Error::make(ErrorCode::InvalidArgument, "Destination directory must not be empty");
     }
 
+    if (opts.strict && opts.expected_sha256.empty() && !opts.trust_upstream_lfs) {
+        return Error::make(ErrorCode::Forbidden,
+                           "Strict verification requires --sha256 or explicit --trust-upstream-lfs");
+    }
     struct DownloadPlanItem {
         std::string filename;
         std::string url;
@@ -521,14 +528,19 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             resolved_rev = spec.substr(at + 1);
             spec = spec.substr(0, at);
         }
-        if (spec.empty() || spec.find("..") != std::string::npos) {
+        auto safe_component_path = [](const std::string& value) {
+            return validate_safe_relative_filename(value).ok() &&
+                   value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/") ==
+                       std::string::npos;
+        };
+        if (!safe_component_path(spec) || !safe_component_path(resolved_rev)) {
             return Error::make(ErrorCode::InvalidArgument, "Invalid hf:// repository identifier: " + opts.source);
         }
         repo_id = spec;
 
         std::string base = opts.hf_base_url;
         while (!base.empty() && base.back() == '/') base.pop_back();
-        const std::string meta_url = base + "/api/models/" + repo_id + "/revision/" + resolved_rev;
+        const std::string meta_url = base + "/api/models/" + repo_id + "/revision/" + resolved_rev + "?blobs=true";
 
         auto meta_body_res = http_get_json_body(
             meta_url, opts.auth_token, opts.allow_insecure_loopback, opts.timeout_seconds);
@@ -542,9 +554,18 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                                std::string("Failed to parse Hugging Face metadata JSON: ") + e.what());
         }
 
-        if (meta_j.contains("sha") && meta_j["sha"].is_string() && !meta_j["sha"].get<std::string>().empty()) {
-            resolved_rev = meta_j["sha"].get<std::string>();
+        auto is_commit = [](const std::string& id) {
+            return id.size() == 40 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+        };
+        if (!meta_j.contains("sha") || !meta_j["sha"].is_string()) {
+            return Error::make(ErrorCode::ModelInvalid, "Missing Hugging Face commit SHA");
         }
+        const auto commit = to_lower_hex(meta_j["sha"].get<std::string>());
+        if (!is_commit(commit) || (is_commit(resolved_rev) && to_lower_hex(resolved_rev) != commit) ||
+            (is_commit(opts.revision) && to_lower_hex(opts.revision) != commit)) {
+            return Error::make(ErrorCode::ModelInvalid, "Invalid or mismatched Hugging Face commit SHA");
+        }
+        resolved_rev = commit;
         if (!meta_j.contains("siblings") || !meta_j["siblings"].is_array()) {
             return Error::make(ErrorCode::ModelInvalid, "Hugging Face metadata missing 'siblings' file list");
         }
@@ -554,6 +575,9 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             const std::string rfile = sib["rfilename"].get<std::string>();
             auto safe_r = validate_safe_relative_filename(rfile);
             if (!safe_r.ok()) return safe_r.error();
+            if (rfile.find_first_of("%?#") != std::string::npos) {
+                return Error::make(ErrorCode::Forbidden, "Ambiguous URL path in model filename");
+            }
 
             if (!opts.file_filter.empty()) {
                 if (rfile != opts.file_filter && rfile.find(opts.file_filter) == std::string::npos) {
@@ -570,10 +594,13 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                 item.expected_sha256 = to_lower_hex(opts.expected_sha256);
                 item.verification_source = "user_sha256";
             } else if (sib.contains("lfs") && sib["lfs"].is_object() &&
-                       sib["lfs"].contains("oid") && sib["lfs"]["oid"].is_string()) {
-                item.expected_sha256 = to_lower_hex(sib["lfs"]["oid"].get<std::string>());
+                       (sib["lfs"].contains("oid") || sib["lfs"].contains("sha256"))) {
+                const auto& lfs = sib["lfs"];
+                const auto& digest = lfs.contains("sha256") ? lfs["sha256"] : lfs["oid"];
+                if (!digest.is_string()) return Error::make(ErrorCode::ModelInvalid, "Invalid LFS SHA-256");
+                item.expected_sha256 = to_lower_hex(digest.get<std::string>());
                 item.verification_source = "upstream_lfs_sha256";
-            } else if (sib.contains("sha256") && sib["sha256"].is_string()) {
+            } else if (!opts.strict && sib.contains("sha256") && sib["sha256"].is_string()) {
                 item.expected_sha256 = to_lower_hex(sib["sha256"].get<std::string>());
                 item.verification_source = "upstream_lfs_sha256";
             } else {
@@ -590,7 +617,8 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
         auto parsed_res = parse_http_url(opts.source, opts.allow_insecure_loopback);
         if (!parsed_res.ok()) return parsed_res.error();
         const std::string& p = parsed_res.value().path;
-        std::string fname = p.substr(p.find_last_of('/') + 1);
+        const auto path = p.substr(0, p.find_first_of("?#"));
+        std::string fname = path.substr(path.find_last_of('/') + 1);
         if (fname.empty()) fname = "model.gguf";
         auto safe_r = validate_safe_relative_filename(fname);
         if (!safe_r.ok()) return safe_r.error();
@@ -617,8 +645,16 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
                            "Expected SHA-256 must be a valid 64-character hexadecimal string");
     }
 
-    // Validate strict expected SHA-256 format on every planned item
+    if (!opts.expected_sha256.empty() && plan.size() != 1) {
+        return Error::make(ErrorCode::InvalidArgument, "--sha256 requires exactly one file. Narrow --file");
+    }
+    std::map<std::string, const DownloadPlanItem*> planned;
+    std::set<std::string> names{"llminfer-manifest.json"};
     for (const auto& item : plan) {
+        if (!names.insert(to_lower_hex(item.filename)).second) {
+            return Error::make(ErrorCode::ModelInvalid, "Duplicate or reserved model filename");
+        }
+        planned.emplace(item.filename, &item);
         if (!item.expected_sha256.empty() && !is_valid_sha256_hex(item.expected_sha256)) {
             return Error::make(ErrorCode::ModelInvalid,
                                "Invalid expected SHA-256 format for '" + item.filename + "'");
@@ -653,7 +689,16 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
     // Idempotent fast-path: if immutable target_dir already exists and passes manifest verification, return it
     if (fs::exists(target_dir, ec) && fs::is_directory(target_dir, ec)) {
         auto existing_v = verify_model_manifest(target_dir.string());
-        if (existing_v.ok() && existing_v.value().files_verified > 0) {
+        // A self-consistent cached manifest does not prove a new caller's pin.
+        if (existing_v.ok() && existing_v.value().resolved_revision == resolved_rev &&
+            existing_v.value().files.size() == planned.size() &&
+            std::all_of(existing_v.value().files.begin(), existing_v.value().files.end(), [&](const auto& rec) {
+                auto it = planned.find(rec.filename);
+                if (it == planned.end()) return false;
+                const auto& item = *it->second;
+                return (!item.expected_size || rec.size_bytes == item.expected_size) &&
+                       (item.expected_sha256.empty() || item.expected_sha256 == rec.sha256);
+            })) {
             PullResult out;
             out.source = opts.source;
             out.repo_id = repo_id;
@@ -661,6 +706,12 @@ Result<PullResult> pull_model(const PullOptions& opts, const PullProgressCallbac
             out.model_dir = target_dir.string();
             out.manifest_path = existing_v.value().manifest_path;
             out.files = std::move(existing_v.value().files);
+            for (auto& rec : out.files) {
+                const auto& item = *planned.at(rec.filename);
+                rec.expected_sha256 = item.expected_sha256;
+                rec.verification_source = item.verification_source;
+                rec.verified = !item.expected_sha256.empty();
+            }
             return out;
         }
     }
@@ -833,7 +884,7 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
     std::error_code ec;
     fs::path p(path_or_dir);
     fs::path manifest_path = fs::is_directory(p, ec) ? (p / "llminfer-manifest.json") : p;
-    if (!fs::exists(manifest_path, ec) || fs::is_symlink(manifest_path, ec)) {
+    if (fs::is_symlink(p, ec) || !fs::is_regular_file(manifest_path, ec) || fs::is_symlink(manifest_path, ec)) {
         return Error::make(ErrorCode::ModelNotFound,
                            "Manifest file not found or unsafe symlink: " + manifest_path.string());
     }
@@ -843,7 +894,7 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
     }
     nlohmann::json j;
     try {
-        ifs >> j;
+        j = nlohmann::json::parse(ifs);
     } catch (const std::exception& e) {
         return Error::make(ErrorCode::ModelInvalid, std::string("Invalid manifest JSON: ") + e.what());
     }
@@ -851,14 +902,22 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         return Error::make(ErrorCode::ModelInvalid, "Manifest missing 'files' array");
     }
 
-    const fs::path base_dir = manifest_path.parent_path();
+    if (j["files"].empty() || (j.contains("resolved_revision") && !j["resolved_revision"].is_string())) {
+        return Error::make(ErrorCode::ModelInvalid, "Empty file list or invalid manifest revision");
+    }
+    const fs::path base_dir = manifest_path.has_parent_path() ? manifest_path.parent_path() : fs::path(".");
+    std::set<std::string> listed;
     VerifyResult vr;
     vr.manifest_path = manifest_path.string();
     vr.model_dir = base_dir.string();
     vr.resolved_revision = j.value("resolved_revision", "");
 
     for (const auto& f : j["files"]) {
-        if (!f.is_object() || !f.contains("filename") || !f.contains("sha256")) {
+        if (!f.is_object() || !f.contains("filename") || !f["filename"].is_string() ||
+            !f.contains("sha256") || !f["sha256"].is_string() ||
+            (f.contains("verification_source") && !f["verification_source"].is_string()) ||
+            (f.contains("expected_sha256") && !f["expected_sha256"].is_string()) ||
+            (f.contains("size_bytes") && !f["size_bytes"].is_number_unsigned())) {
             return Error::make(ErrorCode::ModelInvalid, "Malformed file entry in manifest");
         }
         const std::string fname = f["filename"].get<std::string>();
@@ -867,9 +926,11 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         if (!safe_r.ok()) return safe_r.error();
 
         const fs::path fpath = base_dir / fname;
-        if (!fs::exists(fpath, ec) || fs::is_symlink(fpath, ec)) {
+        if (!is_valid_sha256_hex(expected_sha) || !listed.insert(fname).second ||
+            !verify_no_symlink_ancestors(base_dir, fpath).ok() || !fs::is_regular_file(fpath, ec) ||
+            (f.contains("size_bytes") && f["size_bytes"].get<uint64_t>() != fs::file_size(fpath, ec))) {
             return Error::make(ErrorCode::ModelInvalid,
-                               "Manifest file missing or symlink: " + fpath.string());
+                               "Invalid, duplicate, unsafe or missing manifest entry: " + fpath.string());
         }
         auto sha_res = compute_file_sha256_hex(fpath.string());
         if (!sha_res.ok()) return sha_res.error();
@@ -892,6 +953,21 @@ Result<VerifyResult> verify_model_manifest(const std::string& path_or_dir) {
         ++vr.files_verified;
         vr.files.push_back(std::move(rec));
     }
+    // Check the whole tree, including nested weights and tokenizer files.
+    for (fs::recursive_directory_iterator it(base_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& file = it->path();
+        if (it->is_symlink(ec) || ec) return Error::make(ErrorCode::ModelInvalid, "Unsafe manifest tree");
+        if (it->is_directory(ec)) continue;
+        if (ec) break;
+        if (file.lexically_normal() == manifest_path.lexically_normal()) continue;
+        const auto ext = to_lower_hex(file.extension().string());
+        if (ext == ".gguf" || ext == ".safetensors" || ext == ".json" || ext == ".jinja" || ext == ".model") {
+            if (!listed.contains(file.lexically_relative(base_dir).generic_string())) {
+                return Error::make(ErrorCode::ModelInvalid, "Unlisted model file: " + file.string());
+            }
+        }
+    }
+    if (ec) return Error::make(ErrorCode::ModelInvalid, "Cannot enumerate model directory: " + ec.message());
     return vr;
 }
 
