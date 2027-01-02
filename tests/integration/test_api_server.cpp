@@ -1089,6 +1089,18 @@ TEST_CASE("Ollama-compatible REST API: NDJSON streaming, sync chat/generate, tag
         REQUIRE(rpath);
         REQUIRE(rpath->status == 403);
 
+        // A shared server must not let one caller evict another caller's model.
+        const auto before = rt.list_resident_models();
+        REQUIRE(before.size() == 1);
+        auto zero = cli.Post("/api/generate", hdrs,
+            R"({"model":"ollama-tiny","stream":false,"prompt":"Hello","options":{"num_predict":1},"keep_alive":0})",
+            "application/json");
+        REQUIRE(zero);
+        REQUIRE(zero->status == 200);
+        const auto after = rt.list_resident_models();
+        REQUIRE(after.size() == 1);
+        CHECK(after.front().idle_timeout_seconds == before.front().idle_timeout_seconds);
+
         // Malformed keep_alive duration MUST return 400 InvalidArgument
         auto rbad_ka = cli.Post("/api/chat", hdrs,
             R"({"model":"ollama-tiny","stream":false,"keep_alive":"bogus_duration","messages":[{"role":"user","content":"hi"}]})",
@@ -1145,6 +1157,22 @@ TEST_CASE("Listener enforces credentials, proxy peer and probe limits without we
         check({{"Authorization", "Basic ignored"}, {"x-api-key", key}}, 401);
         check({{"Authorization", "Bearer " + key}, {"authorization", "Bearer other"}}, 401);
         check({{"x-api-key", key}, {"X-Api-Key", key}}, 401);
+    }
+    SECTION("Ollama rejects malformed fields before inference") {
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        const httplib::Headers headers{{"x-api-key", key}};
+        for (auto path : {"/api/chat", "/api/generate"}) {
+            for (auto body : {R"({"stream":"false","model":"test"})", R"({"prompt":123,"model":"test"})",
+                              R"({"raw":[],"model":"test"})", R"({"options":{"top_p":2},"model":"test"})",
+                              R"({"options":{"top_k":4294967296},"model":"test"})"}) {
+                auto r = client.Post(path, headers, body, "application/json");
+                REQUIRE(r);
+                CHECK(r->status == 400);
+                CHECK(nlohmann::json::parse(r->body).contains("error"));
+            }
+        }
     }
     SECTION("trusted proxies only") {
         cfg.server.host = "0.0.0.0";

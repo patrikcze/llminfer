@@ -452,6 +452,24 @@ Result<void> ApiServer::start() {
             return httplib::Server::HandlerResponse::Handled;
         }
 
+        // Hold one slot across body parsing, inference and streaming teardown.
+        // Authenticated clients cannot acquire more slots by rotating source IPs.
+        if (req.method == "POST" || req.path.starts_with("/api/")) {
+            const auto principal = auth_mode_ == AuthMode::None
+                                       ? client_ip : hash_secret_token(extract_auth_token(req));
+            auto lease = impl_->try_acquire_slot(principal);
+            if (!lease) {
+                auto error = Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client");
+                if (req.path.starts_with("/api/")) {
+                    res.status = error.http_status();
+                    res.set_content(api::ollama::format_error(error).dump(), "application/json");
+                } else {
+                    write_protocol_error(res, error, anthropic);
+                }
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            res.user_data.set("slot", std::move(lease));
+        }
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
@@ -510,11 +528,6 @@ Result<void> ApiServer::start() {
         }
 
         const auto cache_ctx = resolve_request_cache_boundary("api-openai", req, config_.server);
-        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
-        if (!lease) {
-            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), false);
-            return;
-        }
         bool include_usage = false;
         Result<GenerationRequest> parsed_res = Error::make(ErrorCode::InvalidArgument, "Invalid JSON request");
         try {
@@ -550,7 +563,7 @@ Result<void> ApiServer::start() {
         const bool has_tools = !gen_req.tools.empty();
 
         auto worker = std::make_shared<std::thread>(
-            [this, lease, gen_req = std::move(gen_req), queue, cancel_tok, created_ts, cmpl_id, model_name, include_usage, has_tools]() mutable {
+            [this, gen_req = std::move(gen_req), queue, cancel_tok, created_ts, cmpl_id, model_name, include_usage, has_tools]() mutable {
                 QueueFinishGuard finish_guard{queue};
                 try {
                     // Initial role chunk
@@ -702,11 +715,6 @@ Result<void> ApiServer::start() {
         }
 
         const auto cache_ctx = resolve_request_cache_boundary("api-resp", req, config_.server);
-        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
-        if (!lease) {
-            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), false);
-            return;
-        }
         Result<api::openai::ParsedResponsesRequest> parsed_res = Error::make(ErrorCode::InvalidArgument, "Invalid JSON request");
         try {
             parsed_res = api::openai::parse_responses_request(body, runtime_, cache_ctx.boundary_id);
@@ -740,7 +748,7 @@ Result<void> ApiServer::start() {
         auto queue = std::make_shared<BoundedSseQueue>();
         auto cancel_tok = parsed.gen_req.cancel;
         const bool has_tools = !parsed.gen_req.tools.empty();
-        auto worker = std::make_shared<std::thread>([this, lease, parsed = std::move(parsed), queue, cancel_tok, created_ts, has_tools]() mutable {
+        auto worker = std::make_shared<std::thread>([this, parsed = std::move(parsed), queue, cancel_tok, created_ts, has_tools]() mutable {
             QueueFinishGuard finish_guard{queue};
             try {
                 int seq = 0;
@@ -948,11 +956,6 @@ Result<void> ApiServer::start() {
             return;
         }
         const auto cache_ctx = resolve_request_cache_boundary("api-cmpl", req, config_.server);
-        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
-        if (!lease) {
-            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), false);
-            return;
-        }
         bool include_usage = false;
         Result<GenerationRequest> parsed = Error::make(ErrorCode::InvalidArgument, "Invalid JSON request");
         try {
@@ -987,7 +990,7 @@ Result<void> ApiServer::start() {
         const std::string model_name = gen_req.model;
 
         auto worker = std::make_shared<std::thread>(
-            [this, lease, gen_req = std::move(gen_req), queue, cancel_tok, created_ts, cmpl_id, model_name, include_usage]() mutable {
+            [this, gen_req = std::move(gen_req), queue, cancel_tok, created_ts, cmpl_id, model_name, include_usage]() mutable {
                 QueueFinishGuard finish_guard{queue};
                 try {
                     auto res_gen = runtime_.generate(gen_req, [&](const GenerationEvent& ev) -> bool {
@@ -1142,11 +1145,6 @@ Result<void> ApiServer::start() {
         }
 
         const auto cache_ctx = resolve_request_cache_boundary("api-anth", req, config_.server);
-        auto lease = impl_->try_acquire_slot(extract_client_ip(req, config_.server) + ":" + hash_secret_token(extract_auth_token(req)));
-        if (!lease) {
-            write_protocol_error(res, Error::make(ErrorCode::RateLimited, "Too many concurrent requests for this client"), true);
-            return;
-        }
         Result<GenerationRequest> parsed_res = Error::make(ErrorCode::InvalidArgument, "Invalid JSON request");
         try {
             parsed_res = api::anthropic::parse_messages_request(body, runtime_, cache_ctx.boundary_id, /*require_max_tokens=*/true);
@@ -1186,7 +1184,7 @@ Result<void> ApiServer::start() {
         }
 
         auto worker = std::make_shared<std::thread>(
-            [this, lease, gen_req = std::move(gen_req), queue, cancel_tok, msg_id, model_name, est_input_tokens, has_tools]() mutable {
+            [this, gen_req = std::move(gen_req), queue, cancel_tok, msg_id, model_name, est_input_tokens, has_tools]() mutable {
                 QueueFinishGuard finish_guard{queue};
                 try {
                     auto push_or_cancel = [&](std::string chunk) -> bool {
@@ -1560,7 +1558,7 @@ Result<void> ApiServer::start() {
         }
         auto parsed = std::move(parsed_res.value());
         parsed.gen_req.prefix_cache_policy = cache_ctx.policy;
-        if (parsed.keep_alive_seconds.has_value()) {
+        if (auth_mode_ == AuthMode::None && parsed.keep_alive_seconds.has_value()) {
             runtime_.set_model_keep_alive(parsed.gen_req.model, *parsed.keep_alive_seconds);
         }
         const auto deadline = std::chrono::steady_clock::now() +

@@ -69,7 +69,7 @@ flowchart TD
   - Default bind `127.0.0.1:8080`, fail-closed non-loopback & cleartext checks, OpenSSL TLS 1.2/1.3, constant-time Bearer / `x-api-key` authentication, bounded payloads/headers/queues, per-client rate limiting, CORS disabled by default, redacted structured logging.
   - **OpenAI-compatible**: `GET /v1/models`, `GET /v1/models/{model}`, `POST /v1/chat/completions` (SSE + non-streaming + tools + JSON Schema), distinct `POST /v1/responses` (semantic SSE + non-streaming), `POST /v1/completions`, `POST /v1/embeddings`.
   - **Anthropic-compatible**: `POST /v1/messages` (protocol-correct Anthropic SSE + non-streaming + `tool_use`/`tool_result` + base64 `image`), `POST /v1/messages/count_tokens`.
-  - **Ollama-compatible**: `POST /api/chat` & `POST /api/generate` (`application/x-ndjson` streaming + non-streaming + `keep_alive`), `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/embed`.
+  - **Ollama-compatible**: `POST /api/chat` & `POST /api/generate` (`application/x-ndjson` streaming + non-streaming + `keep_alive` on unauthenticated loopback only), `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show`, `POST /api/embed`.
   - **Operational**: `GET /health/live`, `GET /health/ready`, optional auth-protected `GET /metrics` (Prometheus format).
 
 ## Building from Source
