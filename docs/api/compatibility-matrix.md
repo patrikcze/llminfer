@@ -51,5 +51,5 @@ Every endpoint and parameter is classified honestly as **Supported**, **Partiall
 | Endpoint | Status | Auth |
 |---|---|---|
 | `GET /health/live` | **Supported** | Unauthenticated (returns `{"status":"live"}`). |
-| `GET /health/ready` | **Supported** | Unauthenticated (200 ready with alias/backend, 503 if no model loaded; zero paths exposed). |
+| `GET /health/ready` | **Supported** | Unauthenticated and rate limited. Returns only status with HTTP 200 when ready or 503 when no model is loaded. |
 | `GET /metrics` | **Supported** | Disabled by default (`--metrics` / `server.metrics_enabled = true`); requires authentication when auth is enabled. |
