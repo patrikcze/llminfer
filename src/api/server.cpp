@@ -22,11 +22,12 @@
 #include <nlohmann/json.hpp>
 
 #if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
-#include <openssl/sha.h>
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #endif
 
 #include "llminfer/logging.hpp"
+#include "core/sha256.hpp"
 #include "llminfer/security.hpp"
 #include "api/ollama/ollama_adapter.hpp"
 #include "api/anthropic/anthropic_adapter.hpp"
@@ -198,45 +199,22 @@ std::string extract_client_ip(const httplib::Request& req, const ServerConfig& s
 }
 
 std::string extract_auth_token(const httplib::Request& req) {
-    if (req.has_header("Authorization")) {
-        const std::string val = req.get_header_value("Authorization");
-        if (val.size() > 7 &&
-            (val.rfind("Bearer ", 0) == 0 || val.rfind("bearer ", 0) == 0)) {
-            return val.substr(7);
-        }
-    }
-    if (req.has_header("x-api-key")) {
-        return req.get_header_value("x-api-key");
-    }
-    if (req.has_header("X-Api-Key")) {
-        return req.get_header_value("X-Api-Key");
-    }
-    return {};
+    const auto auth = req.get_header_value_count("Authorization");
+    const auto keys = req.get_header_value_count("x-api-key");
+    if (auth + keys != 1) return {};
+    if (keys) return req.get_header_value("x-api-key");
+    const auto value = req.get_header_value("Authorization");
+    const auto space = value.find(' ');
+    if (space != 6) return {};
+    auto scheme = value.substr(0, space);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (scheme != "bearer") return {};
+    return trim_ascii_ws(value.substr(space + 1));
 }
 
 std::string hash_secret_token(const std::string& token) {
-    if (token.empty()) return "anon";
-#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(token.data()), token.size(), digest);
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0');
-    for (int i = 0; i < 16; ++i) { // 128-bit truncated SHA-256 boundary tag
-        oss << std::setw(2) << static_cast<unsigned int>(digest[i]);
-    }
-    return oss.str();
-#else
-    // Dual 64-bit FNV-1a fallback when built without OpenSSL
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 1099511628211ULL;
-    for (unsigned char c : token) {
-        h1 = (h1 ^ c) * 1099511628211ULL;
-        h2 = (h2 ^ static_cast<unsigned char>(c ^ 0x5AU)) * 14695981039346656037ULL;
-    }
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16) << h2;
-    return oss.str();
-#endif
+    return token.empty() ? "anon" : sha256_hex(token);
 }
 
 std::string make_client_boundary(
@@ -349,11 +327,22 @@ ApiServer::~ApiServer() {
 Result<void> ApiServer::start() {
     auto keys_res = load_api_keys(config_.security);
     if (!keys_res.ok()) return keys_res.error();
-    api_keys_ = std::move(keys_res.value());
+    auto mode = parse_auth_mode(config_.security.authentication);
+    if (!mode.ok()) return mode.error();
+    auth_mode_ = mode.value();
+    auto& host = config_.server.host;
+    if (host == "localhost") host = "127.0.0.1";
+    if (host.starts_with('[') && host.ends_with(']') && is_loopback_host(host)) {
+        host = host.substr(1, host.size() - 2);
+    }
 
     auto policy_res = validate_server_security_policy(
-        config_.server, config_.security, config_.tls, api_keys_);
+        config_.server, config_.security, config_.tls, keys_res.value());
     if (!policy_res.ok()) return policy_res.error();
+
+    key_digests_.clear();
+    for (const auto& key : keys_res.value()) key_digests_.push_back(sha256_hex(key));
+    keys_res.value().clear();
 
     if (config_.tls.enabled) {
 #if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
@@ -398,6 +387,13 @@ Result<void> ApiServer::start() {
     srv.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         const bool anthropic = is_anthropic_path(req.path);
 
+        // Check the transport peer before trusting any headers, even on probes.
+        if (!config_.tls.enabled && !is_loopback_host(config_.server.host) &&
+            !is_trusted_proxy(config_.server, req.remote_addr)) {
+            write_protocol_error(res, Error::make(ErrorCode::Forbidden, "Untrusted proxy peer"), anthropic);
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
         // Enforce header size budget
         size_t total_hdr_bytes = 0;
         for (const auto& [k, v] : req.headers) {
@@ -424,20 +420,17 @@ Result<void> ApiServer::start() {
             }
         }
 
-        // Health probes stay unauthenticated (and leak zero sensitive information)
-        if (req.path == "/health/live" || req.path == "/health/ready") {
-            return httplib::Server::HandlerResponse::Unhandled;
-        }
+        if (req.path == "/health/live") return httplib::Server::HandlerResponse::Unhandled;
 
-        // Authentication (constant-time comparison against loaded API keys)
-        if (config_.security.authentication == "required") {
-            const std::string token = extract_auth_token(req);
+        if (req.path != "/health/ready" && auth_mode_ != AuthMode::None) {
+            const auto candidate = sha256_hex(extract_auth_token(req));
             bool matched = false;
-            for (const auto& valid_key : api_keys_) {
-                if (constant_time_equals(token, valid_key)) {
-                    matched = true;
-                    break;
-                }
+            for (const auto& digest : key_digests_) {
+#if defined(LLMINFER_ENABLE_TLS) && LLMINFER_ENABLE_TLS
+                matched |= CRYPTO_memcmp(candidate.data(), digest.data(), digest.size()) == 0;
+#else
+                matched |= constant_time_equals(candidate, digest);
+#endif
             }
             if (!matched) {
                 res.set_header("WWW-Authenticate", "Bearer");
@@ -470,14 +463,8 @@ Result<void> ApiServer::start() {
 
     srv.Get("/health/ready", [this](const httplib::Request&, httplib::Response& res) {
         if (runtime_.is_ready()) {
-            const auto st = runtime_.status();
-            nlohmann::json j = {
-                {"status", "ready"},
-                {"model", st.active_model_alias},
-                {"backend", st.active_backend}
-            };
             res.status = 200;
-            res.set_content(j.dump(), "application/json");
+            res.set_content(R"({"status":"ready"})", "application/json");
         } else {
             res.status = 503;
             res.set_content(R"({"status":"not_ready"})", "application/json");

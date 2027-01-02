@@ -7,7 +7,11 @@
 #include <filesystem>
 #include <fstream>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #endif
 
@@ -16,16 +20,7 @@ namespace fs = std::filesystem;
 namespace llminfer {
 
 bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        // Still perform dummy work proportional to b.size() to avoid trivial timing leak
-        volatile unsigned char acc = 1;
-        for (size_t i = 0; i < b.size(); ++i) {
-            acc = static_cast<unsigned char>(acc ^ static_cast<unsigned char>(b[i]));
-        }
-        (void)acc;
-        return false;
-    }
-    if (a.empty()) return true;
+    if (a.size() != b.size()) return false;
     volatile unsigned char diff = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         diff = static_cast<unsigned char>(diff | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
@@ -34,14 +29,17 @@ bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
 }
 
 bool is_loopback_host(std::string_view host) noexcept {
-    if (host == "127.0.0.1" || host == "::1" || host == "[::1]" || host == "localhost") {
-        return true;
-    }
-    // Check 127.x.y.z loopback subnet
-    if (host.rfind("127.", 0) == 0) {
-        return true;
-    }
-    return false;
+    // The listener maps this alias directly to a numeric address, without DNS.
+    if (host == "localhost") return true;
+    if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
+    char literal[INET6_ADDRSTRLEN]{};
+    if (host.empty() || host.size() >= sizeof(literal) || host.find('\0') != host.npos) return false;
+    host.copy(literal, host.size());
+    in_addr v4{};
+    if (inet_pton(AF_INET, literal, &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
+    in6_addr v6{};
+    return inet_pton(AF_INET6, literal, &v6) == 1 &&
+           (IN6_IS_ADDR_LOOPBACK(&v6) || (IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127));
 }
 
 Result<std::vector<std::string>> load_api_keys(const SecurityConfig& sec) {
@@ -109,7 +107,9 @@ Result<void> validate_server_security_policy(
     const std::vector<std::string>& loaded_keys) {
 
     const bool loopback = is_loopback_host(server.host);
-    const bool auth_required = (security.authentication == "required");
+    auto auth = parse_auth_mode(security.authentication);
+    if (!auth.ok()) return auth.error();
+    const bool auth_required = auth.value() != AuthMode::None;
 
     // 1. Reject non-loopback listener without authentication
     if (!loopback && !auth_required) {

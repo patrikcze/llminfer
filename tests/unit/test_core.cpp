@@ -66,11 +66,12 @@ TEST_CASE("Configuration parser rejects unknown keys and out-of-range values", "
             << "[model]\ncontext_size = 4096\nbatch_size = 512\nmicrobatch_size = 256\nprefix_cache_policy = \"off\"\n"
             << "[sampling]\ntemperature = 0.6\ntop_p = 0.9\nmax_tokens = 256\n"
             << "[server]\nhost = \"127.0.0.1\"\nport = 8080\nenable_prefix_cache = true\n"
-            << "[security]\nauthentication = \"required\"\n";
+            << "[security]\nauthentication = \"Required\"\n";
     }
     auto gres = load_config_file(good.string());
     fs::remove(good);
     REQUIRE(gres.ok());
+    REQUIRE(gres.value().security.authentication == "required");
     REQUIRE(gres.value().runtime.backend == BackendType::GGUF);
     REQUIRE(gres.value().model.context_size == 4096);
     REQUIRE(gres.value().model.prefix_cache_policy == PrefixCachePolicy::Off);
@@ -514,4 +515,24 @@ TEST_CASE("Media validation guards base64, headers, decompression bombs, and SSR
     auto too_many = collect_and_validate_request_images({msg}, strict_limits);
     REQUIRE_FALSE(too_many.ok());
     REQUIRE(too_many.error().code == ErrorCode::PayloadTooLarge);
+}
+
+TEST_CASE("Listener policy accepts only explicit local opt-out", "[audit][security]") {
+    ServerConfig server;
+    SecurityConfig security;
+    TlsConfig tls;
+    for (auto mode : {"Required", "REQUIRED", "invalid", ""}) {
+        security.authentication = mode;
+        CHECK_FALSE(validate_server_security_policy(server, security, tls, {}).ok());
+    }
+    security.authentication = "none";
+    CHECK(validate_server_security_policy(server, security, tls, {}).ok());
+    for (auto host : {"127.lan.internal", "127.0.0.1.example.org", "127.1", "127.0.0.256"}) {
+        server.host = host;
+        CHECK_FALSE(is_loopback_host(host));
+        CHECK_FALSE(validate_server_security_policy(server, security, tls, {}).ok());
+    }
+    CHECK(is_loopback_host("127.255.255.254"));
+    CHECK(is_loopback_host("0:0:0:0:0:0:0:1"));
+    CHECK(is_loopback_host("[::ffff:127.0.0.1]"));
 }

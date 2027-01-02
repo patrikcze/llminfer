@@ -36,7 +36,6 @@ cors_enabled = false
 [security]
 authentication = "required"
 api_key_file = "/etc/llminfer/api.key"
-allow_model_path_in_api = false
 
 [tls]
 enabled = true

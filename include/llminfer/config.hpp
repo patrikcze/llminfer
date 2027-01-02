@@ -98,11 +98,13 @@ struct ServerConfig {
     bool enable_prefix_cache = false;
 };
 
+enum class AuthMode { Required, None };
+Result<AuthMode> parse_auth_mode(const std::string& value);
+
 struct SecurityConfig {
     std::string authentication = "required"; // "required" | "none" (loopback-only)
     std::string api_key_file;
     std::string api_key_env = "LLMINFER_API_KEY";
-    bool allow_model_path_in_api = false; // MUST default to false
 };
 
 struct TlsConfig {

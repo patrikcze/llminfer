@@ -14,7 +14,7 @@
 
 namespace llminfer {
 
-// Constant-time byte comparison (uses CRYPTO_memcmp when OpenSSL is linked, volatile fallback otherwise).
+// Portable fixed-length comparison. Callers must hash variable-length secrets first.
 bool constant_time_equals(std::string_view a, std::string_view b) noexcept;
 
 // Checks whether a bind host string refers strictly to loopback (127.0.0.1, ::1, localhost).

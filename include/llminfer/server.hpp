@@ -35,7 +35,8 @@ private:
     struct Impl;
     InferenceRuntime& runtime_;
     AppConfig config_;
-    std::vector<std::string> api_keys_;
+    AuthMode auth_mode_ = AuthMode::Required;
+    std::vector<std::string> key_digests_;
     std::unique_ptr<RateLimiter> rate_limiter_;
     std::unique_ptr<Impl> impl_;
     std::atomic<bool> running_{false};

@@ -105,7 +105,7 @@ TEST_CASE("REST API server: Auth, OpenAI Chat/Responses/Models, Anthropic Messag
         REQUIRE(r2);
         REQUIRE(r2->status == 200);
         REQUIRE(r2->body.find("/Users/") == std::string::npos);
-        REQUIRE(r2->body.find("test-gpt2") != std::string::npos);
+        REQUIRE(r2->body == R"({"status":"ready"})");
     }
 
     // 2. Authentication enforcement (missing / wrong key -> 401)
@@ -1116,4 +1116,57 @@ TEST_CASE("Ollama emits only declared calls with object arguments", "[audit][oll
     auto calls = chunk.at("message").at("tool_calls");
     REQUIRE(calls.size() == 1);
     CHECK(calls.at(0).at("function").at("name") == "ok");
+}
+
+TEST_CASE("Listener enforces credentials, proxy peer and probe limits without weights", "[audit][listener]") {
+    AppConfig cfg;
+    cfg.server.port = 0;
+    cfg.security.authentication = "REQUIRED";
+    cfg.security.api_key_env.clear();
+    const auto file = fs::temp_directory_path() / RequestScheduler::generate_request_id();
+    const std::string key = "listener-test-key-123456";
+    std::ofstream(file) << key << "\n";
+    struct Cleanup { fs::path file; ~Cleanup() { std::error_code ec; fs::remove(file, ec); } } cleanup{file};
+    cfg.security.api_key_file = file.string();
+    InferenceRuntime runtime(cfg);
+    SECTION("header handling") {
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        auto check = [&](const httplib::Headers& headers, int status) {
+            auto r = client.Get("/v1/models", headers);
+            REQUIRE(r);
+            CHECK(r->status == status);
+        };
+        check({}, 401);
+        check({{"Authorization", "BEARER " + key}}, 200);
+        check({{"x-api-key", key}}, 200);
+        check({{"Authorization", "Bearer " + key}, {"x-api-key", key}}, 401);
+        check({{"Authorization", "Basic ignored"}, {"x-api-key", key}}, 401);
+        check({{"Authorization", "Bearer " + key}, {"authorization", "Bearer other"}}, 401);
+        check({{"x-api-key", key}, {"X-Api-Key", key}}, 401);
+    }
+    SECTION("trusted proxies only") {
+        cfg.server.host = "0.0.0.0";
+        cfg.server.allow_cleartext_behind_trusted_proxy = true;
+        cfg.server.trusted_proxies = {"192.0.2.1"};
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        auto r = client.Get("/health/live", httplib::Headers{{"X-Forwarded-For", "192.0.2.1"}});
+        REQUIRE(r);
+        CHECK(r->status == 403);
+    }
+    SECTION("readiness shares rate limits") {
+        cfg.server.rate_limit_burst = cfg.server.rate_limit_rpm = 1;
+        ApiServer server(runtime, cfg);
+        REQUIRE(server.start_async().ok());
+        httplib::Client client("127.0.0.1", server.bound_port());
+        auto first = client.Get("/health/ready");
+        REQUIRE(first);
+        CHECK(first->status == 503);
+        auto second = client.Get("/health/ready");
+        REQUIRE(second);
+        CHECK(second->status == 429);
+    }
 }

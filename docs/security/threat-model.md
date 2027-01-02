@@ -3,7 +3,7 @@
 ## Assets Protected
 
 1. **API Keys & Authentication Credentials**: Stored in owner-only files (`0600`) or environment variables; compared in constant time (`CRYPTO_memcmp`); registered with the log redactor so they are never written to stderr/logs.
-2. **Host Filesystem & Execution Environment**: Protected against API-driven path traversal (`security.allow_model_path_in_api = false`), arbitrary code execution (zero Python/pickle/remote-code loaders; zero built-in shell/FS tool execution).
+2. **Host Filesystem & Execution Environment**: Protected against API-driven path traversal (API model identifiers always exclude filesystem paths), arbitrary code execution (zero Python/pickle/remote-code loaders; zero built-in shell/FS tool execution).
 3. **User Prompts & Conversation Isolation**: Prompt logging disabled by default (`runtime.log_prompts = false`); KV cache prefix reuse strictly scoped by `(model_id, tokenizer_id, chat_template, boundary_id, context_size)` so Client A can never reuse Client B's cached context.
 4. **System Availability (Memory / CPU / Sockets)**: Enforced via `max_request_bytes`, `max_header_bytes`, `request_timeout_seconds`, `idle_timeout_seconds`, `RateLimiter`, `RequestScheduler` bounded queue, `BoundedSseQueue` (64 frames), and checked integer arithmetic.
 

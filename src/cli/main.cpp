@@ -1230,6 +1230,10 @@ int cmd_serve(AppConfig cfg, const std::string& host_opt, uint16_t port_opt, boo
     }
     if (metrics_flag) cfg.server.metrics_enabled = true;
     cfg.server.enabled = true;
+    if (auto valid = validate_config(cfg); !valid.ok()) {
+        std::cerr << "Invalid server configuration: " << valid.error().format() << "\n";
+        return 2;
+    }
 
     InferenceRuntime rt(cfg);
     if (!cfg.model.path.empty()) {
