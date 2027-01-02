@@ -28,7 +28,7 @@ bool is_valid_utf8(std::string_view text) noexcept;
 
 // Sanitizes model-generated output for terminal display by stripping ANSI CSI/OSC/DCS
 // escape sequences and dangerous control characters while preserving printable UTF-8,
-// newlines (\n), carriage returns (\r), and tabs (\t).
+// newlines (LF or CRLF) and tabs.
 std::string sanitize_for_terminal(std::string_view text);
 
 } // namespace llminfer

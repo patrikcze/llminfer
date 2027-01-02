@@ -182,9 +182,9 @@ std::string sanitize_for_terminal(std::string_view text) {
             }
             continue;
         }
-        // Strip C1 control sequences (0x9B CSI etc.) if passed raw, and C0 controls except \n \r \t
+        // Strip C1 control sequences (0x9B CSI etc.) if passed raw, and C0 controls except newlines, CRLF and tabs
         if (c < 0x20) {
-            if (c == '\n' || c == '\r' || c == '\t') {
+            if (c == '\n' || c == '\t' || (c == '\r' && i + 1 < n && text[i + 1] == '\n')) {
                 out.push_back(static_cast<char>(c));
             }
             ++i;
@@ -202,8 +202,14 @@ std::string sanitize_for_terminal(std::string_view text) {
                 continue;
             }
         }
-        out.push_back(static_cast<char>(c));
-        ++i;
+        const auto length = utf8_seq_len(c);
+        if (!length || length > n - i ||
+            !is_valid_sequence(reinterpret_cast<const unsigned char*>(text.data() + i), length)) {
+            ++i;
+            continue;
+        }
+        out.append(text.substr(i, length));
+        i += length;
     }
     return out;
 }

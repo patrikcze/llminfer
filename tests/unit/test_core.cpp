@@ -6,6 +6,9 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "llminfer/chat_template.hpp"
 #include "llminfer/config.hpp"
@@ -594,3 +597,33 @@ TEST_CASE("Reject alternate representations of nonpublic destinations", "[audit]
     }
     CHECK(validate_remote_image_url("https://example.org:443/").ok());
 }
+
+TEST_CASE("Untrusted strings cannot overwrite lines or leak token suffixes", "[audit][security]") {
+    CHECK(sanitize_for_terminal("č\r\n🚀\x9b") == "č\r\n🚀");
+    CHECK(sanitize_for_terminal("one\rtwo") == "onetwo");
+    CHECK(redact_sensitive("Bearer abc~:!$%tail").find("tail") == std::string::npos);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("JSON logging preserves one physical record per message", "[security][logging]") {
+    std::unique_ptr<FILE, decltype(&fclose)> capture(tmpfile(), fclose);
+    REQUIRE(capture);
+    int saved = dup(STDERR_FILENO);
+    REQUIRE(saved >= 0);
+    REQUIRE(dup2(fileno(capture.get()), STDERR_FILENO) >= 0);
+    init_logging("info", true);
+    log_error("quoted \"message\"\n{\"extra\":true}\nBearer hidden~:%tail");
+    spdlog::default_logger()->flush();
+    init_logging("warn");
+    const auto restored = dup2(saved, STDERR_FILENO);
+    close(saved);
+    REQUIRE(restored >= 0);
+    rewind(capture.get());
+    char line[1024]{};
+    REQUIRE(fgets(line, sizeof(line), capture.get()));
+    const auto record = nlohmann::json::parse(line);
+    CHECK(record.size() == 3);
+    CHECK(record.at("msg") == "quoted \"message\"\n{\"extra\":true}\nBearer [REDACTED]");
+    CHECK(fgetc(capture.get()) == EOF);
+}
+#endif
