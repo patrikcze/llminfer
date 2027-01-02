@@ -23,6 +23,21 @@ namespace {
 constexpr std::array<char, 4> kGgufMagic = {'G', 'G', 'U', 'F'};
 constexpr uint64_t kMaxConfigJsonBytes = 4ULL * 1024 * 1024; // 4 MiB bounded config read
 
+uint64_t saturating_add(uint64_t a, uint64_t b) {
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+uint64_t tensor_elements(const int64_t* dimensions) {
+    uint64_t elements = 1;
+    for (int d = 0; d < 4; ++d) {
+        if (dimensions[d] <= 0) continue;
+        const auto size = static_cast<uint64_t>(dimensions[d]);
+        if (elements > UINT64_MAX / size) return UINT64_MAX;
+        elements *= size;
+    }
+    return elements;
+}
+
 bool has_gguf_magic(const fs::path& p, uint64_t* out_size = nullptr) {
     std::error_code ec;
     if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return false;
@@ -188,7 +203,7 @@ Result<ShardValidationResult> validate_gguf_shards(const std::string& file_path)
             if (UINT64_MAX - res.total_size_bytes < shard_sz) {
                 return Error::make(ErrorCode::ModelInvalid, "Combined shard size overflow");
             }
-            res.total_size_bytes += shard_sz;
+            res.total_size_bytes = saturating_add(res.total_size_bytes, shard_sz);
             res.shard_paths.push_back(sp.string());
         }
 
@@ -300,11 +315,7 @@ Result<ModelMetadata> inspect_gguf_file(const std::string& file_path) {
     const int64_t n_tensors = gguf_get_n_tensors(gctx);
     for (int64_t i = 0; i < n_tensors; ++i) {
         const int64_t* ne = gguf_get_tensor_ne(gctx, i);
-        uint64_t elems = 1;
-        for (int d = 0; d < 4; ++d) {
-            if (ne[d] > 0) elems *= static_cast<uint64_t>(ne[d]);
-        }
-        total_params += elems;
+        total_params = saturating_add(total_params, tensor_elements(ne));
     }
     meta.extra["gguf.version"] = std::to_string(gguf_get_version(gctx));
     meta.extra["gguf.tensor_count"] = std::to_string(n_tensors);
@@ -320,11 +331,7 @@ Result<ModelMetadata> inspect_gguf_file(const std::string& file_path) {
             const int64_t sn = gguf_get_n_tensors(sctx);
             for (int64_t i = 0; i < sn; ++i) {
                 const int64_t* ne = gguf_get_tensor_ne(sctx, i);
-                uint64_t elems = 1;
-                for (int d = 0; d < 4; ++d) {
-                    if (ne[d] > 0) elems *= static_cast<uint64_t>(ne[d]);
-                }
-                total_params += elems;
+                total_params = saturating_add(total_params, tensor_elements(ne));
             }
             gguf_free(sctx);
         }
@@ -369,7 +376,7 @@ Result<ModelMetadata> inspect_mlx_directory(const std::string& dir_path) {
                                    "Corrupted or empty safetensors weight file: " + entry.path().string());
             }
             weight_files.push_back(entry.path().string());
-            total_size += sz;
+            total_size = saturating_add(total_size, sz);
         }
     }
     if (weight_files.empty()) {
@@ -501,10 +508,6 @@ Result<void> ModelManager::register_model(const RegisteredModelConfig& cfg, cons
         }
         return true;
     };
-    auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
-        return (b > UINT64_MAX - a) ? UINT64_MAX : (a + b);
-    };
-
     if (!is_valid_identifier(cfg.id) || cfg.path.empty()) {
         return Error::make(ErrorCode::InvalidArgument,
                            "Registered model requires a valid non-empty id (no whitespace/traversal) and path");
@@ -555,16 +558,16 @@ Result<void> ModelManager::register_model(const RegisteredModelConfig& cfg, cons
     const auto mem_est = estimate_model_memory(meta, entry.load_options, seq_mult);
     uint64_t est = mem_est.total_bytes;
     if (est == 0) {
-        est = sat_add(sat_add(meta.file_size_bytes, meta.file_size_bytes / 4), 128ULL * 1024ULL * 1024ULL);
+        est = saturating_add(saturating_add(meta.file_size_bytes, meta.file_size_bytes / 4), 128ULL * 1024ULL * 1024ULL);
     }
     std::error_code ec;
     if (!entry.load_options.mmproj_path.empty() && fs::exists(entry.load_options.mmproj_path, ec)) {
         const uint64_t mm_sz = fs::file_size(entry.load_options.mmproj_path, ec);
-        if (!ec) est = sat_add(est, sat_add(mm_sz, mm_sz / 4));
+        if (!ec) est = saturating_add(est, saturating_add(mm_sz, mm_sz / 4));
     }
     if (!entry.load_options.draft_model_path.empty() && fs::exists(entry.load_options.draft_model_path, ec)) {
         const uint64_t d_sz = fs::file_size(entry.load_options.draft_model_path, ec);
-        if (!ec) est = sat_add(est, sat_add(d_sz, d_sz / 4));
+        if (!ec) est = saturating_add(est, saturating_add(d_sz, d_sz / 4));
     }
     entry.estimated_memory_bytes = est;
     entry.state = ModelResidencyState::Unloaded;
@@ -743,7 +746,7 @@ std::vector<DiscoveredModel> ModelManager::list_models() const {
             dm.format = ModelFormat::MLX;
             dm.source = "alias";
             for (const auto& e : fs::directory_iterator(p, ec)) {
-                if (e.path().extension() == ".safetensors") dm.size_bytes += fs::file_size(e.path(), ec);
+                if (e.path().extension() == ".safetensors") dm.size_bytes = saturating_add(dm.size_bytes, fs::file_size(e.path(), ec));
             }
             seen_paths.insert(canon);
             out.push_back(std::move(dm));
@@ -803,7 +806,7 @@ std::vector<DiscoveredModel> ModelManager::list_models() const {
                     dm.format = ModelFormat::MLX;
                     dm.source = "search_dir";
                     for (const auto& e : fs::directory_iterator(entry.path(), ec)) {
-                        if (e.path().extension() == ".safetensors") dm.size_bytes += fs::file_size(e.path(), ec);
+                        if (e.path().extension() == ".safetensors") dm.size_bytes = saturating_add(dm.size_bytes, fs::file_size(e.path(), ec));
                     }
                     out.push_back(std::move(dm));
                 }
@@ -841,7 +844,7 @@ std::vector<DiscoveredModel> ModelManager::list_models() const {
                             dm.source = "hf_cache";
                             for (const auto& e : fs::directory_iterator(snap.path(), ec)) {
                                 if (e.path().extension() == ".safetensors") {
-                                    dm.size_bytes += fs::file_size(e.path(), ec);
+                                    dm.size_bytes = saturating_add(dm.size_bytes, fs::file_size(e.path(), ec));
                                 }
                             }
                             out.push_back(std::move(dm));

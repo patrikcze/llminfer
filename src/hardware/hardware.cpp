@@ -197,7 +197,7 @@ MemoryEstimate estimate_model_memory(
     const uint32_t n_head = meta.head_count > 0 ? meta.head_count : 32;
     const uint32_t n_head_kv = meta.head_count_kv > 0 ? meta.head_count_kv : n_head;
     const uint32_t n_embd = meta.embedding_length > 0 ? meta.embedding_length : 4096;
-    const uint32_t head_dim = (n_head > 0) ? (n_embd / n_head) : 128;
+    const uint32_t head_dim = std::max<uint32_t>(1, n_embd / n_head);
 
     const double bpe_k = bytes_per_kv_element(opts.kv_cache_type_k);
     const double bpe_v = bytes_per_kv_element(opts.kv_cache_type_v);
@@ -211,12 +211,18 @@ MemoryEstimate estimate_model_memory(
         (bpe_k + bpe_v);
 
     const uint32_t sessions = std::max<uint32_t>(1, parallel_sessions);
-    est.kv_cache_bytes = static_cast<uint64_t>(std::max(0.0, kv_per_session * sessions));
+    // UINT64_MAX rounds up to 2^64 as a double. Check the exclusive upper
+    // bound before conversion, even if an earlier multiplication overflowed.
+    auto saturate_bytes = [](double bytes) -> uint64_t {
+        if (!(bytes > 0)) return 0;
+        return bytes >= 0x1p64 ? UINT64_MAX : static_cast<uint64_t>(bytes);
+    };
+    est.kv_cache_bytes = saturate_bytes(kv_per_session * sessions);
 
     // Conservative compute scratch buffer estimate (batch activations + logits)
     const double batch_scratch = static_cast<double>(opts.batch_size) * static_cast<double>(n_embd) * 16.0;
     const double logits_scratch = static_cast<double>(meta.vocab_size > 0 ? meta.vocab_size : 65536) * 8.0;
-    est.compute_buffer_bytes = static_cast<uint64_t>(std::max(64.0 * 1024 * 1024, batch_scratch + logits_scratch));
+    est.compute_buffer_bytes = saturate_bytes(std::max(64.0 * 1024 * 1024, batch_scratch + logits_scratch));
 
     // Runtime overhead: ~10% safety margin or at least 256 MiB
     est.runtime_overhead_bytes = std::max<uint64_t>(256ULL * 1024 * 1024, est.weights_bytes / 10);

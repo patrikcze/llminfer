@@ -467,7 +467,7 @@ int cmd_models_inspect(const AppConfig& cfg, const std::string& target, bool jso
                   << "  Est. Memory:     " << format_bytes(est.total_bytes)
                   << " (weights " << format_bytes(est.weights_bytes)
                   << " + KV " << format_bytes(est.kv_cache_bytes)
-                  << " + scratch/overhead " << format_bytes(est.compute_buffer_bytes + est.runtime_overhead_bytes)
+                  << " + scratch/overhead " << format_bytes(est.compute_buffer_bytes) << " + " << format_bytes(est.runtime_overhead_bytes)
                   << ") [estimate]\n";
     }
     return 0;

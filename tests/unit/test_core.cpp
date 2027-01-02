@@ -536,3 +536,17 @@ TEST_CASE("Listener policy accepts only explicit local opt-out", "[audit][securi
     CHECK(is_loopback_host("0:0:0:0:0:0:0:1"));
     CHECK(is_loopback_host("[::ffff:127.0.0.1]"));
 }
+
+TEST_CASE("Memory estimates saturate for extreme metadata", "[audit][hardware]") {
+    ModelMetadata m;
+    ModelLoadOptions opts;
+    m.head_count = 64;
+    m.embedding_length = 1;
+    CHECK(estimate_model_memory(m, opts, 1).kv_cache_bytes > 0);
+    m.layer_count = m.head_count_kv = m.embedding_length = UINT32_MAX;
+    opts.context_size = opts.batch_size = UINT32_MAX;
+    auto estimate = estimate_model_memory(m, opts, UINT32_MAX);
+    CHECK(estimate.total_bytes == UINT64_MAX);
+    CHECK(estimate.kv_cache_bytes == UINT64_MAX);
+    CHECK(estimate.compute_buffer_bytes == UINT64_MAX);
+}
